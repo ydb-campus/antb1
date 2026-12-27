@@ -223,6 +223,33 @@ TEST(Session, ReusesOuterBuildForCorrelatedCountsFromSql) {
   EXPECT_NE(overflow.status().message().find("Overflow in multiplication"), std::string::npos);
 }
 
+TEST(Session, CorrelatedCountSharesOnlyWhenTheVarcharIsNotRetained) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("zones", {Fixture("star/zones.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  const auto check = [&](std::string_view argument, std::string_view filter, bool reuse) {
+    const auto sql = std::format(
+        "SELECT COUNT({}) FROM (SELECT zn_id, label AS payload FROM zones{}) z "
+        "WHERE (SELECT COUNT(*) FROM trips t WHERE t.tr_pickup = z.zn_id) < 70",
+        argument, filter);
+    SCOPED_TRACE(sql);
+    const auto count = Count(*session, sql);
+    ASSERT_TRUE(count.ok()) << count.status();
+    // Seven zones have fewer than 70 pickups. One of their labels is NULL.
+    EXPECT_EQ(*count, 6);
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    const auto* group = FindNode(*profile->root, "PartGroupAggregate");
+    ASSERT_NE(group, nullptr);
+    EXPECT_EQ(MetricOf(*group, "reused_membership_build").value_or(0), reuse ? 1 : 0);
+  };
+  // Gathering labels across parts can exceed Arrow's binary offset range. A label
+  // read only by the scan filter never enters the join's output batches.
+  check("z.payload", "", false);
+  check("*", " WHERE label IS NOT NULL", true);
+}
+
 TEST(Session, PlansFusedBookingExistenceChecksFromSql) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

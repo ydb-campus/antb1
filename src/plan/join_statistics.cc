@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <string_view>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include <arrow/buffer.h>
+#include <arrow/type.h>
 
 #include "antb1/common/check.h"
 #include "antb1/common/int128.h"
@@ -25,7 +27,10 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/planner_trace.h"
 #include "antb1/plan/table.h"
+#include "antb1/plan/types.h"
 
+#include "join_memory.h"
+#include "predicate_domain.h"
 #include "scope.h"
 
 namespace antb1::plan {
@@ -858,6 +863,76 @@ std::optional<int64_t> GroupedRows(const GroupAggregateNode& node, std::optional
 }
 
 }  // namespace
+
+std::optional<CountBuildSize> EstimateCountBuild(const JoinNode& join, RowEstimates& estimates) {
+  const auto rows = estimates.Rows(*join.left);
+  if (!rows) {
+    return std::nullopt;
+  }
+  const auto& key = join.keys.front();
+  const LogicalNode parent(join);
+  ScanColumns sources;
+  RepeatedScans repeated;
+  ScannedColumns(parent, sources, &repeated);
+
+  // Match MakeJoinBuild's retention rule. An absent or stale demand set means
+  // every column is live. A filter below the join may read a string we never keep.
+  const auto outputs = OutputIds(parent);
+  const bool all =
+      join.needed_above.empty() || !std::ranges::all_of(join.needed_above, [&](ColumnId id) {
+        return std::ranges::contains(outputs, id);
+      });
+  int64_t width = JoinFieldBytes(key.left.type);
+  for (const auto id : OutputIds(*join.left)) {
+    if (id == key.left.id || (!all && !std::ranges::binary_search(join.needed_above, id))) {
+      continue;
+    }
+    const auto source = sources.find(id);
+    if (source == sources.end()) {
+      return std::nullopt;
+    }
+    const auto& [scan, field] = source->second;
+    const auto schema = scan->table->schema();
+    if (!schema || field < 0 || field >= schema->num_fields()) {
+      return std::nullopt;
+    }
+    const auto type = FromArrow(*schema->field(field)->type());
+    // Gathering across parts can exceed Arrow's 32-bit binary offset limit
+    // even when each original part fits. A mean string size cannot rule it out.
+    if (!type.ok() || *type == LogicalType::kVarchar) {
+      return std::nullopt;
+    }
+    width += JoinFieldBytes(*type);
+  }
+
+  // Follow direct projections down to the scan filters. The membership
+  // proof already verified the positions and the absence of constants.
+  const LogicalNode* input = join.left.get();
+  const BoundColumn* lookup = &key.left;
+  while (const auto* project = std::get_if<ProjectNode>(input)) {
+    lookup = &project->columns[Narrow<std::size_t>(lookup->index)];
+    input = project->input.get();
+  }
+  const auto kept = estimates.FilteredScanRows(*input, *rows);
+  // The exact SEMI admits keys present on both sides. A missing domain
+  // supplies no reduction. Follow aliases, including the grouping key.
+  int64_t groups = kept;
+  for (const auto id : {key.left.id, key.right.id}) {
+    if (const auto source = sources.find(id); source != sources.end()) {
+      const auto& [scan, field] = source->second;
+      groups = std::min(groups, estimates.Column(scan->table, field).domain.value_or(groups));
+    }
+  }
+  // An equality can keep many duplicate rows but at most one group.
+  int budget = kPredicateDomainNodeBudget;
+  while (const auto* filter = std::get_if<FilterNode>(input)) {
+    const PredicateDomainKey target{.id = lookup->id, .max_values = groups};
+    groups = PredicateTupleBound(*filter, std::span(&target, 1), budget, estimates.trace())
+                 .value_or(groups);
+    input = filter->input.get();
+  }
+  return CountBuildSize{.rows = kept, .width = width, .groups = groups};
+}
 
 std::vector<std::optional<int64_t>> EachDistinctValues(const LogicalNode& node,
                                                        std::span<const ColumnId> columns,

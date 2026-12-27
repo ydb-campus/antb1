@@ -4454,8 +4454,16 @@ TEST(OptimizerTest, BuildsOnThePreservedSideForCorrelatedCountsAndKeepsTheOrigin
   const auto catalog = MakeCatalog();
   for (const auto& [sql, reuse] : {
            std::pair{"SELECT (SELECT COUNT(m.i32) FROM t m WHERE m.i16=o.i16) FROM ok o "
-                     "ORDER BY o.s",
+                     "ORDER BY o.i16",
                      true},
+           std::pair{"SELECT (SELECT COUNT(m.i32) FROM t m WHERE m.i16=o.i16) FROM ok o "
+                     "ORDER BY o.s",
+                     false},
+           std::pair{"SELECT (SELECT COUNT(m.s) FROM t m WHERE m.i16=o.i16) FROM ok o", true},
+           std::pair{"SELECT 'tag', (SELECT COUNT(*) FROM t m WHERE m.i16=o.i16) FROM ok o", false},
+           std::pair{"SELECT CASE WHEN o.i16=7 THEN 'a' ELSE 'b' END, "
+                     "(SELECT COUNT(*) FROM t m WHERE m.i16=o.i16) FROM ok o",
+                     false},
            std::pair{"SELECT COUNT(*) FROM ok o WHERE "
                      "(SELECT COUNT(*) FROM t m WHERE m.i16=o.i16) = 0",
                      true},
@@ -4465,7 +4473,7 @@ TEST(OptimizerTest, BuildsOnThePreservedSideForCorrelatedCountsAndKeepsTheOrigin
            std::pair{"SELECT (SELECT COUNT(*) FROM t m WHERE m.i16=o.i16) FROM ok o LIMIT 1",
                      false},
            std::pair{"SELECT (SELECT COUNT(m.i32) FROM t m WHERE m.i16=o.i16) FROM ok o "
-                     "ORDER BY o.s LIMIT 1 OFFSET 1",
+                     "ORDER BY o.i16 LIMIT 1 OFFSET 1",
                      false},
            std::pair{"SELECT (SELECT MAX(m.i32) FROM t m WHERE m.i16=o.i16) FROM ok o", false},
            std::pair{"SELECT (SELECT COUNT(DISTINCT m.i32) FROM t m WHERE m.i16=o.i16) "
@@ -4500,6 +4508,83 @@ TEST(OptimizerTest, BuildsOnThePreservedSideForCorrelatedCountsAndKeepsTheOrigin
       EXPECT_EQ(OutputIds(*fallback.root), OutputIds(*plan->root));
       EXPECT_EQ(PositionMismatch(fallback), std::nullopt);
     }
+  }
+}
+
+TEST(OptimizerTest, PricesCorrelatedCountBuildsByRetainedWidthAndDistinctKeys) {
+  // The key appears through an alias. With one group per key, an eight-byte
+  // payload replaces a BIGINT count. Extra columns or repeated rows cost more.
+  // The narrow build takes 100 * (10 + 32) bytes and two 64-bit match words.
+  for (const auto& [payload, outer_keys, inner_keys, limit, reason] :
+       {std::tuple{"o.i64", 100, 500, 4216, "preserved_count"},
+        std::tuple{"o.i64", 100, 500, 4215, "over_budget"},
+        std::tuple{"o.i64, o.i32", 100, 500, 10000, "larger_payload"},
+        std::tuple{"o.i64", 2, 500, 10000, "larger_payload"},
+        std::tuple{"o.i64", 100, 2, 10000, "larger_payload"}}) {
+    SCOPED_TRACE(std::format("{} outer keys {}, inner keys {}, limit {}", payload, outer_keys,
+                             inner_keys, limit));
+    auto catalog = MakeCatalog();
+    const auto outer = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 100);
+    const auto inner = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 500);
+    outer->WithDistinctCount(0, 0, outer_keys);
+    inner->WithDistinctCount(0, 0, inner_keys);
+    ASSERT_TRUE(catalog.Register("bindings", outer).ok());
+    ASSERT_TRUE(catalog.Register("details", inner).ok());
+    const auto bound =
+        BindSql(std::format("SELECT {}, (SELECT COUNT(*) FROM details d WHERE d.i16=o.k) "
+                            "FROM (SELECT i16 AS k, i32, i64 FROM bindings) o",
+                            payload),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    BindOptions options;
+    options.trace = &trace;
+    options.memory_limit = limit;
+    trace.Start();
+    const auto plan = Optimized(*bound, options);
+    trace.Finish(true);
+    const auto* join = testing::FirstJoin(plan);
+    ASSERT_NE(join, nullptr) << Explain(plan);
+    EXPECT_EQ(join->kind, JoinKind::kLeft);
+    const bool reuse = std::string_view(reason) == "preserved_count";
+    EXPECT_EQ(join->build, reuse ? BuildSide::kLeft : BuildSide::kRight) << Explain(plan);
+    const auto* event = events.Find("membership_build", reason);
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(testing::Fact(*event, "groups"), std::min(outer_keys, inner_keys));
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  }
+}
+
+TEST(OptimizerTest, PricesCorrelatedCountGroupsAfterKeyFilters) {
+  auto catalog = MakeCatalog();
+  const auto outer = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 10000);
+  outer->WithDistinctCount(0, 0, 100);
+  ASSERT_TRUE(catalog.Register("bindings", outer).ok());
+  ASSERT_TRUE(catalog
+                  .Register("details",
+                            std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 50000))
+                  .ok());
+  for (const auto& [filter, groups] : {std::pair{"= 7", 1}, std::pair{"IN (7, 9)", 2}}) {
+    SCOPED_TRACE(filter);
+    const auto bound =
+        BindSql(std::format("SELECT o.i64, (SELECT COUNT(*) FROM details d WHERE d.i16=o.k) "
+                            "FROM (SELECT i16 AS k, i64 FROM bindings WHERE i16 {}) o",
+                            filter),
+                catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    const auto plan = Optimized(*bound, {.trace = &trace});
+    trace.Finish(true);
+    const auto* join = testing::FirstJoin(plan);
+    ASSERT_NE(join, nullptr);
+    EXPECT_EQ(join->build, BuildSide::kRight) << Explain(plan);
+    const auto* event = events.Find("membership_build", "larger_payload");
+    ASSERT_NE(event, nullptr);
+    EXPECT_EQ(testing::Fact(*event, "groups"), groups);
+    EXPECT_EQ(testing::Fact(*event, "rows"), groups * 100);
   }
 }
 

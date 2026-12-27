@@ -562,7 +562,17 @@ with no matches. When the same proof holds, the LEFT join can build on its prese
 and lend that exact table to the semi join below the grouped count. The grouped probe runs
 in parts and the LEFT join emits unmatched rows, including NULL keys, after its last match.
 The existing scalar expression maps each missing group to zero. This change in row order
-rules out consumers such as limits and windows. A memory retry keeps the original right build.
+rules out consumers such as limits and windows.
+
+The preserved build gathers outer rows across parts. A retained VARCHAR could exceed Arrow's
+32-bit offset limit in one batch, so only fixed-width fields may survive the join. The same
+limit applies to string literals and computed strings above the join. A string read only by
+a filter below it is safe. To account for the serial gather, the planner compares
+the retained outer bytes, including the key on every row, with the key and counts per estimated
+group in the original build. The estimated outer row count, both available key domains and
+outer key filters such as equality and IN each cap the group estimate. The planner keeps
+the original right build if its payload is smaller or the preserved hash table would exceed
+the memory limit. A memory retry also keeps the original right build.
 
 For an optional semi join inserted during decorrelation, the planner can build the membership
 set from a smaller scan. It follows aliases and inner join equalities until it finds one scan

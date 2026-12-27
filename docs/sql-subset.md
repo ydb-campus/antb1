@@ -2800,7 +2800,10 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   has no part pipeline, with one exception. For correlated `COUNT(*)` and `COUNT(column)`,
   the semi join below the grouping can reuse the preserved input's hash table. This avoids
   reading the outer input twice and still gives zero to rows with no match. The optimizer
-  keeps the original build direction under `LIMIT`, `OFFSET` and windows.
+  keeps the original build direction under `LIMIT`, `OFFSET` and windows. It also keeps the
+  right build when the join must retain a VARCHAR or a consumer computes or projects a string
+  literal. It compares the estimated outer payload with the grouped keys and counts and
+  checks the estimated hash table against the memory limit before switching.
   An uncorrelated `EXISTS` or `NOT EXISTS`, a `NOT IN`, a keyless `LEFT JOIN`
   and a `FULL JOIN` build on their right input.
 - Execution: the row groups of a query run on `--threads` threads (default: the hardware threads).
