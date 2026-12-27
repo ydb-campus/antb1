@@ -966,12 +966,15 @@ bool OrderedSumParts(const plan::ScanNode& scan, const plan::BoundColumn& key,
 
 // Only membership observes these groups. A right-built SEMI emits the probe rows, so no
 // consumer can observe the order in which the grouping operator returns the build keys.
+// An exact outer-key restriction keeps the same build as an ordinary SEMI.
 const plan::GroupAggregateNode* OrderedMembershipSum(const plan::JoinNode& join) {
   using plan::LogicalType;
+  using Restriction = plan::JoinNode::Restriction;
   if (join.kind != plan::JoinKind::kSemi || join.build != plan::BuildSide::kRight ||
       join.keys.size() != 1 || join.keys.front().null_equal || !join.residual.empty() ||
       join.keys.front().right.index != 0 || join.keys.front().right.type != LogicalType::kBigInt ||
-      join.outer_key_restriction != plan::JoinNode::Restriction::kNone ||
+      (join.outer_key_restriction != Restriction::kNone &&
+       join.outer_key_restriction != Restriction::kExact) ||
       join.verify_dimension_business_field || join.prepare_probe_build_first ||
       join.shared_group_prefilter || join.routes_periods || join.build_row_limit) {
     return nullptr;

@@ -1028,7 +1028,7 @@ class ComputeSafety {
   enum class Use : std::uint8_t { kFilter, kSharedProducer, kScalarKey };
   Use use = Use::kFilter;
   bool use_aggregate_extrema = false;
-  bool fixed_width_only = false;
+  bool regroups_batches = false;
   std::optional<JoinExpression> join_expression;
   RowEstimates* estimates = nullptr;
   PlannerTrace* trace = nullptr;
@@ -1038,10 +1038,10 @@ class ComputeSafety {
       return false;
     }
     // A file can contain values outside a DECIMAL column's declared precision.
-    // Convert checks the rescaled value even for a widening. A join can skip
-    // this input entirely, so prove the source bounds before changing order.
-    return !join_expression || operand.type == target || operand.type != LogicalType::kDecimal ||
-           DecimalFits(operand, input);
+    // Convert checks the rescaled value even for a widening. Changing join order
+    // can skip a cast, and regrouping batches can change which value fails first.
+    return (!join_expression && !regroups_batches) || operand.type == target ||
+           operand.type != LogicalType::kDecimal || DecimalFits(operand, input);
   }
 
   bool Total(const Expr& expr, const LogicalNodePtr& input) {
@@ -3155,7 +3155,7 @@ namespace {
 
 bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check_comparisons,
                        ComputeSafety& safety) {
-  if (safety.fixed_width_only && expr.type == LogicalType::kVarchar) {
+  if (safety.regroups_batches && expr.type == LogicalType::kVarchar) {
     return false;
   }
   if (std::holds_alternative<ColumnExpr>(expr.node) ||
@@ -3210,7 +3210,7 @@ bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check
 bool CanRegroupCountExpressions(const ComputeNode& compute) {
   ComputeSafety safety;
   safety.use = ComputeSafety::Use::kScalarKey;
-  safety.fixed_width_only = true;
+  safety.regroups_batches = true;
   return std::ranges::all_of(compute.exprs, [&](const ExprPtr& expr) {
     return SafeScalarOperand(*expr, compute.input, true, safety);
   });
