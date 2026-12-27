@@ -148,9 +148,9 @@ class JoinBuild {
     composite_pruning_ = CompositePruning{.columns = columns, .ranges = std::nullopt};
   }
   [[nodiscard]] const auto& composite_pruning() const { return composite_pruning_; }
-  // An inner join above another probe can reject rows on either equality alone. A negative
-  // column means that component cannot safely reach the scan. PrepareBuilds publishes at most
-  // one bitmap per pipeline, separate from key_filter() whose consumers expect a single key.
+  // An inner join above another probe can reject rows on one integer equality alone. A negative
+  // column means that component is absent or cannot safely reach the scan. PrepareBuilds
+  // publishes at most one bitmap per pipeline, separate from key_filter() and part pruning.
   struct ComponentFilter {
     std::array<int, 2> columns;
     int64_t max_rows;
@@ -187,6 +187,11 @@ class JoinBuild {
   // Only for a build used by a single scan pipeline. Larger builds cannot supply
   // a Bloom row filter to that scan but may still prune whole parts.
   void SetMaxBloomRows(int64_t rows) { max_bloom_rows_ = rows; }
+  // The limit on a later INNER build applies to every Bloom probe on this scan, even
+  // when the innermost build (e.g. SEMI) could not omit its Bloom allocation.
+  [[nodiscard]] bool CanPairWithBloom(const JoinTable& innermost) const {
+    return max_bloom_rows_ && innermost.num_rows() <= *max_bloom_rows_;
+  }
   // Only for a build dedicated to a distinct intersection. Its only reader collects
   // the dictionary ID at this build field and ignores all other join output columns.
   void UseTupleIds(int field) { tuple_id_field_ = field; }

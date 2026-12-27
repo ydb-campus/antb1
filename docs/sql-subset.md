@@ -2272,7 +2272,13 @@ with none of them beside it is a filter the run declined.
     it applies their conjunction, so `key_dropped` counts the rows the keys cleared and no others — the bit is tested
     before it is touched, whichever of the two reaches a row first. `key_exact_filter` is 1 when the scan
     applies a later join's exact membership filter. `key_exact_dropped` counts rows it clears from the current
-    selection;
+    selection. On large scans with the same probe and memory limits as the two-key fallback,
+    a later inner join can supply an exact bitmap alongside a Bloom filter on a different column.
+    The build must use a direct index on an ordinary `INTEGER` or `BIGINT` equality, with more
+    than 65,536 indexed rows and at least eight slots per row. The bitmap uses at most 512 KiB.
+    It leaves part pruning and existing small key lists unchanged. When fewer than one eighth
+    of the rows remain selected in a batch of at least 64 rows, the Bloom filter hashes only
+    the selected rows.
   - of a scan with pushed predicates ([ADR 0020](adr/0020-filter-pushdown.md)): `cols_filter_only`, the columns
     read so that a predicate can be applied to them and that no batch carries, because nothing above the scan
     reads them; and `dict_pieces`, how many (column, piece) pairs had a VARCHAR predicate asked once per distinct

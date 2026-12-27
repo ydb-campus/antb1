@@ -1,6 +1,7 @@
 #include "antb1/exec/scan_filter.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,6 +22,7 @@
 #include <arrow/api.h>
 #include <arrow/util/bit_util.h>
 #include <arrow/util/bitmap_ops.h>
+#include <arrow/util/bitmap_reader.h>
 
 #include "antb1/common/narrow.h"
 #include "antb1/exec/filter.h"
@@ -437,11 +440,19 @@ class KeyScanFilter final : public plan::ScanFilter {
           break;
       }
     }
-    // KeyHashes, not a hash of our own: the build hashed with it (JoinBuildPart's HashRows), and a
-    // hash that differed by one bit would make the filter miss rows the join must keep.
-    ARROW_ASSIGN_OR_RAISE(
-        const std::vector<std::uint64_t> hashes,
-        KeyHashes(arrow::compute::ExecBatch({values.array}, values.array->length())));
+    // Both paths use the build's hash, including its treatment of NULLs. Gathering row indices
+    // pays only on sparse selections, and SelectedGroupHashes takes 32-bit batch-relative rows.
+    const arrow::compute::ExecBatch keys({values.array}, values.rows);
+    if (values.rows >= 64 && std::in_range<std::uint32_t>(values.rows)) {
+      const auto count = arrow::internal::CountSetBits(selected, offset, values.rows);
+      if (count == 0) {
+        return SelectedGroupHashes(keys, {}, {});  // Still validate the key type.
+      }
+      if (count * 8 < values.rows) {
+        return ApplySparse(keys, offset, selected);
+      }
+    }
+    ARROW_ASSIGN_OR_RAISE(const std::vector<std::uint64_t> hashes, KeyHashes(keys));
     // How far ahead to warm the filter's cache lines. A probe row's read has no locality, so
     // without this every row waits on one; the distance has to cover the latency at the rate the
     // loop runs, which is why it is far longer than the eight rows ADR 0019's table uses -- that
@@ -450,20 +461,14 @@ class KeyScanFilter final : public plan::ScanFilter {
     // at 32, 1.142 at 64, 1.125 at 128 and back up to 1.189 at 256, where the lines are evicted
     // before they are read.
     //
-    // **It prefetches for every row, including rows another filter has already cleared, and that is
-    // not an oversight.** Where this filter shares a scan with pushed predicates
+    // The dense loop prefetches for every row, including rows another filter has already cleared.
+    // Where this filter shares a scan with pushed predicates
     // (MakeBothScanFilters) most bits are clear by the time the key column arrives, so the obvious
     // economy is to test the bit before issuing the prefetch. Measured, that is **1.010x over the
     // 22 and 1.028x on the query it was meant to help** (7 repeats, interleaved and rotated, the
     // guard the only change). A prefetch is a non-blocking hint whose line is evicted harmlessly if
     // nothing reads it; the bitmap read needed to avoid issuing one is not. The lookup below is
     // already behind the bit test, which is the half that pays.
-    //
-    // What is left on the table is the hashing, not the prefetching: KeyHashes runs over the whole
-    // array, so on that query it hashes 600,037,902 rows of which 148,067,261 are still selected --
-    // about 0.81 s summed over parts, 3% of the query. Taking it needs the selected values
-    // compacted before hashing and a threshold for when that is cheaper than hashing everything,
-    // which is its own change with its own measurement.
     constexpr int64_t kPrefetch = 128;
     int64_t dropped = 0;
     for (int64_t row = 0; row < values.rows; ++row) {
@@ -478,15 +483,56 @@ class KeyScanFilter final : public plan::ScanFilter {
         ++dropped;
       }
     }
-    // The rows this filter cleared, and only those: a row another filter had already cleared is not
-    // counted, because the bit was tested before it was touched (D3).
-    if (dropped_ != nullptr && dropped > 0) {
-      dropped_->fetch_add(dropped, std::memory_order_relaxed);
-    }
+    RecordDrops(dropped);
     return arrow::Status::OK();
   }
 
  private:
+  // Only count rows cleared by this filter, excluding prior rejections (D3).
+  void RecordDrops(int64_t dropped) const {
+    if (dropped_ != nullptr && dropped > 0) {
+      dropped_->fetch_add(dropped, std::memory_order_relaxed);
+    }
+  }
+
+  arrow::Status ApplySparse(const arrow::compute::ExecBatch& keys, int64_t offset,
+                            std::uint8_t* selected) const {
+    // Keep scratch bounded even when survivors cluster. Leave room for an entire bitmap word
+    // before reading it, so the inner loop only visits set bits. The reader handles unaligned
+    // offsets and masks the final word, giving us indices relative to the key array.
+    constexpr std::size_t kTile = 1024;
+    constexpr std::size_t kPrefetch = 64;
+    std::array<std::uint32_t, kTile> rows;
+    std::array<std::uint64_t, kTile> hashes;
+    arrow::internal::BitmapUInt64Reader reader(selected, offset, keys.length);
+    int64_t dropped = 0;
+    while (reader.position() < keys.length) {
+      std::size_t count = 0;
+      while (count <= kTile - 64 && reader.position() < keys.length) {
+        const auto start = reader.position();
+        auto word = reader.NextWord();
+        while (word != 0) {
+          const auto lowest = word & (~word + 1);
+          rows[count++] = Narrow<std::uint32_t>(start + std::bit_width(lowest) - 1);
+          word ^= lowest;
+        }
+      }
+      ARROW_RETURN_NOT_OK(
+          SelectedGroupHashes(keys, std::span(rows).first(count), std::span(hashes).first(count)));
+      for (std::size_t i = 0; i < count; ++i) {
+        if (i + kPrefetch < count) {
+          filter_->Prefetch(hashes[i + kPrefetch]);
+        }
+        if (!filter_->MayContain(hashes[i])) {
+          arrow::bit_util::ClearBit(selected, offset + rows[i]);
+          ++dropped;
+        }
+      }
+    }
+    RecordDrops(dropped);
+    return arrow::Status::OK();
+  }
+
   template <typename Array, typename Contains>
   arrow::Status ApplyInteger(const Array& array, const Contains& contains, int64_t offset,
                              std::uint8_t* selected) const {
@@ -522,9 +568,7 @@ class KeyScanFilter final : public plan::ScanFilter {
     for (; row < array.length(); ++row) {
       apply_one(row);
     }
-    if (dropped_ != nullptr && dropped > 0) {
-      dropped_->fetch_add(dropped, std::memory_order_relaxed);
-    }
+    RecordDrops(dropped);
     return arrow::Status::OK();
   }
 

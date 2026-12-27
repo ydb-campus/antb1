@@ -1353,6 +1353,22 @@ arrow::Status JoinTable::BuildHashed(const Segments& segments,
   return arrow::Status::OK();
 }
 
+std::shared_ptr<const KeyFilter> JoinTable::TryMakeDirectBitmap(MemoryBudget* budget) const {
+  // Only a nonempty direct build has a span. It indexes exactly one key, excluding NULLs
+  // under ordinary equality, even if the build retains them separately in null_chunks_.
+  const int64_t span = key_span();
+  if (span == 0 || spec_->any_null_equal()) {
+    return nullptr;
+  }
+  const auto type = spec_->keys().front().type;
+  if (type != plan::LogicalType::kInteger && type != plan::LogicalType::kBigInt) {
+    return nullptr;
+  }
+  // BuildDirect uses one extra offset as scratch space. Only pass the finished prefix sums.
+  return KeyFilter::TryMakeOffsetBitmap(min_key_, offsets_.first(Narrow<std::size_t>(span + 1)),
+                                        budget);
+}
+
 std::optional<JoinTable::KeyRanges> JoinTable::CompositeRanges() const {
   KeyRanges ranges;
   if (spec_->keys().size() != ranges.size() || spec_->any_null_equal() ||

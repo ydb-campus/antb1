@@ -668,8 +668,14 @@ bool JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
   if (!component_filter_) {
     return false;
   }
+  const bool single = spec_->keys().size() == 1;
+  // Smaller builds already publish their keys. Leave their existing filter choices alone.
+  if (single && (key_filter_ == nullptr || table_->layout() != JoinTable::Layout::kDirect ||
+                 table_->num_rows() <= KeyFilter::kMaxPublishedKeys)) {
+    return false;
+  }
   // Only an ordinary build owns the exact input of this probe pipeline. On a memory retry,
-  // composite_filter_used is null and the full two-key comparison runs without the bitmap.
+  // composite_filter_used is null and the probe runs without the optional bitmap.
   auto& candidate = *component_filter_;
   if (ctx.composite_filter_used == nullptr || ctx.join_filter != CombinedJoinFilter::kOrdinary) {
     TraceChoice(profile_, "runtime", "composite_filter", plan::TraceOutcome::kSkipped,
@@ -689,8 +695,9 @@ bool JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
     if (candidate.columns[i] < 0) {
       continue;
     }
-    candidate.bitmap =
-        KeyFilter::TryMakeComponentBitmap(table_->chunks(), spec_->keys()[i].index, ctx.budget);
+    candidate.bitmap = single ? table_->TryMakeDirectBitmap(ctx.budget)
+                              : KeyFilter::TryMakeComponentBitmap(
+                                    table_->chunks(), spec_->keys()[i].index, ctx.budget);
     if (candidate.bitmap != nullptr) {
       candidate.column = candidate.columns[i];
       ctx.composite_filter_used->store(true, std::memory_order_relaxed);
@@ -761,10 +768,24 @@ arrow::Status PrepareBuilds(std::span<const std::shared_ptr<JoinBuild>> builds, 
       return arrow::Status::OK();  // no row comes out of this join, so the scan never opens
     }
   }
-  // KeyScanOf considers only the innermost successful component, even if a particular
-  // part declines it when sampling. Wait for all builds to fit before reserving its bitmap.
+  // Wait for all builds to fit before reserving one bitmap. Give the existing two-key
+  // fallback priority, even when a particular part might decline it when sampling.
   for (const auto& build : builds | std::views::reverse) {
-    if (build->PrepareComponentFilter(ctx)) {
+    if (build->component_filter() && build->spec()->keys().size() == 2 &&
+        build->PrepareComponentFilter(ctx)) {
+      return arrow::Status::OK();
+    }
+  }
+  // Only pair a single-key bitmap with an innermost hashed build. The innermost direct
+  // probe normally offers no row filter in a multi-join pipeline.
+  if (builds.empty() || !builds.back()->key_filter() ||
+      builds.back()->table()->layout() != JoinTable::Layout::kHashed ||
+      builds.back()->key_filter()->range_only()) {
+    return arrow::Status::OK();
+  }
+  for (const auto& build : builds | std::views::reverse) {
+    if (build->component_filter() && build->spec()->keys().size() == 1 &&
+        build->CanPairWithBloom(*builds.back()->table()) && build->PrepareComponentFilter(ctx)) {
       break;
     }
   }
