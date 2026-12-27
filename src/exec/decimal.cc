@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -296,6 +297,25 @@ std::string SourceSuffix(std::string_view column) {
 }
 
 }  // namespace
+
+arrow::Result<ArrayPtr> DecimalAbs(const arrow::Array& values, plan::LogicalType type,
+                                   arrow::MemoryPool* pool) {
+  // A file can hold values beyond its declared precision. Only the storage minimum
+  // has no positive counterpart: it would overflow Int128 on negation or int64 on store.
+  const Int128 minimum = values.type_id() == arrow::Type::DECIMAL64
+                             ? std::numeric_limits<std::int64_t>::min()
+                             : kInt128Min;
+  return VisitUnscaled(values, [&](auto read) {
+    const auto magnitude = [&](int64_t i) -> arrow::Result<Int128> {
+      const Int128 value = read[i];
+      if (value == minimum) {
+        return arrow::Status::ExecutionError("Overflow on abs(", Int128ToString(value), ")");
+      }
+      return value < 0 ? -value : value;
+    };
+    return BuildIntegers(DecimalColumnBuilder(type, pool), values, magnitude);
+  });
+}
 
 arrow::Result<ArrayPtr> CastToInteger(const arrow::Array& values, plan::LogicalType from,
                                       plan::LogicalType to, std::string_view column,

@@ -1500,6 +1500,22 @@ TEST_F(ComputeTest, AbsAsDuckDb) {
   auto big = Eval(abs_of(ColumnAt(0, LogicalType::kBigInt)),
                   {Int64s({std::numeric_limits<int64_t>::min()})});
   EXPECT_EQ(big.status().message(), "Overflow on abs(-9223372036854775808)");
+  const auto ints = Int32s({std::numeric_limits<int32_t>::min(), -9, std::nullopt, 0});
+  const auto integer_abs = abs_of(ColumnAt(0, LogicalType::kInteger));
+  EXPECT_EQ(Eval(integer_abs, {ints}).status().message(), "Overflow on abs(-2147483648)");
+  const auto slice = Eval(integer_abs, {ints->Slice(1)});
+  ASSERT_TRUE(slice.ok()) << slice.status();
+  EXPECT_TRUE((*slice)->Equals(Int32s({9, std::nullopt, 0})));
+  auto masked = ints->data()->Copy();
+  masked->buffers[0] = Int16s({std::nullopt, 1, std::nullopt, 1})->null_bitmap();
+  masked->SetNullCount(2);
+  const auto null_minimum = Eval(integer_abs, {arrow::MakeArray(masked)});
+  ASSERT_TRUE(null_minimum.ok()) << null_minimum.status();
+  EXPECT_TRUE((*null_minimum)->Equals(Int32s({std::nullopt, 9, std::nullopt, 0})));
+  const auto unsigned_values = testing::UInt16s({65535, std::nullopt, 0});
+  const auto unsigned_abs = Eval(abs_of(ColumnAt(0, LogicalType::kUSmallInt)), {unsigned_values});
+  ASSERT_TRUE(unsigned_abs.ok()) << unsigned_abs.status();
+  EXPECT_TRUE((*unsigned_abs)->Equals(unsigned_values));
   const LogicalType dec = LogicalType::Decimal(9, 3);
   auto decimals = Eval(abs_of(ColumnAt(0, dec)), {Decimals(dec, {"-1250", "999999999"})});
   ASSERT_TRUE(decimals.ok()) << decimals.status().ToString();
@@ -1516,6 +1532,30 @@ TEST_F(ComputeTest, AbsAsDuckDb) {
   ASSERT_TRUE(huges.ok()) << huges.status().ToString();
   EXPECT_TRUE((*huges)->type()->Equals(*plan::ToArrow(huge)));
   EXPECT_EQ((*huges)->ToString(), "[\n  170141183460469231731\n]");
+}
+
+TEST_F(ComputeTest, AbsRejectsOnlyVisiblePhysicalMinimaInDecimalAndHugeIntSlices) {
+  const auto narrow = LogicalType::Decimal(18, 2);
+  for (const auto type :
+       {narrow, LogicalType::Decimal(38, 2), LogicalType(LogicalType::kHugeInt)}) {
+    SCOPED_TRACE(plan::ToString(type));
+    const auto expr = Call(plan::Function::kAbs, {ColumnAt(0, type)}, type);
+    const Int128 minimum = type == narrow ? std::numeric_limits<std::int64_t>::min() : kInt128Min;
+    const auto lowest = Int128ToString(minimum);
+    const auto raw = Decimals(type, {lowest, "-7", lowest, Int128ToString(minimum + 1), "0", "8"});
+    const auto overflow = Eval(expr, {raw->Slice(1)});
+    ASSERT_TRUE(overflow.status().IsExecutionError()) << overflow.status();
+    EXPECT_EQ(overflow.status().message(), "Overflow on abs(" + lowest + ")");
+
+    // One minimum precedes the slice and the other is now masked. Its neighbor can be negated.
+    auto data = raw->data()->Copy();
+    data->buffers[0] = Int16s({1, 1, std::nullopt, 1, 1, 1})->null_bitmap();
+    data->SetNullCount(1);
+    const auto result = Eval(expr, {arrow::MakeArray(data)->Slice(1)});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_TRUE((*result)->Equals(
+        Decimals(type, {"7", std::nullopt, Int128ToString(-(minimum + 1)), "0", "8"})));
+  }
 }
 
 // round of a DOUBLE as DuckDB computes it (ADR 0037's FN2): half away from zero; at p digits
