@@ -60,7 +60,8 @@ class DeferredDimensionJoinPlanTest : public ::testing::Test {
     std::string_view business = "code";
   };
 
-  void BuildBranches(std::string_view aggregate, RightDimension right) {
+  void BuildBranches(std::string_view aggregate, RightDimension right,
+                     const BindOptions& options = {}) {
     const auto bound = testing::BindSql(
         std::format("WITH a AS (SELECT d.code, {0} AS n FROM readings f JOIN sensors d "
                     "ON f.slot=d.slot GROUP BY d.code), "
@@ -68,9 +69,9 @@ class DeferredDimensionJoinPlanTest : public ::testing::Test {
                     "ON f.slot=d.{2} GROUP BY d.{3}) "
                     "SELECT a.code,a.n,b.n FROM a JOIN b ON a.code=b.code ORDER BY a.code,a.n,b.n",
                     aggregate, right.table, right.surrogate, right.business),
-        catalog_);
+        catalog_, options);
     ASSERT_TRUE(bound.ok()) << bound.status();
-    plan_ = Optimized(*bound);
+    plan_ = Optimized(*bound, options);
   }
 
   template <class F>
@@ -232,6 +233,27 @@ TEST_F(DeferredDimensionJoinPlanTest, SingletonMinAndMaxPreserveExactValues) {
   }
   ASSERT_NO_FATAL_FAILURE(BuildBranches("MAX(f.temperature)", {}));
   EXPECT_FALSE(FindDeferredDimensionJoin(plan_));  // the grouped representative of signed zero
+}
+
+TEST_F(DeferredDimensionJoinPlanTest, SingletonDoubleSumRequiresASumPartial) {
+  // Use placement before the join search. The post-search pass declines DOUBLE partials.
+  ASSERT_NO_FATAL_FAILURE(
+      BuildBranches("SUM(f.temperature)", {}, {.join_order = JoinOrderSearch::kDPccp}));
+  const auto sink = TraceDimension(plan_, true);
+  const auto* sum = sink.Find("keeps_partial", "singleton_double_sum");
+  ASSERT_NE(sum, nullptr);
+  EXPECT_EQ(sum->outcome, TraceOutcome::kApplied);
+
+  // A DOUBLE minimum can retain a negative zero that adding to zero would change.
+  ChangeOneGroup([](GroupAggregateNode& group) {
+    if (!std::holds_alternative<ScanNode>(*group.input)) {
+      return false;
+    }
+    group.aggregates.front().kind = AggKind::kMin;
+    return true;
+  });
+  const auto refused = TraceDimension(plan_, false);
+  EXPECT_NE(refused.Find("keeps_partial", "floating_state"), nullptr);
 }
 
 TEST_F(DeferredDimensionJoinPlanTest, BothBranchesMustDescribeTheSameDimensionMapping) {

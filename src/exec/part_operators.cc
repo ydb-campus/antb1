@@ -1303,6 +1303,9 @@ arrow::Status PartGroupAggregateOperator::Merge() {
     staged.Commit(knob_reads_);
     if (profile() != nullptr) {
       RecordGroupCounts(*profile(), *part->first, layout_, part->routed_parts);
+      if (part->second) {
+        RecordGroupCounts(*profile(), *part->second, layout_);
+      }
     }
     const std::size_t per_domain =
         part->first->partitioned ? GroupTable::kPartitions : part->first->table->num_partitions();

@@ -788,6 +788,11 @@ the integer key through the joins and fetch the dimension fields once before sor
 branch produces at most one group per integer key. A branch may also group by a period fixed by
 an equality filter. This bound keeps a key missing from the dimension from multiplying rows
 when two branches match on it.
+This proof also lets a final DOUBLE SUM pass through a single partial DOUBLE SUM. The
+partial has already accumulated its inputs starting at positive zero. Adding that result to
+positive zero again leaves it unchanged, and an all-NULL partial stays NULL. The rule keeps
+the original grouping for floating-point keys and floating-point MIN and MAX.
+
 The final hash build proves that its integer keys are unique and non-NULL and checks the business
 identifiers in the same retained rows for duplicates and NULLs. The executor buffers up to 256 MiB
 of sorted output and validates the scans before releasing any rows. The query also validates the
@@ -802,6 +807,12 @@ at least ten million input rows, and at most nine distinct filter values. For a 
 it skips sharing when part statistics prove that each reader would scan different parts.
 When estimating the combined result against the 256 MiB cap, it counts one value for each
 other grouping key fixed by a common equality.
+
+Two branches summing the same DOUBLE expression for different lookup values can still
+share the fact scan under this guard. They use the separate states described below so
+each sum keeps its own input and merge order. If dimension verification fails, the
+original plan can still qualify for a shared scan under its own ordering and size
+checks. It reads the facts again and discards all results from the failed attempt.
 
 If widening a lookup build could make its key range span extra probe parts, the producer must
 retain the exact lookup keys. An unchanged build that exceeds the exact-key limit can use the
@@ -875,7 +886,8 @@ estimate against the 256 MiB materialization cap. If every lookup part excludes 
 the independent join can skip the fact scan. When some split candidates exceed the exact-key cap,
 the planner retains the accepted splits and rechecks the remaining branches for exact sharing.
 
-The final sort must cover all observable columns and a result row must depend on both readers.
+Outside a deferred dimension join, the final sort must cover all observable columns and a
+result row must depend on both readers.
 The planner also checks the final projection against its own 256 MiB cap. A top-N bounds the
 rows directly. For an unlimited result, the planner requires known output widths and bounds
 the joined rows using table counts and grouping-key domains. Each left row fixes the right

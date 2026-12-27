@@ -59,13 +59,15 @@ class VerifiedPlanOperator final : public Operator {
  public:
   VerifiedPlanOperator(Proof proof, plan::LogicalPlan fast, plan::LogicalPlan original,
                        DimensionPlanBuilder build, DimensionPlanBuilder build_fast,
-                       std::shared_ptr<arrow::Schema> schema, std::unique_ptr<Operator> first,
+                       DimensionPlanBuilder build_original, std::shared_ptr<arrow::Schema> schema,
+                       std::unique_ptr<Operator> first,
                        std::optional<plan::SharedPartitionOrder> order)
       : proof_(proof),
         fast_(std::move(fast)),
         original_(std::move(original)),
         build_(build),
         build_fast_(build_fast),
+        build_original_(build_original),
         schema_(std::move(schema)),
         first_(std::move(first)),
         order_(std::move(order)) {}
@@ -162,7 +164,7 @@ class VerifiedPlanOperator final : public Operator {
       }
       const auto caller_scans = std::exchange(ctx.scans, std::make_shared<plan::ScanContext>());
       auto* original_slot = Child(1);
-      ARROW_ASSIGN_OR_RAISE(original_op_, build_(original_, original_slot, nullptr));
+      ARROW_ASSIGN_OR_RAISE(original_op_, build_original_(original_, original_slot, nullptr));
       if (profile() != nullptr && profile()->choices() != nullptr) {
         // The guard owns both child plans. Keep the retry edge separate from the
         // replacement used to hide abandoned operators in EXPLAIN ANALYZE.
@@ -360,6 +362,7 @@ class VerifiedPlanOperator final : public Operator {
   plan::LogicalPlan original_;
   DimensionPlanBuilder build_;
   DimensionPlanBuilder build_fast_;
+  DimensionPlanBuilder build_original_;
   std::shared_ptr<arrow::Schema> schema_;
   std::unique_ptr<Operator> first_;
   std::optional<plan::SharedPartitionOrder> order_;
@@ -393,7 +396,8 @@ bool RequestBoundaryRow(plan::LogicalPlan& fast, const plan::SharedPartitionOrde
 
 arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
     Proof proof, plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
-    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, SharedPlanGuard guard,
+    DimensionPlanBuilder build, DimensionPlanBuilder build_fast,
+    DimensionPlanBuilder build_original, SharedPlanGuard guard,
     std::optional<plan::SharedPartitionOrder> order, plan::PlannerTrace* trace) {
   // This throwaway tree supplies the output schema only. Honor the policy without
   // crediting a sharing opportunity that may exist only in the unused fallback.
@@ -450,16 +454,16 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
   if (!first.ok()) {
     // An optional physical shape may cost more to construct than the ordinary tree.
     if (profile == nullptr) {
-      return build(original, nullptr, trace);
+      return build_original(original, nullptr, trace);
     }
     DeclineGuard(profile, "candidate_build_failed");
-    ARROW_ASSIGN_OR_RAISE(auto fallback, build(original, profile->Child(1), trace));
+    ARROW_ASSIGN_OR_RAISE(auto fallback, build_original(original, profile->Child(1), trace));
     profile->set_detail("original plan after planning fallback");
     return std::make_unique<ProfiledOperator>(std::move(fallback), profile);
   }
-  auto guarded = std::make_unique<VerifiedPlanOperator>(proof, std::move(fast), std::move(original),
-                                                        build, build_fast, std::move(schema),
-                                                        *std::move(first), std::move(order));
+  auto guarded = std::make_unique<VerifiedPlanOperator>(
+      proof, std::move(fast), std::move(original), build, build_fast, build_original,
+      std::move(schema), *std::move(first), std::move(order));
   if (profile == nullptr) {
     return guarded;
   }
@@ -471,16 +475,21 @@ arrow::Result<std::unique_ptr<Operator>> MakeVerifiedPlan(
 
 arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
     plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
-    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, plan::PlannerTrace* trace) {
+    DimensionPlanBuilder build, DimensionPlanBuilder build_fast, plan::PlannerTrace* trace,
+    DimensionPlanBuilder build_original) {
+  if (build_original == nullptr) {
+    build_original = build;
+  }
   auto order = plan::FullyOrderedJoin(original) == nullptr
                    ? plan::SharedPartitionTopN(original, trace)
                    : std::nullopt;
   if (order && !RequestBoundaryRow(fast, *order, trace)) {
     DeclineGuard(profile, "boundary_row_unavailable");
-    return build(original, profile, trace);
+    return build_original(original, profile, trace);
   }
   return MakeVerifiedPlan(Proof::kUniqueDimension, std::move(fast), std::move(original), profile,
-                          build, build_fast, SharedPlanGuard::kNone, std::move(order), trace);
+                          build, build_fast, build_original, SharedPlanGuard::kNone,
+                          std::move(order), trace);
 }
 
 arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
@@ -497,7 +506,7 @@ arrow::Result<std::unique_ptr<Operator>> MakeGuardedSharedGroups(
     }
   }
   return MakeVerifiedPlan(Proof::kSharedGroups, std::move(fast), plan, profile, independent,
-                          combined, guard, std::move(order), trace);
+                          combined, independent, guard, std::move(order), trace);
 }
 
 }  // namespace antb1::exec

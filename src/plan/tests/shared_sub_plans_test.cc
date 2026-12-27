@@ -868,6 +868,21 @@ TEST_F(SharedSubPlansFilteredGroupsTest, OrderedJoinSharesTwoLookupBandsWithInde
   }
 }
 
+TEST_F(SharedSubPlansFilteredGroupsTest, DeferredLookupSplitsExactlyTwoDoubleSums) {
+  const auto lookup = std::make_shared<testing::FakeTable>(packets_->schema(), 20);
+  ASSERT_TRUE(catalog_.Register("lookup", lookup).ok());
+  const auto pair = std::format("SELECT a.n AS x,b.n AS y FROM ({}) a JOIN ({}) b ON a.slot=b.slot",
+                                BandSum(4), BandSum(7));
+  const auto groups = Combined(pair + " ORDER BY x,y");
+  ASSERT_EQ(groups.size(), 1U);
+  EXPECT_TRUE(groups.front().separate_partition_states);
+  EXPECT_TRUE(groups.front().widens_join_build);
+  const auto third = std::format(" JOIN ({}) c ON b.slot=c.slot", BandSum(8));
+  EXPECT_TRUE(Combined(pair + third + " ORDER BY x,y").empty());
+  lookup->WithStats(0, 1, {.min = 1, .max = 5, .rows = 20});
+  EXPECT_TRUE(Combined(pair + " ORDER BY x,y").empty());
+}
+
 TEST_F(SharedSubPlansFilteredGroupsTest, PartialTopNSharesOnlyExactScanLookupGroups) {
   auto lookup = std::make_shared<testing::FakeTable>(packets_->schema(), 20);
   lookup->WithStats(0, 0, {.min = 1, .max = 20, .rows = 20})

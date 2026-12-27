@@ -2330,7 +2330,9 @@ with none of them beside it is a filter the run declined.
     `dimension_fallbacks` counts retries
     with the original plan, which appears as a second input when executed. Inside the guarded plan,
     grouped branches that differ only by an integer or DATE equality on a retained key can share
-    one aggregate. Each reader filters the materialized groups for its own value. The guarded
+    one aggregate. Each reader filters the materialized groups for its own value. For a DOUBLE
+    SUM over a single partial SUM, two readers can share a fact scan while keeping separate
+    accumulation states, as in `SharedGroupPartitions` below. The guarded
     input reports `shared_rows` for a completed shared build. Its `shared_fallbacks` counter
     includes retries that keep the deferred lookup and run the per-value aggregates independently.
   - `SharedGroupPartitions` shows grouped readers sharing a fact scan and lookup join.
@@ -2338,7 +2340,8 @@ with none of them beside it is a filter the run declined.
     accumulation state. Exact aggregates under a guarded Top-N can share a grouped result that retains
     the lookup value in its grouping keys. Each reader filters `source=shared#N` for its own value.
     The guard checks for ties in the returned sort keys and at the limit boundary before returning rows.
-    `split_scan_parts` counts fact parts processed by the shared producers.
+    `split_scan_parts` counts each fact part processed by a shared producer once.
+    The producer's `local_rows` and `local_groups` include both accumulation states.
     `split_rows_0` and `split_rows_1` count joined rows routed to the first and second aggregate
     states in reader order. These counters are summed across producers. `shared_fallbacks` records
     a retry with the independent aggregates.
