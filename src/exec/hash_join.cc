@@ -785,7 +785,7 @@ arrow::Status PrepareBuilds(std::span<const std::shared_ptr<JoinBuild>> builds, 
   }
   for (const auto& build : builds | std::views::reverse) {
     if (build->component_filter() && build->spec()->keys().size() == 1 &&
-        build->PrepareComponentFilter(ctx)) {
+        build->CanPairWithBloom(*builds.back()->table()) && build->PrepareComponentFilter(ctx)) {
       break;
     }
   }

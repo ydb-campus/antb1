@@ -6955,6 +6955,35 @@ TEST_F(HashJoinPlanTest, ADirectBuildTakesNoRowFilterAndStillPrunesParts) {
   }
 }
 
+TEST_F(HashJoinTest, SparseBitmapRequiresAnEligiblePrimaryBloom) {
+  // A SEMI build can publish a Bloom even when it exceeds this probe's row-filter limit.
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
+  const auto primary = ScanBuild(
+      plan::JoinKind::kSemi, KeyTable("s", 1, kRows + 1, [](int64_t i) { return i * 128; }), {0});
+  const auto later = ScanBuild(KeyTable("b", 1, kRows, [](int64_t i) { return i * 12; }), {0});
+  later->EnableComponentFilter({1, -1}, kRows);
+  const std::array builds{later, primary};
+  for (const int64_t limit : {kRows, kRows + 1}) {
+    SCOPED_TRACE(limit);
+    later->SetMaxBloomRows(limit);
+    std::atomic<bool> used = false;
+    auto ctx = ContextOf(nullptr, 4096);
+    ctx.composite_filter_used = &used;
+    ASSERT_TRUE(PrepareBuilds(builds, ctx).ok());
+    ASSERT_EQ(primary->table()->layout(), JoinTable::Layout::kHashed);
+    ASSERT_NE(primary->key_filter(), nullptr);
+    EXPECT_FALSE(primary->key_filter()->range_only());
+    const bool eligible = primary->table()->num_rows() <= limit;
+    if (const auto& candidate = later->component_filter(); candidate.has_value()) {
+      EXPECT_EQ(candidate->bitmap != nullptr, eligible);
+    } else {
+      FAIL() << "Missing scan filter candidate";
+    }
+    EXPECT_EQ(used.load(), eligible);
+    ReleaseBuilds(builds);
+  }
+}
+
 TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
   // The outlier keeps the first build hashed and its span too wide for a bitmap.
   // The later build is direct, but too large to publish its individual keys.
@@ -6970,6 +6999,7 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
                       {high, "4", "4", "2", high, std::to_string(kRows - 1)}};
   enum class Case : std::uint8_t {
     kBoth,
+    kPushed,
     kSmallProbe,
     kRetry,
     kDisabled,
@@ -6978,7 +7008,8 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
     kDirect
   };
   using enum Case;
-  for (const Case which : {kBoth, kSmallProbe, kRetry, kDisabled, kResidual, kSameKey, kDirect}) {
+  for (const Case which :
+       {kBoth, kPushed, kSmallProbe, kRetry, kDisabled, kResidual, kSameKey, kDirect}) {
     SCOPED_TRACE(static_cast<int>(which));
     // Both parts overlap both builds. The bitmap rejects NULL and holes in the span,
     // the Bloom filter can reject ids 1 and 5, and both endpoints must survive.
@@ -6986,9 +7017,16 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
         KeyTable("p", 2, 4, [&kKeys](int64_t i) { return kKeys[static_cast<std::size_t>(i)]; });
     constexpr int64_t kMinProbeRows = int64_t{16} * 1024 * 1024;
     probe->set_claimed_rows(which == kSmallProbe ? kMinProbeRows - 1 : kMinProbeRows);
-    auto inner = std::get<plan::JoinNode>(*JoinOf(ScanOf(probe, "p"),
-                                                  ScanOf(which == kDirect ? direct : lower, "l"),
-                                                  {id}, {MixedColumn("l", 0)}));
+    auto input = ScanOf(probe, "p");
+    if (which == kPushed) {
+      // Reading the Bloom key for a predicate must not make it hash ids 3 and 7 before
+      // the bitmap has a chance to reject them.
+      input = Node(plan::FilterNode{
+          .input = input,
+          .predicates = {testing::Compare(id, plan::CompareOp::kGe, testing::BigInt(0))}});
+    }
+    auto inner = std::get<plan::JoinNode>(*JoinOf(
+        input, ScanOf(which == kDirect ? direct : lower, "l"), {id}, {MixedColumn("l", 0)}));
     if (which == kDisabled) {
       inner.probe_row_filter = std::make_shared<const plan::ProbeRowFilterBinding>(
           plan::ProbeRowFilterBinding{.disabled = true, .local = true});
@@ -7022,7 +7060,7 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
     }
     EXPECT_EQ(MetricOf(*scan, "key_filter").value_or(0), which == kDisabled ? 0 : 1);
     // The override only clears the ordinary filter. Additional exact filters are independent.
-    const bool bitmap = which == kBoth || which == kDisabled;
+    const bool bitmap = which == kBoth || which == kPushed || which == kDisabled;
     EXPECT_EQ(MetricOf(*scan, "key_exact_filter").value_or(0), bitmap ? 1 : 0);
     const auto exact = MetricOf(*scan, "key_exact_dropped").value_or(0);
     const auto bloom = MetricOf(*scan, "key_dropped").value_or(0);

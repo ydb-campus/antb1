@@ -187,6 +187,11 @@ class JoinBuild {
   // Only for a build used by a single scan pipeline. Larger builds cannot supply
   // a Bloom row filter to that scan but may still prune whole parts.
   void SetMaxBloomRows(int64_t rows) { max_bloom_rows_ = rows; }
+  // The limit on a later INNER build applies to every Bloom probe on this scan, even
+  // when the innermost build (e.g. SEMI) could not omit its Bloom allocation.
+  [[nodiscard]] bool CanPairWithBloom(const JoinTable& innermost) const {
+    return max_bloom_rows_ && innermost.num_rows() <= *max_bloom_rows_;
+  }
   // Only for a build dedicated to a distinct intersection. Its only reader collects
   // the dictionary ID at this build field and ignores all other join output columns.
   void UseTupleIds(int field) { tuple_id_field_ = field; }

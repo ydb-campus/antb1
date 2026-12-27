@@ -318,6 +318,16 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
           auto exact_filter,
           MakeExactScanFilter(exact.keys, column, *scan_schema_, ctx.pool, exact_key_dropped_));
       if (filter != nullptr) {
+        // A pushed predicate can already name the Bloom column. The conjunction reads
+        // each column at its first occurrence, so in that case put the direct bitmap
+        // first to keep the Bloom lookup from hashing rows the bitmap will reject.
+        if (key_scan_->filter && !exact.keys->has_exact_keys()) {
+          const auto& pushed = filter->columns();
+          const int bloom = ScanPositionOf(key_scan_->column);
+          if (std::ranges::find(pushed, bloom) < std::ranges::find(pushed, column)) {
+            std::swap(filter, exact_filter);
+          }
+        }
         ARROW_ASSIGN_OR_RAISE(filter,
                               MakeBothScanFilters(std::move(filter), std::move(exact_filter)));
       } else {
