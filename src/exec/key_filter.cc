@@ -23,6 +23,8 @@ namespace antb1::exec {
 namespace {
 
 constexpr int64_t kSpanPerKey = 8;
+// Cap both kinds of single-key bitmap at 512 KiB.
+constexpr int64_t kMaxBitmapSpan = int64_t{4} * 1024 * 1024;
 
 // Visit one component a chunk at a time. Both passes can decline the filter early.
 template <class Visit>
@@ -47,7 +49,7 @@ bool VisitComponent(std::span<const std::shared_ptr<arrow::RecordBatch>> chunks,
 }  // namespace
 
 KeyFilter::KeyFilter() {
-  // Range-only filters and exact component bitmaps have no hashes. With a zero block
+  // Range-only filters and standalone bitmaps have no hashes. With a zero block
   // mask, every hash selects this all-ones block and passes the ordinary Bloom test.
   static constexpr auto kPassThrough = [] {
     std::array<std::uint32_t, kWordsPerBlock> block{};
@@ -98,6 +100,53 @@ arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(
   return filter;
 }
 
+std::shared_ptr<KeyFilter> KeyFilter::AllocateBitmap(int64_t low, int64_t span,
+                                                     MemoryBudget* budget) {
+  const int64_t words = (span + 63) / 64;
+  const int64_t bytes = words * Narrow<int64_t>(sizeof(std::uint64_t));
+  // SampleRejectsKeys declines under pressure. Avoid charging a bitmap that would
+  // itself cross that threshold, then recheck in case another task reserved memory.
+  if (budget != nullptr) {
+    const auto limit = budget->limit();
+    if (limit && budget->bytes_allocated() > (*limit / 2) - bytes) {
+      return nullptr;
+    }
+  }
+  auto filter = std::shared_ptr<KeyFilter>(new KeyFilter());
+  filter->memory_.Reset(budget);
+  if (!filter->memory_.Resize(bytes).ok() || (budget != nullptr && budget->under_pressure())) {
+    return nullptr;
+  }
+  filter->exact_bits_.resize(Narrow<std::size_t>(words));
+  filter->exact_base_ = static_cast<std::uint64_t>(low);
+  return filter;
+}
+
+std::shared_ptr<const KeyFilter> KeyFilter::TryMakeOffsetBitmap(
+    int64_t low, std::span<const std::uint32_t> offsets, MemoryBudget* budget) {
+  // The last offset counts all indexed rows. Even with duplicates it bounds the number
+  // of distinct keys, so a dense or oversized index can decline before allocating.
+  const auto span = Narrow<int64_t>(offsets.size() - 1);
+  if (span > kMaxBitmapSpan || offsets.back() > span / kSpanPerKey) {
+    return nullptr;
+  }
+  try {
+    auto filter = AllocateBitmap(low, span, budget);
+    if (!filter) {
+      return nullptr;
+    }
+    for (std::size_t i = 0; i + 1 < offsets.size(); ++i) {
+      if (offsets[i] != offsets[i + 1]) {
+        filter->exact_bits_[i / 64] |= std::uint64_t{1} << (i % 64);
+        ++filter->keys_;
+      }
+    }
+    return filter;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
 std::shared_ptr<const KeyFilter> KeyFilter::TryMakeComponentBitmap(
     std::span<const std::shared_ptr<arrow::RecordBatch>> chunks, int column, MemoryBudget* budget) {
   if (budget != nullptr && budget->under_pressure()) {
@@ -120,23 +169,10 @@ std::shared_ptr<const KeyFilter> KeyFilter::TryMakeComponentBitmap(
       return nullptr;
     }
     const int64_t span = high - low + 1;
-    const int64_t words = (span + 63) / 64;
-    const int64_t bytes = words * Narrow<int64_t>(sizeof(std::uint64_t));
-    // SampleRejectsKeys declines under pressure. Avoid charging a bitmap that would
-    // itself cross that threshold, then recheck in case another task reserved memory.
-    if (budget != nullptr) {
-      const auto limit = budget->limit();
-      if (limit && budget->bytes_allocated() > (*limit / 2) - bytes) {
-        return nullptr;
-      }
-    }
-    auto filter = std::shared_ptr<KeyFilter>(new KeyFilter());
-    filter->memory_.Reset(budget);
-    if (!filter->memory_.Resize(bytes).ok() || (budget != nullptr && budget->under_pressure())) {
+    auto filter = AllocateBitmap(low, span, budget);
+    if (!filter) {
       return nullptr;
     }
-    filter->exact_bits_.resize(Narrow<std::size_t>(words));
-    filter->exact_base_ = static_cast<std::uint64_t>(low);
     // Repeated component values are common in composite keys. Only count the first insertion.
     const auto insert = [&](const auto& values) {
       for (int64_t row = 0; row < values.length(); ++row) {
@@ -217,7 +253,6 @@ void KeyFilter::TryBuildExactBitmap() {
   const auto high = Int128ToInt64(key_values_.back());
   // For a sparse, bounded integer span the bitmap gives an exact scan test without hashing.
   // Limit it to 512 KiB so a wider span can keep using the Bloom filter.
-  constexpr int64_t kMaxBitmapSpan = int64_t{4} * 1024 * 1024;
   if (low && high) {
     const Int128 span = Int128{*high} - Int128{*low} + 1;
     if (span <= kMaxBitmapSpan &&

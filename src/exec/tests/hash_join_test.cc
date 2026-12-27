@@ -6955,6 +6955,86 @@ TEST_F(HashJoinPlanTest, ADirectBuildTakesNoRowFilterAndStillPrunesParts) {
   }
 }
 
+TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
+  // The outlier keeps the first build hashed and its span too wide for a bitmap.
+  // The later build is direct, but too large to publish its individual keys.
+  const auto lower = KeyTable("l", 1, 5, [](int64_t i) { return i == 4 ? 8'388'608 : i * 2; });
+  const auto direct = KeyTable("l", 1, 4, [](int64_t i) { return i * 2; });
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
+  constexpr int64_t kHigh = (kRows - 2) * 12;
+  constexpr std::array<std::optional<int64_t>, 8> kKeys{-12, 0, std::nullopt, 1, kHigh, 0, 1, 1};
+  const auto build = KeyTable("b", 1, kRows, [](int64_t i) { return (i - 1) * 12; });
+  const auto id = Column(1, "pid", LogicalType::kBigInt);
+  const auto high = std::to_string(kHigh);
+  const Rows expected{{"-12", "0", "0", "0", "-12", "0"},
+                      {high, "4", "4", "2", high, std::to_string(kRows - 1)}};
+  enum class Case : std::uint8_t {
+    kBoth,
+    kSmallProbe,
+    kRetry,
+    kDisabled,
+    kResidual,
+    kSameKey,
+    kDirect
+  };
+  using enum Case;
+  for (const Case which : {kBoth, kSmallProbe, kRetry, kDisabled, kResidual, kSameKey, kDirect}) {
+    SCOPED_TRACE(static_cast<int>(which));
+    // Both parts overlap both builds. The bitmap rejects NULL and holes in the span,
+    // the Bloom filter can reject ids 1 and 5, and both endpoints must survive.
+    const auto probe =
+        KeyTable("p", 2, 4, [&kKeys](int64_t i) { return kKeys[static_cast<std::size_t>(i)]; });
+    constexpr int64_t kMinProbeRows = int64_t{16} * 1024 * 1024;
+    probe->set_claimed_rows(which == kSmallProbe ? kMinProbeRows - 1 : kMinProbeRows);
+    auto inner = std::get<plan::JoinNode>(*JoinOf(ScanOf(probe, "p"),
+                                                  ScanOf(which == kDirect ? direct : lower, "l"),
+                                                  {id}, {MixedColumn("l", 0)}));
+    if (which == kDisabled) {
+      inner.probe_row_filter = std::make_shared<const plan::ProbeRowFilterBinding>(
+          plan::ProbeRowFilterBinding{.disabled = true, .local = true});
+    } else if (which == kResidual) {
+      // Only id 6 overflows. Applying the later bitmap before this join would hide it.
+      const auto large = ConstantOf(std::numeric_limits<int64_t>::max() / 5);
+      inner.residual.push_back(
+          Condition(plan::CompareOp::kGe, 0, Times(ColumnAt(1, LogicalType::kBigInt), large)));
+    }
+    const auto outer =
+        JoinOf(Node(std::move(inner)), ScanOf(build, "b"),
+               {which == kSameKey ? id : MixedColumn("p", 0)}, {MixedColumn("b", 0)});
+    std::atomic<bool> used = false;
+    auto ctx = ContextOf(nullptr, 4096);
+    ctx.composite_filter_used = which == kRetry ? nullptr : &used;
+    ProfileNode profile(true);
+    const auto result = RunPlan(PlanOf(outer, 6), ctx, &profile);
+    if (which == kResidual) {
+      EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
+      EXPECT_FALSE(used.load());
+      continue;
+    }
+    ASSERT_TRUE(result.ok()) << result.status();
+    const Rows same_key{{"-12", "0", "0", "0", "0", "1"}};
+    EXPECT_EQ(RowsOf(**result), which == kSameKey ? same_key : expected);
+    EXPECT_EQ(DirectBuildsIn(profile), which == kDirect ? 2 : 1);
+    const ProfileNode* scan = &profile;
+    while (scan->name() != "Scan") {
+      ASSERT_FALSE(scan->children().empty());
+      scan = scan->children().front();
+    }
+    EXPECT_EQ(MetricOf(*scan, "key_filter").value_or(0), which == kDisabled ? 0 : 1);
+    // The override only clears the ordinary filter. Additional exact filters are independent.
+    const bool bitmap = which == kBoth || which == kDisabled;
+    EXPECT_EQ(MetricOf(*scan, "key_exact_filter").value_or(0), bitmap ? 1 : 0);
+    const auto exact = MetricOf(*scan, "key_exact_dropped").value_or(0);
+    const auto bloom = MetricOf(*scan, "key_dropped").value_or(0);
+    EXPECT_EQ(exact, bitmap ? 4 : 0);
+    EXPECT_EQ(bloom + exact + scan->rows(), 8);
+    EXPECT_EQ(used.load(), bitmap);
+    if (which == kBoth) {
+      EXPECT_GT(bloom, 0);
+    }
+  }
+}
+
 TEST_F(HashJoinPlanTest, LargeBuildKeepsPartPruningAcrossTheRowFilterShareThreshold) {
   // The upper build spans two parts, with a duplicate negative minimum. Its sparse
   // direct index can filter rows through the lower join when the scan is large enough.

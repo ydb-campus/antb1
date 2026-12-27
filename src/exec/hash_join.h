@@ -148,9 +148,9 @@ class JoinBuild {
     composite_pruning_ = CompositePruning{.columns = columns, .ranges = std::nullopt};
   }
   [[nodiscard]] const auto& composite_pruning() const { return composite_pruning_; }
-  // An inner join above another probe can reject rows on either equality alone. A negative
-  // column means that component cannot safely reach the scan. PrepareBuilds publishes at most
-  // one bitmap per pipeline, separate from key_filter() whose consumers expect a single key.
+  // An inner join above another probe can reject rows on one integer equality alone. A negative
+  // column means that component is absent or cannot safely reach the scan. PrepareBuilds
+  // publishes at most one bitmap per pipeline, separate from key_filter() and part pruning.
   struct ComponentFilter {
     std::array<int, 2> columns;
     int64_t max_rows;

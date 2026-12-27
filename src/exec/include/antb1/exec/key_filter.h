@@ -176,12 +176,17 @@ class KeyFilter {
   }
   [[nodiscard]] std::span<const Int128> published_keys() const { return key_values_; }
 
-  // The key count used for Bloom sizing, or the distinct values in a component bitmap.
+  // The key count used for Bloom sizing, or the distinct values in a standalone bitmap.
   [[nodiscard]] int64_t keys() const { return keys_; }
   [[nodiscard]] int64_t bytes() const { return memory_.bytes(); }
 
  private:
+  friend class JoinTable;
   KeyFilter();
+  // A standalone exact bitmap has no hash or part filter. Its caller handles std::bad_alloc.
+  static std::shared_ptr<KeyFilter> AllocateBitmap(int64_t low, int64_t span, MemoryBudget* budget);
+  static std::shared_ptr<const KeyFilter> TryMakeOffsetBitmap(
+      int64_t low, std::span<const std::uint32_t> offsets, MemoryBudget* budget);
 
   // One block a cache line, eight 32-bit words of it.
   static constexpr std::size_t kWordsPerBlock = 8;

@@ -364,6 +364,10 @@ class JoinTable {
   // per column, requested once at build time only for a probe scan that can prune parts.
   using KeyRanges = std::array<plan::IntegerRange, 2>;
   [[nodiscard]] std::optional<KeyRanges> CompositeRanges() const;
+  // An optional exact row filter over a sparse direct index of one ordinary INTEGER or BIGINT
+  // key. Independent of the keys published for part pruning. Returns null for other builds,
+  // a span needing more than 512 KiB, or insufficient budget.
+  [[nodiscard]] std::shared_ptr<const KeyFilter> TryMakeDirectBitmap(MemoryBudget* budget) const;
   [[nodiscard]] Layout layout() const { return layout_; }
   // The key values the direct layout covers, from its smallest key to its largest: the count of
   // slots, so every key outside it is one this build does not hold. Zero for the hashed layout,

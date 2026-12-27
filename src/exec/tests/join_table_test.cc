@@ -558,6 +558,106 @@ TEST_F(JoinTableTest, KeySpanCountsTheDirectIndexSlotsAndIsZeroWithoutOne) {
   EXPECT_EQ(span({std::nullopt, std::nullopt}), std::pair(JoinTable::Layout::kHashed, int64_t{0}));
 }
 
+TEST_F(JoinTableTest, DirectBitmapCoversOnlyIndexedRowsAndReleasesItsReservation) {
+  BuildData data({LogicalType::kInteger});
+  data.Add(0, {Int32s({-64, -1, 0, 7})}, Bools({true, true, true, false}))
+      .Add(1, {Int32s({0, 1, 64, std::nullopt})});
+  const auto table = BuildTable(data, nullptr).ValueOrDie();
+  ASSERT_EQ(table->layout(), JoinTable::Layout::kDirect);
+  ASSERT_TRUE(table->has_null());
+  // The span of 129 needs three words. Decline even a reservation that would fit
+  // if it would put the scan under pressure.
+  MemoryBudget tight(47);
+  EXPECT_EQ(table->TryMakeDirectBitmap(&tight), nullptr);
+  EXPECT_EQ(tight.max_memory(), 0);
+  MemoryBudget budget(48);
+  {
+    const auto filter = table->TryMakeDirectBitmap(&budget);
+    ASSERT_NE(filter, nullptr);
+    EXPECT_EQ(budget.bytes_allocated(), 24);
+    EXPECT_EQ(filter->bytes(), 24);
+    EXPECT_EQ(filter->keys(), 5);
+    EXPECT_TRUE(filter->has_exact_bitmap());
+    EXPECT_FALSE(filter->prunes_parts());
+    EXPECT_FALSE(filter->has_exact_keys());
+    EXPECT_TRUE(filter->MayContain(0));
+    for (int64_t key = -65; key <= 129; ++key) {
+      EXPECT_EQ(filter->ContainsExact(key),
+                (key == -64 || key == -1 || key == 0 || key == 1 || key == 64))
+          << key;
+    }
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(JoinTableTest, DirectBitmapRequiresSparseOrdinarySignedKeys) {
+  const auto build = [](LogicalType type, const std::vector<std::optional<int64_t>>& values,
+                        bool null_equal = false) {
+    BuildData data({type});
+    data.Add(0, {IntegersOf(type, values)});
+    const auto spec =
+        JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {null_equal}).ValueOrDie();
+    return Assemble(spec, MakeParts(data, spec).ValueOrDie(), nullptr).ValueOrDie();
+  };
+  constexpr auto kMin = std::numeric_limits<int64_t>::min();
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  // Exactly eight slots per indexed row, at each end of the signed domain.
+  for (const int64_t low : {kMin, kMax - 15}) {
+    const auto table = build(LogicalType::kBigInt, {low, low + 15});
+    const auto filter = table->TryMakeDirectBitmap(nullptr);
+    ASSERT_NE(filter, nullptr);
+    EXPECT_TRUE(filter->ContainsExact(low));
+    EXPECT_TRUE(filter->ContainsExact(low + 15));
+    EXPECT_FALSE(filter->ContainsExact(low + 1));
+    EXPECT_FALSE(filter->ContainsExact(low == kMin ? kMax : kMin));
+  }
+  for (const auto& table :
+       {build(LogicalType::kInteger, {0, 14}), build(LogicalType::kInteger, {0, 0, 15}),
+        build(LogicalType::kBigInt, {0, 15}, true), build(LogicalType::kSmallInt, {0, 15}),
+        build(LogicalType::kDate, {0, 15})}) {
+    ASSERT_EQ(table->layout(), JoinTable::Layout::kDirect);
+    EXPECT_EQ(table->TryMakeDirectBitmap(nullptr), nullptr);
+  }
+  EXPECT_EQ(build(LogicalType::kBigInt, {kMin, kMax})->TryMakeDirectBitmap(nullptr), nullptr);
+  EXPECT_EQ(build(LogicalType::kBigInt, {std::nullopt})->TryMakeDirectBitmap(nullptr), nullptr);
+}
+
+TEST_F(JoinTableTest, DirectBitmapBoundsTheSpanIndependentlyOfKeyPublication) {
+  constexpr int64_t kMaxSpan = int64_t{4} * 1024 * 1024;
+  std::vector<std::optional<int64_t>> keys;
+  for (int64_t key = 0; key < kMaxSpan; key += 32) {
+    keys.emplace_back(key);
+  }
+  keys.emplace_back(kMaxSpan - 1);
+  for (const int64_t last : {kMaxSpan - 1, kMaxSpan}) {
+    keys.back() = last;
+    BuildData data({LogicalType::kBigInt});
+    data.Add(0, {Int64s(keys)});
+    const auto spec = JoinBuildSpec::Make(data.schema(), data.keys()).ValueOrDie();
+    const auto parts = MakeParts(data, spec).ValueOrDie();
+    auto builder = JoinTableBuilder::Make(spec, 1, nullptr, 1, nullptr).ValueOrDie();
+    ASSERT_TRUE(builder->Add(0, parts.front()).ok());
+    ASSERT_TRUE(builder->Merged().ok());
+    const auto published = builder->MakeKeyFilter(0).ValueOrDie();
+    ASSERT_NE(published, nullptr);
+    const auto table = builder->Finish().ValueOrDie();
+    ASSERT_EQ(table->layout(), JoinTable::Layout::kDirect);
+    const auto filter = table->TryMakeDirectBitmap(nullptr);
+    EXPECT_TRUE(published->range_only());
+    EXPECT_FALSE(published->has_exact_keys());
+    EXPECT_FALSE(published->has_exact_bitmap());
+    if (last == kMaxSpan) {
+      EXPECT_EQ(filter, nullptr);
+    } else {
+      ASSERT_NE(filter, nullptr);
+      EXPECT_EQ(filter->bytes(), kMaxSpan / 8);
+      EXPECT_EQ(filter->keys(), table->num_rows());
+      EXPECT_TRUE(filter->ContainsExact(last));
+      EXPECT_FALSE(filter->ContainsExact(last - 1));
+    }
+  }
+}
+
 // Only the sparse half of the rule asks the budget (ADR 0026's C5a): an index of more than an
 // eighth of the limit, or one that does not fit in what is still free, is not taken, because a
 // build that would fail its budget on an index is better hashed than failed. A key dense enough for

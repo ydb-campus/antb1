@@ -46,6 +46,23 @@ std::shared_ptr<arrow::Schema> FieldsOf(const plan::Table& table, const std::vec
   return arrow::schema(std::move(out));
 }
 
+// An exact filter from a later join runs before the ordinary Bloom filter. A direct bitmap
+// needs no expansion to a list of constants, even above the key publication limit.
+arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeExactScanFilter(
+    const std::shared_ptr<const KeyFilter>& keys, int column, const arrow::Schema& schema,
+    arrow::MemoryPool* pool, const std::shared_ptr<std::atomic<int64_t>>& dropped) {
+  if (!keys->has_exact_keys()) {
+    return MakeKeyScanFilter(keys, column, dropped);
+  }
+  ARROW_ASSIGN_OR_RAISE(const auto type, plan::FromArrow(*schema.field(column)->type()));
+  plan::Predicate membership{.kind = plan::Predicate::Kind::kIn,
+                             .column = plan::BoundColumn{.index = column, .type = type}};
+  for (const Int128 key : keys->published_keys()) {
+    membership.values.push_back(plan::Constant{.type = type, .value = key});
+  }
+  return MakeScanFilter({std::move(membership)}, schema, pool, nullptr, dropped);
+}
+
 // A sparse build can still cover the whole probe. Read one key-only batch before committing this
 // part to the filtered decoder. Failure to obtain a sample leaves the ordinary scan in charge.
 bool SampleRejectsKeys(const plan::Table& table, int64_t part, int field, const KeyFilter& filter,
@@ -294,18 +311,12 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
     if (key_scan_.has_value() && key_scan_->exact.has_value()) {
       const auto& exact = *key_scan_->exact;
       const int column = ScanPositionOf(exact.column);
-      ARROW_ASSIGN_OR_RAISE(const auto type, plan::FromArrow(*scan_schema_->field(column)->type()));
-      plan::Predicate membership{.kind = plan::Predicate::Kind::kIn,
-                                 .column = plan::BoundColumn{.index = column, .type = type}};
-      for (const Int128 key : exact.keys->published_keys()) {
-        membership.values.push_back(plan::Constant{.type = type, .value = key});
-      }
       if (profile() != nullptr) {
         exact_key_dropped_ = std::make_shared<std::atomic<int64_t>>(0);
       }
-      ARROW_ASSIGN_OR_RAISE(auto exact_filter,
-                            MakeScanFilter({std::move(membership)}, *scan_schema_, ctx.pool,
-                                           nullptr, exact_key_dropped_));
+      ARROW_ASSIGN_OR_RAISE(
+          auto exact_filter,
+          MakeExactScanFilter(exact.keys, column, *scan_schema_, ctx.pool, exact_key_dropped_));
       if (filter != nullptr) {
         ARROW_ASSIGN_OR_RAISE(filter,
                               MakeBothScanFilters(std::move(filter), std::move(exact_filter)));

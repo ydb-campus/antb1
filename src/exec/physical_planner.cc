@@ -2303,8 +2303,9 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
       .shared_group_prefilter = join->shared_group_prefilter};
 }
 
-// A missing component proves the pair absent. Only offer this additional work when it
-// saves an intervening join and the probe is large enough to amortize building a bitmap.
+// A missing integer key (or one component of a pair) proves the row cannot match.
+// Only offer this work when it saves an intervening join and the probe is large enough
+// to amortize building a bitmap.
 // Check the mapping once per pipeline, before Prepare and before any part can read it.
 void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds,
                           std::span<const int64_t> kept) {
@@ -2316,8 +2317,9 @@ void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& buil
     const auto at = joins - 1 - i;
     const auto& build = builds.builds[at];
     const auto& spec = *build->spec();
-    if (build->kind() != plan::JoinKind::kInner || spec.keys().size() != 2 ||
-        spec.any_null_equal()) {
+    const bool single = spec.keys().size() == 1;
+    if (build->kind() != plan::JoinKind::kInner || (!single && spec.keys().size() != 2) ||
+        spec.any_null_equal() || (single && !spec.direct_candidate())) {
       continue;
     }
     if (build_limit == 0) {
@@ -2333,12 +2335,13 @@ void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& buil
           static_cast<int64_t>(std::min<Int128>(kMaxBuildRows, *rows / kFilterBuildShare));
     }
     std::array<int, 2> columns{-1, -1};
-    for (std::size_t k = 0; k < columns.size(); ++k) {
+    for (std::size_t k = 0; k < spec.keys().size(); ++k) {
       const auto type = spec.keys()[k].type;
       if (type != plan::LogicalType::kInteger && type != plan::LogicalType::kBigInt) {
         continue;
       }
-      const auto key = ProbeKeyAt(scan, &builds, std::nullopt, i, k);
+      const auto key =
+          ProbeKeyAt(scan, &builds, std::nullopt, i, single ? std::nullopt : std::optional{k});
       if (!key || key->crosses_probe_error_check) {
         continue;
       }
@@ -2348,6 +2351,12 @@ void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& buil
           schema->field(field)->type()->id() ==
               (type == plan::LogicalType::kInteger ? arrow::Type::INT32 : arrow::Type::INT64)) {
         columns[k] = key->column;
+      }
+    }
+    if (single && columns[0] >= 0) {
+      const auto inner = ProbeKeyAt(scan, &builds, std::nullopt, 0);
+      if (!inner || inner->column == columns[0]) {
+        continue;
       }
     }
     if (columns[0] >= 0 || columns[1] >= 0) {
@@ -2641,6 +2650,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
   std::optional<TableScanOperator::KeyScan> narrow_filter;
   std::optional<TableScanOperator::KeyScan> range_filter;
   std::vector<TableScanOperator::ExactKeyScan> exact;
+  const JoinBuild::ComponentFilter* direct = nullptr;
   const JoinBuild::ComponentFilter* component = nullptr;
   const plan::ProbeRowFilterBinding* component_setting = nullptr;
   bool choose_rows = true;
@@ -2702,6 +2712,15 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     if (add_exact) {
       exact.push_back({.keys = filter, .column = key->column});
     }
+    // A later direct build can shrink the selection before an earlier Bloom lookup.
+    // Keep the published key list and the small IN-list path independent of this bitmap.
+    const auto& candidate = key->build->component_filter();
+    const bool add_direct = candidate && candidate->bitmap && !prune_only && row_filter &&
+                            row_filter->column != key->column &&
+                            !row_filter->filter->has_exact_bitmap();
+    if (add_direct) {
+      direct = &*candidate;
+    }
     const bool narrow = !filter_rows && !choose_rows && !row_filter && !narrow_filter &&
                         CanFilterRows(scan, *key, part);
     if (filter_rows) {
@@ -2730,7 +2749,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     }
     if (slot != nullptr) {
       // Report only gates evaluated above. Never re-open a part or export its key bounds.
-      const bool accepted = filter_rows || add_exact || narrow || range;
+      const bool accepted = filter_rows || add_exact || add_direct || narrow || range;
       std::string_view reason = "ineligible";
       if (accepted) {
         reason = "candidate";
@@ -2748,7 +2767,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
                    {"row_filter", filter_rows},
                    {"narrow", narrow},
                    {"try_exact", try_exact},
-                   {"exact", add_exact},
+                   {"exact", add_exact || add_direct},
                    {"try_range", try_range},
                    {"range", range}});
     }
@@ -2766,6 +2785,9 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
       row_filter = TableScanOperator::KeyScan{.filter = nullptr};
     }
     row_filter->exact = std::move(*extra);
+  } else if (direct != nullptr && row_filter) {
+    row_filter->exact =
+        TableScanOperator::ExactKeyScan{.keys = direct->bitmap, .column = direct->column};
   }
   // Prefer every existing row filter. A component bitmap is only a fallback, and a
   // part that samples too few misses uses the ordinary unfiltered decoder.

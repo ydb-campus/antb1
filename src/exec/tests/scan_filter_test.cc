@@ -287,6 +287,74 @@ TEST_F(ScanFilterTest, TheConjunctionOfTwoKeepsWhatBothKeep) {
       (*keys)->Apply(0, values, std::numeric_limits<int64_t>::max(), mask.data()).IsInvalid());
 }
 
+TEST_F(ScanFilterTest, SparseBloomMatchesFullHashesAcrossTilesAndSlices) {
+  constexpr int64_t kRows = 12291;  // A partial last word with set bits beyond the slice.
+  std::vector<std::optional<int64_t>> ints(kRows + 1);
+  std::vector<std::optional<bool>> bools(kRows + 1);
+  for (std::size_t i = 0; i < ints.size(); ++i) {
+    if (i % 7 != 0) {
+      ints[i] = Narrow<int64_t>(i % 13);
+      bools[i] = i % 2 != 0;
+    }
+  }
+  const arrow::ArrayVector arrays{Int64s(ints), testing::Bools(bools)};
+  for (const auto& array : arrays) {
+    const auto slice = array->Slice(1, kRows);
+    const auto hashes = KeyHashes(arrow::compute::ExecBatch({slice}, kRows));
+    ASSERT_TRUE(hashes.ok()) << hashes.status();
+    auto built = KeyFilter::Make(2, nullptr);
+    ASSERT_TRUE(built.ok()) << built.status();
+    ASSERT_NE(*built, nullptr);
+    (*built)->Add((*hashes)[0]);
+    if (array->type_id() == arrow::Type::BOOL) {
+      (*built)->Add((*hashes)[6]);  // Exercise a hit on the NULL hash as well as a miss.
+    }
+    auto dropped = std::make_shared<std::atomic<int64_t>>(0);
+    auto filter = MakeKeyScanFilter(*built, 0, dropped);
+    ASSERT_TRUE(filter.ok()) << filter.status();
+    int64_t expected_drops = 0;
+    for (const int64_t offset : {0, 11}) {
+      const auto bytes = Narrow<std::size_t>(arrow::bit_util::BytesForBits(offset + kRows));
+      std::vector<std::uint8_t> selected(bytes, 0xff);
+      auto expected = selected;
+      for (int64_t row = 0; row < kRows; ++row) {
+        // Fill a whole tile, then leave scattered survivors through the final bit.
+        const bool present = row < 1024 || row % 41 == 0 || row == kRows - 1;
+        const bool keep = present && (*built)->MayContain((*hashes)[Narrow<std::size_t>(row)]);
+        arrow::bit_util::SetBitTo(selected.data(), offset + row, present);
+        arrow::bit_util::SetBitTo(expected.data(), offset + row, keep);
+        expected_drops += present && !keep ? 1 : 0;
+      }
+      const plan::ScanValues values{.array = slice, .rows = kRows};
+      ASSERT_TRUE((*filter)->Apply(0, values, offset, selected.data()).ok());
+      EXPECT_EQ(selected, expected);
+      EXPECT_EQ(dropped->load(), expected_drops);
+    }
+  }
+}
+
+TEST_F(ScanFilterTest, BloomPreservesNeighborsForEmptySparseAndDenseSelections) {
+  auto built = KeyFilter::Make(1, nullptr);
+  ASSERT_TRUE(built.ok()) << built.status();
+  ASSERT_NE(*built, nullptr);  // Empty Bloom filter rejects every selected row.
+  auto filter = MakeKeyScanFilter(*built, 0);
+  ASSERT_TRUE(filter.ok()) << filter.status();
+  const auto array = Int64s(std::vector<std::optional<int64_t>>(64, 42));
+  const plan::ScanValues empty{.array = array->Slice(0, 0), .rows = 0};
+  ASSERT_TRUE((*filter)->Apply(0, empty, 0, nullptr).ok());
+  const plan::ScanValues values{.array = array, .rows = array->length()};
+  constexpr int64_t kOffset = 5;
+  const std::array<std::uint8_t, 9> neighbors{0x1f, 0, 0, 0, 0, 0, 0, 0, 0xe0};
+  for (const int count : {0, 1, 7, 8, 64}) {
+    auto selected = neighbors;
+    for (int i = 0; i < count; ++i) {
+      arrow::bit_util::SetBit(selected.data(), kOffset + values.rows - 1 - i);
+    }
+    ASSERT_TRUE((*filter)->Apply(0, values, kOffset, selected.data()).ok());
+    EXPECT_EQ(selected, neighbors) << count;
+  }
+}
+
 TEST_F(ScanFilterTest, DenseKeyRangeIntersectsAnUnalignedSelection) {
   auto built = KeyFilter::Make(4, nullptr);
   ASSERT_TRUE(built.ok()) << built.status();
