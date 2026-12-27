@@ -1212,16 +1212,60 @@ TEST_F(HashJoinTest, FanOutContinuesAcrossBatches) {
       ReferenceJoin(RowsOf(BatchOf(probe_schema, probe_columns)), RowsOf(*build_table), {0}, {0});
   ASSERT_EQ(expected.size(), 21U);
   for (arrow::internal::Executor* executor : Executors(pool.get())) {
+    ProfileNode profile;
     auto join = MakeJoin(SourceOf(probe_schema, probe_columns), ScanBuild(build_table, {0}), {0},
                          /*prepares=*/true);
     ASSERT_NE(join, nullptr);
+    join->set_profile(&profile);
     auto batches = Batches(*join, ContextOf(executor, 3));
     ASSERT_TRUE(batches.ok()) << batches.status().ToString();
+    EXPECT_EQ(MetricOf(profile, "reused_key_rows"), 21);
     for (const Batch& batch : *batches) {
       EXPECT_LE(batch.data->num_rows(), 3);
       EXPECT_EQ(batch.selection, nullptr);
+      EXPECT_EQ(batch.data->column(0)->data()->buffers[1],
+                batch.data->column(2)->data()->buffers[1]);
     }
     EXPECT_EQ(batches->size(), 7U);
+    EXPECT_EQ(RowsOf(join->output_schema(), *batches), expected);
+  }
+}
+
+TEST_F(HashJoinTest, ALeftBuildReusesTheExpandedProbeKeyForDuplicateMatches) {
+  const auto schema = Int64Schema({"key", "value"});
+  for (const bool null_equal : {false, true}) {
+    SCOPED_TRACE(null_equal);
+    auto spec = JoinBuildSpec::Make(schema, {Column(0, "key", LogicalType::kBigInt)},
+                                    /*keep_null_keys=*/false, {}, {null_equal});
+    ASSERT_TRUE(spec.ok()) << spec.status();
+    auto build = std::make_shared<JoinBuild>(
+        *spec, SourceOf(schema, {Int64s({2000, -5, 2000, std::nullopt}), Int64s({10, 11, 12, 13})}),
+        nullptr, plan::JoinKind::kInner);
+    auto probe = SourceOf(Int64Schema({"id", "key"}),
+                          {Int64s({1, 2, 3, 4, 5}), Int64s({2000, -5, std::nullopt, 0, 2000})});
+    ProfileNode profile;
+    auto join =
+        MakeJoin(std::move(probe), std::move(build), {1}, /*prepares=*/true, BuildSide::kLeft);
+    ASSERT_NE(join, nullptr);
+    join->set_profile(&profile);
+    // With ordinary equality the last probe row's matches straddle the batch boundary.
+    auto batches = Batches(*join, ContextOf(nullptr, 4));
+    ASSERT_TRUE(batches.ok()) << batches.status();
+    ASSERT_EQ(batches->size(), 2U);
+    Rows expected = {
+        {"2000", "10", "1", "2000"}, {"2000", "12", "1", "2000"}, {"-5", "11", "2", "-5"}};
+    if (null_equal) {
+      expected.push_back({"null", "13", "3", "null"});
+      EXPECT_FALSE(MetricOf(profile, "reused_key_rows"));
+    } else {
+      EXPECT_EQ(MetricOf(profile, "reused_key_rows"), 5);
+      for (const Batch& batch : *batches) {
+        EXPECT_EQ(batch.data->column(0)->data()->buffers[1],
+                  batch.data->column(3)->data()->buffers[1]);
+      }
+    }
+    expected.push_back({"2000", "10", "5", "2000"});
+    expected.push_back({"2000", "12", "5", "2000"});
     EXPECT_EQ(RowsOf(join->output_schema(), *batches), expected);
   }
 }
