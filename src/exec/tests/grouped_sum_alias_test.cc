@@ -175,6 +175,80 @@ TEST_F(GroupedSumAliasTest, SumsOfTwoColumnsOfOneTypeShareNothing) {
       << (*both)->ToString();
 }
 
+TEST_F(GroupedSumAliasTest, DecimalSumsKeepIndependentCountsAcrossDenseAndNullableBatches) {
+  const auto money = LogicalType::Decimal(18, 2);
+  const auto input =
+      arrow::schema({arrow::field("k", arrow::binary()), arrow::field("v", plan::ToArrow(money)),
+                     arrow::field("u", plan::ToArrow(money))});
+  // Different slice offsets, an uneven tail and opposite signs. Both totals exceed int64.
+  const auto make_batch = [&](const char* other, bool nullable) {
+    std::vector<std::optional<std::string>> keys{"skip"};
+    std::vector<std::optional<std::string>> v{"1", "2"};
+    std::vector<std::optional<std::string>> u{"3", "4", "5"};
+    for (int i = 0; i < 1025; ++i) {
+      keys.emplace_back(i % 3 == 0 ? other : "east");
+      v.emplace_back(i % 2 == 0 ? "900000000000000001" : "700000000000000003");
+      u.emplace_back(i % 5 == 0 ? "-100000000000000007" : "-300000000000000009");
+      // Only the second column forces fallback. Its new group is entirely NULL,
+      // and its existing group will have a different count going into the next batch.
+      if (nullable && (i % 3 == 0 || i % 11 == 0)) {
+        u.back().reset();
+      }
+    }
+    return arrow::RecordBatch::Make(
+        input, 1025,
+        {testing::Strings(keys)->Slice(1), testing::Decimals(money, v)->Slice(2),
+         testing::Decimals(money, u)->Slice(3)});
+  };
+  const arrow::RecordBatchVector batches{make_batch("west", false), make_batch("north", true),
+                                         make_batch("south", false)};
+  const auto aggregate = [&](const std::vector<plan::AggregateCall>& calls)
+      -> arrow::Result<std::shared_ptr<arrow::RecordBatch>> {
+    ARROW_ASSIGN_OR_RAISE(
+        auto table, GroupTable::Make({Column(0, "k", LogicalType::kVarchar)}, calls,
+                                     input->num_fields(), arrow::default_memory_pool(), nullptr));
+    for (const auto& batch : batches) {
+      if (calls.size() == 1) {
+        // Short slices force the reference through the ordinary per-state updates.
+        for (std::int64_t start = 0; start < batch->num_rows(); start += 128) {
+          ARROW_RETURN_NOT_OK(table->Consume(*batch->Slice(start, 128)));
+        }
+      } else {
+        ARROW_RETURN_NOT_OK(table->Consume(*batch));
+      }
+    }
+    arrow::FieldVector fields{input->field(0)};
+    for (const auto& call : calls) {
+      fields.push_back(arrow::field("agg", plan::ToArrow(call.type)));
+    }
+    return table->NextChunk(arrow::schema(fields));
+  };
+
+  // Each owner has an alias in the opposite direction. A second COUNT(*) forces fallback.
+  for (const std::size_t counts : {0U, 1U, 2U}) {
+    SCOPED_TRACE(counts);
+    std::vector<plan::AggregateCall> calls{
+        Call(plan::AggKind::kSum, 1, money, SumOfMoney()),
+        Call(plan::AggKind::kAvg, 1, money, LogicalType::kDouble),
+        Call(plan::AggKind::kAvg, 2, money, LogicalType::kDouble),
+        Call(plan::AggKind::kSum, 2, money, SumOfMoney())};
+    calls.insert(calls.begin() + 1, counts, plan::AggregateCall{.kind = plan::AggKind::kCountStar});
+    const auto combined = aggregate(calls);
+    ASSERT_TRUE(combined.ok()) << combined.status();
+    ASSERT_NE(*combined, nullptr);
+    ASSERT_EQ((*combined)->num_rows(), 4);
+    int column = 1;
+    for (const auto& call : calls) {
+      const auto single = aggregate({call});
+      ASSERT_TRUE(single.ok()) << single.status();
+      ASSERT_NE(*single, nullptr);
+      EXPECT_TRUE((*combined)->column(0)->Equals((*single)->column(0)));
+      EXPECT_TRUE((*combined)->column(column)->Equals((*single)->column(1))) << column;
+      ++column;
+    }
+  }
+}
+
 // AVG of one column twice: the second is the same call, so it shares, and both must still answer.
 TEST_F(GroupedSumAliasTest, TheSameAverageTwiceShares) {
   const auto rows = Rows();

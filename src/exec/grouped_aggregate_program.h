@@ -22,6 +22,13 @@ namespace antb1::exec {
 class BatchAggregateState;
 class MemoryReservation;
 
+// The table has resized all states for these IDs. False leaves them untouched and asks
+// the caller to update them individually.
+arrow::Result<bool> TryConsumeDecimalSums(
+    const arrow::RecordBatch& rows, std::span<const std::uint32_t> ids,
+    std::span<const plan::AggregateCall> calls,
+    std::span<const std::unique_ptr<GroupedAggregateState>> states);
+
 // Mutually exclusive SUM(CASE ...) calls share one selector and one value column.
 struct RoutedSums {
   using Bucket = std::pair<std::string, std::size_t>;
