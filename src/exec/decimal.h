@@ -55,6 +55,12 @@ struct UnscaledValues {
 };
 arrow::Result<UnscaledValues> ReadUnscaled(const arrow::Array& array);
 
+// Magnitudes in the original DECIMAL or HUGEINT type, preserving NULLs and
+// rejecting the signed storage minimum before negation.
+arrow::Result<std::shared_ptr<arrow::Array>> DecimalAbs(const arrow::Array& values,
+                                                        plan::LogicalType type,
+                                                        arrow::MemoryPool* pool);
+
 // A decimal128 array converted to DOUBLE as DuckDB converts a DECIMAL (ADR 0021 rule 8), at the
 // array's own precision and scale, so a HUGEINT (decimal128(38,0)) goes through DuckDB's 128-bit
 // formula; NULL stays NULL.

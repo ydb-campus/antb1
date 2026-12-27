@@ -1495,10 +1495,11 @@ reports instead: `SELECT *, nope FROM t` over such a column exits 4 at `*`.
   being 267.5, while that of 1.005 is 1.0); the value itself where the result is not finite. Named as DuckDB names it
   (`round(f, 2)`). DuckDB's overloads for a DECIMAL (which give a DECIMAL) and for an integer type, a FLOAT column
   (D11) and a negative or computed precision are unsupported (exit code 4).
-- `abs(x)` ([ADR 0037](adr/0037-tpcds-roadmap.md)'s FN3): the magnitude of a number, in its own type, as DuckDB's
-  abs keeps it -- an integer type (`abs(-7)` is INTEGER), a DECIMAL, a DOUBLE (`fabs`: -0.0 is 0.0, NaN stays NaN);
-  an integer type's minimum fails the query with DuckDB's `Overflow on abs(-32768)` (an execution error). A FLOAT
-  column is unsupported (D11), a VARCHAR a bind error. Named `abs(x)`.
+- `abs(x)` ([ADR 0037](adr/0037-tpcds-roadmap.md)'s FN3) returns the magnitude in the argument's type.
+  For DOUBLE, -0.0 becomes 0.0 and NaN stays NaN. A signed integer's minimum raises an execution error
+  such as `Overflow on abs(-32768)`. The same check applies when a Parquet DECIMAL contains the minimum
+  signed value of its 64-bit or 128-bit storage, beyond its declared precision. The error reports the
+  unscaled integer. A FLOAT column is unsupported (D11), a VARCHAR a bind error. Named `abs(x)`.
 - `upper(s)` and `lower(s)` of a VARCHAR, and DuckDB's aliases `ucase(s)` and `lcase(s)`
   ([ADR 0037](adr/0037-tpcds-roadmap.md)'s FN4): a VARCHAR in which each codepoint is mapped as DuckDB maps it, by
   Unicode's simple case mapping in the version of DuckDB's bundled utf8proc, one codepoint to one codepoint (`ß`
