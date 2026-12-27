@@ -3406,6 +3406,13 @@ std::optional<FullCountGroups> FindFullCountGroups(const plan::LogicalNodePtr& i
   return FullCountGroups{.node = node, .project = project};
 }
 
+// Deferred dimension readers consume partials directly. Ordinary split readers may
+// feed another aggregate that depends on the original group order and batch boundaries.
+struct SplitGroups {
+  std::span<const plan::Predicate> predicates;
+  bool deferred_dimension;
+};
+
 struct Builder {
   std::optional<int64_t> part;     // inside the pipeline of this part
   ProfileNode* slot = nullptr;     // the profile node of the operator built (nullptr: no profile)
@@ -3945,8 +3952,8 @@ struct Builder {
         std::move(build_tables), std::move(counts), schema, std::move(fallback));
   }
   OperatorResult Grouped(const plan::GroupAggregateNode& node, bool check_widened_build,
-                         const std::vector<plan::Predicate>* split = nullptr,
-                         ProfileNode* guard_profile = nullptr, bool allow_tuples = true,
+                         const SplitGroups* split = nullptr, ProfileNode* guard_profile = nullptr,
+                         bool allow_tuples = true,
                          PartGroupAggregateOperator::TableHandoff* handoff = nullptr) const {
     if (const plan::ScanNode* scan = PipelineScan(node.input, false, slot)) {
       const auto* compute = std::get_if<plan::ComputeNode>(node.input.get());
@@ -4070,7 +4077,7 @@ struct Builder {
                         (routed_sums ? Narrow<int>(routed_sums->buckets.size()) : 0);
       std::vector<PredicateEvaluator> domain_predicates;
       if (split != nullptr) {
-        for (auto predicate : *split) {
+        for (auto predicate : split->predicates) {
           if (!predicate.column || predicate.column->index < 0 ||
               std::cmp_greater_equal(predicate.column->index, node.keys.size())) {
             return arrow::Status::Invalid("split group: invalid domain key");
@@ -4103,7 +4110,9 @@ struct Builder {
       auto layout = LocalGroupLayout::kAdaptive;
       if (handoff != nullptr) {
         layout = LocalGroupLayout::kPartitioned;
-      } else if (grouped_lookup) {
+      } else if (grouped_lookup || (split != nullptr && split->deferred_dimension)) {
+        // For split sums, update each table from its selection over the original batch.
+        // Open retains the adaptive layout if fixed-key updates are unavailable.
         layout = LocalGroupLayout::kSingle;
       }
       if (slot != nullptr && slot->choices() != nullptr) {
@@ -4112,7 +4121,7 @@ struct Builder {
         if (layout == LocalGroupLayout::kPartitioned) {
           choices.group_layout = "partitioned_handoff";
         } else if (layout == LocalGroupLayout::kSingle) {
-          choices.group_layout = "single_lookup";
+          choices.group_layout = split != nullptr ? "single_split" : "single_lookup";
         } else if (ordered_sum == &node) {
           choices.group_layout = "ordered_sum_candidate";
         }
@@ -5503,15 +5512,17 @@ OperatorResult BuildUnconditionalPlan(const plan::LogicalPlan& plan, ProfileNode
     std::unique_ptr<ProfileNode> held = profile == nullptr ? nullptr : profile->NewProfile();
     ProfileNode* const producer_profile = held.get();
     auto make_producer = [node, widened, split, predicates = group.reader_predicates, profile,
-                          producer_profile] -> OperatorResult {
+                          producer_profile, guard] -> OperatorResult {
       if (widened == nullptr) {
         return Build(node, std::nullopt, producer_profile);
       }
       // Grouped names the slot but does not wrap the operator, so its rows and time would stay
       // zero. Profiled is what records them, as Build does for every other producer.
+      const SplitGroups domains{.predicates = predicates,
+                                .deferred_dimension = guard == SharedPlanGuard::kNone};
       ARROW_ASSIGN_OR_RAISE(auto built, Builder{.slot = producer_profile}.Grouped(
                                             *widened, /*check_widened_build=*/true,
-                                            split ? &predicates : nullptr, profile));
+                                            split ? &domains : nullptr, profile));
       if (!built) {
         return std::unique_ptr<Operator>{};
       }
