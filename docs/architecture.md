@@ -562,15 +562,18 @@ with no matches. When the same proof holds, the LEFT join can build on its prese
 and lend that exact table to the semi join below the grouped count. The grouped probe runs
 in parts and the LEFT join emits unmatched rows, including NULL keys, after its last match.
 The existing scalar expression maps each missing group to zero. This change in row order
-rules out consumers such as limits and windows.
+rules out consumers such as limits and windows. A widening DECIMAL cast above the join
+requires evidence that the stored values fit their declared precision, since reordering
+the rows could change which value fails first.
 
 The preserved build gathers outer rows across parts. A retained VARCHAR could exceed Arrow's
 32-bit offset limit in one batch, so only fixed-width fields may survive the join. The same
 limit applies to string literals and computed strings above the join. A string read only by
 a filter below it is safe. To account for the serial gather, the planner compares
 the retained outer bytes, including the key on every row, with the key and counts per estimated
-group in the original build. The estimated outer row count, both available key domains and
-outer key filters such as equality and IN each cap the group estimate. The planner keeps
+group in the original build. The estimated outer row count, available key domains and
+key filters such as equality and IN on either input cap the group estimate. An inner
+filter leaves the number of preserved outer rows unchanged. The planner keeps
 the original right build if its payload is smaller or the preserved hash table would exceed
 the memory limit. A memory retry also keeps the original right build.
 
@@ -885,6 +888,8 @@ from a single BIGINT grouping key and an exact SUM over a direct scan. The plann
 a key-only projection after a comparison on the sum, a BIGINT or narrow DECIMAL argument,
 and part statistics showing non-NULL keys with nondecreasing ranges. Adjacent ranges may
 share an endpoint. Only membership is observable, so the order of the groups is immaterial.
+This also applies when a correlated count uses the grouped sums to reconstruct its exact
+set of outer keys.
 
 Each worker checks key order across its batches, sums runs in Int128, and builds output
 chunks for the interior groups. The consumer combines matching boundary runs in part order,

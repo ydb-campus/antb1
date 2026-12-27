@@ -223,6 +223,32 @@ TEST(Session, ReusesOuterBuildForCorrelatedCountsFromSql) {
   EXPECT_NE(overflow.status().message().find("Overflow in multiplication"), std::string::npos);
 }
 
+TEST(Session, CorrelatedCountKeepsOrderedSumOnTheExactSemiBuild) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("riders", {Fixture("star/riders.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  const auto profile = session->ExplainAnalyze(
+      "SELECT a.rd_id, (SELECT COUNT(*) FROM trips t WHERE t.tr_rider = a.rd_id) "
+      "FROM (SELECT rd_id FROM riders GROUP BY rd_id HAVING SUM(rd_id) > 0) a");
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  // Eight of 240 rider IDs repeat, including two across part boundaries. Only
+  // the four riders without trips are missing from the grouped counts.
+  EXPECT_EQ(profile->rows, 232);
+  const auto* build = FindNode(*profile->root, "HashBuild");
+  ASSERT_NE(build, nullptr);
+  const auto* counts = FindNode(*build, "PartGroupAggregate");
+  ASSERT_NE(counts, nullptr);
+  EXPECT_EQ(counts->rows(), 228);
+  const auto* semi = FindNode(*counts, "HashBuild");
+  ASSERT_NE(semi, nullptr);
+  EXPECT_TRUE(semi->detail().contains("Join SEMI"));
+  const auto* sums = FindNode(*semi, "PartGroupAggregate");
+  ASSERT_NE(sums, nullptr);
+  EXPECT_EQ(sums->rows(), 232);
+  EXPECT_EQ(MetricOf(*sums, "ordered_sum"), 1);
+}
+
 TEST(Session, CorrelatedCountSharesOnlyWhenTheVarcharIsNotRetained) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

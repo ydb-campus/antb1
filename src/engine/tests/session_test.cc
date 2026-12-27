@@ -2974,7 +2974,8 @@ struct DecimalJoinInputs {
   std::unique_ptr<Session> search =
       Session::Make({.join_order = plan::JoinOrderSearch::kDPhyp}).ValueOrDie();
 
-  void Write(const std::string& name, int rows, int first_key, int precision) const {
+  void Write(const std::string& name, int rows, int first_key, int precision,
+             int odd_amount = 10000) const {
     arrow::Int64Builder keys;
     arrow::Int64Builder values;
     arrow::Decimal128Builder amounts(arrow::decimal128(precision, 2));
@@ -2982,7 +2983,7 @@ struct DecimalJoinInputs {
       ASSERT_TRUE(keys.Append(first_key + (i % 2)).ok());
       ASSERT_TRUE(values.Append(i % 2).ok());
       // Fits the physical INT32 but rescaling to DECIMAL(5,3) fails.
-      ASSERT_TRUE(amounts.Append(arrow::Decimal128(10000)).ok());
+      ASSERT_TRUE(amounts.Append(arrow::Decimal128(i % 2 == 0 ? 10000 : odd_amount)).ok());
     }
     const auto table = arrow::Table::Make(
         arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64()),
@@ -3000,6 +3001,27 @@ struct DecimalJoinInputs {
     ASSERT_TRUE(search->RegisterParquet(name, {path}).ok());
   }
 };
+
+TEST_F(SessionTest, CorrelatedCountPreservesTheFirstDecimalCastError) {
+  const DecimalJoinInputs inputs{.directory = dir_};
+  // Both amounts exceed their declared precision. A preserved build would emit
+  // the match for key 2 (110.00) before the unmatched first row (100.00).
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("bindings", 2, 1, 4, 11000));
+  ASSERT_NO_FATAL_FAILURE(inputs.Write("details", 20, 2, 4));
+  for (const auto* value :
+       {"CAST(o.amount AS DECIMAL(5,3))", "CASE WHEN o.k > 0 THEN o.amount ELSE 1.234 END"}) {
+    const auto sql = std::format(
+        "SELECT {}, (SELECT COUNT(*) FROM details i WHERE i.k = o.k) FROM bindings o", value);
+    SCOPED_TRACE(sql);
+    for (auto* session : {inputs.control.get(), inputs.search.get()}) {
+      const auto result = session->Execute(sql);
+      ASSERT_TRUE(result.status().IsExecutionError()) << result.status();
+      EXPECT_TRUE(
+          result.status().message().contains("Casting value \"100.00\" to type DECIMAL(5,3)"))
+          << result.status();
+    }
+  }
+}
 
 TEST_F(SessionTest, DPhypPreservesSkippedAndReachedDecimalCastErrors) {
   const DecimalJoinInputs inputs{.directory = dir_};

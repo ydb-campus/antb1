@@ -905,12 +905,9 @@ std::optional<CountBuildSize> EstimateCountBuild(const JoinNode& join, RowEstima
     width += JoinFieldBytes(*type);
   }
 
-  // Follow direct projections down to the scan filters. The membership
-  // proof already verified the positions and the absence of constants.
+  // Only outer filters reduce the number of rows the LEFT join must retain.
   const LogicalNode* input = join.left.get();
-  const BoundColumn* lookup = &key.left;
   while (const auto* project = std::get_if<ProjectNode>(input)) {
-    lookup = &project->columns[Narrow<std::size_t>(lookup->index)];
     input = project->input.get();
   }
   const auto kept = estimates.FilteredScanRows(*input, *rows);
@@ -923,14 +920,37 @@ std::optional<CountBuildSize> EstimateCountBuild(const JoinNode& join, RowEstima
       groups = std::min(groups, estimates.Column(scan->table, field).domain.value_or(groups));
     }
   }
-  // An equality can keep many duplicate rows but at most one group.
+  // An equality on either side can keep many duplicate rows but at most
+  // one group. Follow the key through aliases using the verified positions.
   int budget = kPredicateDomainNodeBudget;
-  while (const auto* filter = std::get_if<FilterNode>(input)) {
-    const PredicateDomainKey target{.id = lookup->id, .max_values = groups};
-    groups = PredicateTupleBound(*filter, std::span(&target, 1), budget, estimates.trace())
-                 .value_or(groups);
-    input = filter->input.get();
-  }
+  const auto apply_filters = [&](const LogicalNode& side, const BoundColumn& lookup) {
+    const auto* node = &side;
+    const auto* column = &lookup;
+    while (budget > 0) {
+      if (const auto* filter = std::get_if<FilterNode>(node)) {
+        const PredicateDomainKey target{.id = column->id, .max_values = groups};
+        groups = PredicateTupleBound(*filter, std::span(&target, 1), budget, estimates.trace())
+                     .value_or(groups);
+        node = filter->input.get();
+      } else if (const auto* project = std::get_if<ProjectNode>(node)) {
+        const auto slot = Narrow<std::size_t>(column->index);
+        if (slot < project->constants.size() && project->constants[slot]) {
+          break;  // A projected constant has no source column.
+        }
+        column = &project->columns[slot];
+        node = project->input.get();
+      } else if (const auto* compute = std::get_if<ComputeNode>(node);
+                 compute != nullptr && !std::ranges::contains(compute->ids, column->id)) {
+        node = compute->input.get();
+      } else {
+        break;
+      }
+    }
+  };
+  const auto& group = std::get<GroupAggregateNode>(*join.right);
+  const auto& semi = std::get<JoinNode>(*group.input);
+  apply_filters(*join.left, key.left);
+  apply_filters(*semi.left, semi.keys.front().left);
   return CountBuildSize{.rows = kept, .width = width, .groups = groups};
 }
 

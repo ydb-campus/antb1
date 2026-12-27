@@ -4588,6 +4588,41 @@ TEST(OptimizerTest, PricesCorrelatedCountGroupsAfterKeyFilters) {
   }
 }
 
+TEST(OptimizerTest, InnerKeyFiltersCapCorrelatedCountGroupsWithoutReducingOuterRows) {
+  auto catalog = MakeCatalog();
+  const auto details = std::make_shared<testing::FakeTable>(testing::AllTypesSchema(), 500);
+  details->WithDistinctCount(0, 0, 500);
+  ASSERT_TRUE(catalog.Register("details", details).ok());
+  // All 100 bindings must survive. Only a predicate on the grouping key
+  // bounds the number of counts available to match them.
+  for (const auto& [subquery, groups] : {
+           std::pair{"SELECT COUNT(*) FROM details d WHERE d.i16=o.i16 AND d.i16=7", 1},
+           std::pair{"SELECT COUNT(d.v) FROM (SELECT i32+1 AS v, i16 AS k FROM details "
+                     "WHERE i16 IN (7,9)) d WHERE d.k=o.i16",
+                     2},
+           std::pair{"SELECT COUNT(*) FROM details d WHERE d.i16=o.i16 AND d.i32=7", 100},
+       }) {
+    SCOPED_TRACE(subquery);
+    const auto bound = BindSql(std::format("SELECT o.i64, ({}) FROM t o", subquery), catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    trace.Start();
+    const auto plan = Optimized(*bound, {.trace = &trace});
+    trace.Finish(true);
+    const auto* join = testing::FirstJoin(plan);
+    ASSERT_NE(join, nullptr);
+    const bool reuse = groups == 100;
+    EXPECT_EQ(join->build, reuse ? BuildSide::kLeft : BuildSide::kRight) << Explain(plan);
+    const auto* event =
+        events.Find("membership_build", reuse ? "preserved_count" : "larger_payload");
+    ASSERT_NE(event, nullptr) << Explain(plan);
+    EXPECT_EQ(testing::Fact(*event, "groups"), groups);
+    EXPECT_EQ(testing::Fact(*event, "rows"), 100);
+    EXPECT_EQ(PositionMismatch(plan), std::nullopt);
+  }
+}
+
 // **Stacked rewrites may not multiply the plan.** The pass is top-down, so a dependent join still
 // in this one's left input is one the rewrite has not reached; cloning it would duplicate a rewrite
 // that clones in turn, and k stacked correlated subqueries would cost 2^k nodes. Measured before
