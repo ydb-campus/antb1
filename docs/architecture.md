@@ -703,9 +703,11 @@ emits the passing ones and, after a row's last candidate, the row padded when no
 or anti join whose residuals read no build column but its keys: a row's candidates would all give them the same values,
 so the row meets its first candidate only (ADR 0022's E2c).
 
-For an inner join on a single integer equality with unique build keys and no residuals,
-the probe key also supplies the build key in the output. Both columns share one Arrow array
-after slicing a fully matched window or compacting its matches.
+For an inner join on a single integer `=` condition with no residuals, the probe key also
+supplies the build key in the output. With unique build keys, both columns share the array
+from a fully matched or compacted window. With duplicate keys, the join takes the probe rows
+once per matching pair. Both key columns share that expanded array, even when a probe row's
+matches span several batches.
 
 When only probe columns are needed above a right-built inner lookup, the planner can also keep
 the probe arrays in place across misses. It checks the required column IDs against both inputs.

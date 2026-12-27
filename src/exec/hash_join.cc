@@ -3260,19 +3260,9 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextPairs() {
   });
   row_ = row;
   taken_ = taken;
-  arrow::ArrayVector probe;
-  {
-    const ProfileTimer gather(profile(), "gather");
-    const auto indices =
-        std::make_shared<arrow::UInt32Array>(count, arrow::Buffer::Wrap(probe_rows_.data(), count));
-    arrow::compute::ExecContext kernels(ctx_.pool);
-    ARROW_ASSIGN_OR_RAISE(
-        const arrow::Datum taken_rows,
-        arrow::compute::Take(batch_.data, indices, arrow::compute::TakeOptions::NoBoundsCheck(),
-                             &kernels));
-    probe = taken_rows.record_batch()->columns();
-  }
-  ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<false>(count));
+  // Take repeats each probe row once per match, in the same order as build_rows_.
+  ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector probe, TakeProbe(probe_rows_));
+  ARROW_ASSIGN_OR_RAISE(const arrow::ArrayVector build, GatherBuild<false>(build_rows_, probe));
   return ApplyResiduals(Batch{.data = Assemble(probe, build, count), .selection = {}});
 }
 
@@ -3284,8 +3274,8 @@ arrow::Result<arrow::ArrayVector> HashJoinOperator::GatherBuild(
   const ProfileTimer gather(profile(), "gather");
   const auto& spec = table_->spec();
   const arrow::Schema& schema = *spec.schema();
-  // Make checks the two keys have the same Arrow type. After slicing or compacting a
-  // matched window, the probe already holds the exact integer values in output order.
+  // Make checks the two keys have the same Arrow type. For matched rows the aligned
+  // probe already holds the exact integer values in output order, including duplicates.
   int reused_key = -1;
   if (!kWithNulls && !matched_probe.empty() && kind_ == plan::JoinKind::kInner &&
       residual_.empty() && spec.keys().size() == 1 && !spec.any_null_equal() &&

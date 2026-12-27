@@ -2378,9 +2378,10 @@ with none of them beside it is a filter the run declined.
     of those rows found a match. A fully matched window keeps the probe columns in place.
     A window with misses can mask them or compact the matching rows
     ([ADR 0026](adr/0026-join-performance.md)).
-    `reused_key_rows` counts matches where the probe array also supplies the build key. This includes
-    fully matched and compacted windows of an inner join on a single integer `=` condition
-    with unique build keys.
+    `reused_key_rows` counts matches where the probe array also supplies the build key. For an
+    inner join on a single integer `=` condition with no residuals, this includes fully matched
+    and compacted windows. With duplicate build keys, each matching pair counts once, even
+    when several pairs share a probe row.
   - When only probe columns are needed above a right-built inner join on a single `=` condition,
     a unique direct lookup can keep a probe window in place if at least half the rows match.
     `probe_mask_rows` counts matches in those windows, including full windows returned without
