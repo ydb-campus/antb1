@@ -130,6 +130,8 @@ struct AggregateFilter {
   plan::ColumnId key = plan::kNoColumnId;
   // Positional keys of an already checked anti-join input below a grouped probe.
   std::shared_ptr<const JoinQuantityProbes> quantity_probes;
+  // Proven only for the direct grouped probe of this build.
+  bool reuse_membership = false;
 };
 
 // Builds a node's operators. Without a part, a part pipeline (PipelineScan) becomes the part
@@ -236,6 +238,15 @@ bool InputMayStopEarly(const plan::LogicalNode& node, bool may_stop_early) {
                             std::holds_alternative<plan::UnionAllNode>(node));
 }
 
+// The grouped probe is blocking, but the SEMI below it must still run in a part
+// pipeline to borrow the preserved side's table. Recheck after substitutions.
+bool CanSharePreservedBuild(const plan::JoinNode& join) {
+  if (join.kind != plan::JoinKind::kLeft || !plan::CanReuseMembershipBuild(join)) {
+    return false;
+  }
+  return PipelineScan(std::get<plan::GroupAggregateNode>(*join.right).input) != nullptr;
+}
+
 // Resolve build-side fallbacks before a consumer asks PipelineScan about its input.
 // Otherwise that consumer sees a left-building sink, chooses a serial implementation, and only
 // later discovers that Build turned the join into a streaming right build. Resolve children first:
@@ -273,7 +284,8 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
       plan::Traits(join->kind).may_build_left && EmitsBuildRows(join->kind, join->build) &&
       // The preserved-build sink buffers a part's pairs before yielding its first row.
       ((join->kind == plan::JoinKind::kLeft && (join->keys.empty() || may_stop_early)) ||
-       PipelineScan(current, /*through_right_join=*/true) == nullptr)) {
+       (PipelineScan(current, /*through_right_join=*/true) == nullptr &&
+        !CanSharePreservedBuild(*join)))) {
     plan::JoinNode right = *join;
     right.build = plan::BuildSide::kRight;
     auto rebuilt = std::make_shared<const plan::LogicalNode>(std::move(right));
@@ -305,6 +317,9 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
       reason = "fixed_side";
     } else if (!EmitsBuildRows(join->kind, join->build)) {
       reason = "streams_probe";
+    } else if (join->kind == plan::JoinKind::kLeft &&
+               std::holds_alternative<plan::GroupAggregateNode>(*join->right)) {
+      reason = "count_membership";
     }
     if (trace != nullptr) {
       trace->Decision("physical", "keep_build", plan::TraceOutcome::kUnchanged, reason,
@@ -2811,7 +2826,8 @@ AggregateFilter ProbeAggregateFilter(const plan::JoinNode& node, const JoinShape
   if (key.id == plan::kNoColumnId) {
     return {};
   }
-  return AggregateFilter{.build = build, .key = key.id};
+  return AggregateFilter{
+      .build = build, .key = key.id, .reuse_membership = plan::CanReuseMembershipBuild(node)};
 }
 
 // An exact table count is only an upper bound after filtering. Count whole parts whose sole IN
@@ -3999,10 +4015,17 @@ struct Builder {
                             ? LiveGroupedComputeInput(node, *compute)
                             : std::vector<int>{};
       const auto* compact_compute = live_input.empty() ? nullptr : compute;
+      // The restriction stays in the pipeline. Only its build changes: it reads the
+      // already prepared outer table instead of evaluating a clone of the outer joins.
+      std::shared_ptr<JoinBuild> membership;
+      if (above != nullptr && above->reuse_membership && below != nullptr && split == nullptr &&
+          !check_widened_build) {
+        membership = std::make_shared<JoinBuild>(above->build, slot);
+      }
       // Grouped per part, the parts' groups merged in part order.
       ARROW_ASSIGN_OR_RAISE(
           Parts parts, PartsOf(input, *scan, slot, nullptr, below, grouped_lookup, dictionary_keys,
-                               compact_compute, std::move(live_input)));
+                               compact_compute, std::move(live_input), membership));
       // The widened producer contains at most one join. Refuse it without reading its lookup
       // when the probe would request D2 and the lookup is certain to exceed its exact-key cap.
       if (check_widened_build && parts.count > 0 &&
@@ -4405,14 +4428,9 @@ struct Builder {
       // first Next, profiled under it after its input.
       ARROW_ASSIGN_OR_RAISE(build,
                             MakeJoinBuild(node, shape, slot == nullptr ? nullptr : slot->Child(1)));
-      // The published filter offered to a grouped aggregate below the probe (AggregateFilter).
-      //
-      // The probe side only, because that is where it is ready: Start() prepares the build and
-      // *then* opens the probe input (hash_join.cc), while the build side's own pipeline runs
-      // inside that Prepare. **This is about the benefit and not about correctness** -- a build
-      // that is not prepared has no filter to publish, `key_filter()` is null, and nothing
-      // attaches. Reading one too early cannot produce a wrong answer, only a missed filter, which
-      // is why no test can catch the difference.
+      // Start() prepares this build before opening its probe and keeps it until the probe
+      // closes. Only the probe can use its optional key filter or borrow the exact hash
+      // table for a grouped semi join. The build's own pipeline runs during Prepare.
       const AggregateFilter offered = ProbeAggregateFilter(node, shape, build);
       ARROW_ASSIGN_OR_RAISE(probe,
                             Build(shape.probe, std::nullopt, Input(), nullptr, nullptr, nullptr,
@@ -4990,9 +5008,8 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
       const auto rebuilt = std::make_shared<const plan::LogicalNode>(plan::LogicalNode(right));
       return Build(rebuilt, part, slot, late, top_n, builds);
     }
-    // A FULL join needs a build tail in either direction. The plain join path below lets it
-    // prepare its own build and marks, then emit unmatched build rows after its serial probe
-    // ends (ADR 0037's OJ2). PreparePhysicalJoins already normalizes LEFT joins without parts.
+    // A FULL join or a LEFT join sharing its build with a grouped COUNT prepares its
+    // own build and marks, then emits unmatched build rows after the serial probe ends.
   }
   if (!part.has_value()) {
     if (const plan::ScanNode* scan = PipelineScan(node, false, slot)) {

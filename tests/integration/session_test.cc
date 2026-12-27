@@ -158,6 +158,98 @@ TEST(Session, DenseRollupFitsBudgetWithClusteredPrefixes) {
   EXPECT_EQ(rollup->fallback_plan(), nullptr);
 }
 
+TEST(Session, ReusesFilteredOuterBuildForGroupedMembershipFromSql) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("zones", {Fixture("star/zones.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  const std::string sql =
+      "SELECT COUNT(*) FROM zones a "
+      "WHERE a.zn_city IS NOT NULL AND a.zn_id < ("
+      "SELECT MAX(t.tr_row) FROM trips t JOIN zones z ON z.zn_id = t.tr_pickup "
+      "WHERE t.tr_pickup = a.zn_id)";
+  const auto count = Count(*session, sql);
+  ASSERT_TRUE(count.ok()) << count.status();
+  EXPECT_EQ(*count, 39);
+
+  // All 40 zones have trips. Exclude the one with no city before grouping,
+  // even though the final INNER join would also discard its group.
+  const auto profile = session->ExplainAnalyze(sql);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  const auto* group = FindNode(*profile->root, "PartGroupAggregate");
+  ASSERT_NE(group, nullptr);
+  EXPECT_EQ(group->rows(), 39);
+  EXPECT_EQ(MetricOf(*group, "reused_membership_build"), 1);
+}
+
+TEST(Session, ReusesOuterBuildForCorrelatedCountsFromSql) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("riders", {Fixture("star/riders.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  const auto check = [&](std::string_view argument, const std::vector<int64_t>& counts) {
+    const auto sql = std::format(
+        "SELECT (SELECT COUNT({}) FROM trips t WHERE t.tr_rider = r.rd_id) AS n "
+        "FROM riders r WHERE r.rd_id IN (7, 127, 240) ORDER BY r.rd_row",
+        argument);
+    SCOPED_TRACE(sql);
+    const auto result = session->Execute(sql);
+    ASSERT_TRUE(result.ok()) << result.status();
+    arrow::Int64Builder expected;
+    ASSERT_TRUE(expected.AppendValues(counts).ok());
+    const auto values = expected.Finish();
+    ASSERT_TRUE(values.ok()) << values.status();
+    EXPECT_TRUE(result->table->column(0)->Equals(arrow::ChunkedArray(*values)));
+
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    const auto* group = FindNode(*profile->root, "PartGroupAggregate");
+    ASSERT_NE(group, nullptr);
+    EXPECT_EQ(group->rows(), 2);
+    EXPECT_EQ(MetricOf(*group, "reused_membership_build"), 1);
+  };
+  // Riders 7 and 127 each occur twice and have 13 trips. Only one trip for 127
+  // has a promo. Rider 240 has no trips and must get zero for both counts.
+  check("*", {13, 13, 13, 13, 0});
+  check("t.tr_promo", {0, 0, 1, 1, 0});
+
+  // A comparison above BIGINT_MAX folds to FALSE. The original pipeline still
+  // prepares the COUNT build before filtering, so the overflow must be visible.
+  const auto overflow = session->Execute(
+      "SELECT COUNT(*) FROM riders r WHERE "
+      "(SELECT COUNT(t.tr_pickup * 2147483647) FROM trips t WHERE t.tr_rider = r.rd_id) "
+      "> 9223372036854775808");
+  ASSERT_FALSE(overflow.ok());
+  EXPECT_NE(overflow.status().message().find("Overflow in multiplication"), std::string::npos);
+}
+
+TEST(Session, CorrelatedCountSharesOnlyWhenTheVarcharIsNotRetained) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("zones", {Fixture("star/zones.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  const auto check = [&](std::string_view argument, std::string_view filter, bool reuse) {
+    const auto sql = std::format(
+        "SELECT COUNT({}) FROM (SELECT zn_id, label AS payload FROM zones{}) z "
+        "WHERE (SELECT COUNT(*) FROM trips t WHERE t.tr_pickup = z.zn_id) < 70",
+        argument, filter);
+    SCOPED_TRACE(sql);
+    const auto count = Count(*session, sql);
+    ASSERT_TRUE(count.ok()) << count.status();
+    // Seven zones have fewer than 70 pickups. One of their labels is NULL.
+    EXPECT_EQ(*count, 6);
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    const auto* group = FindNode(*profile->root, "PartGroupAggregate");
+    ASSERT_NE(group, nullptr);
+    EXPECT_EQ(MetricOf(*group, "reused_membership_build").value_or(0), reuse ? 1 : 0);
+  };
+  // Gathering labels across parts can exceed Arrow's binary offset range. A label
+  // read only by the scan filter never enters the join's output batches.
+  check("z.payload", "", false);
+  check("*", " WHERE label IS NOT NULL", true);
+}
+
 TEST(Session, PlansFusedBookingExistenceChecksFromSql) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

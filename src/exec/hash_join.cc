@@ -301,10 +301,36 @@ JoinBuild::JoinBuild(std::shared_ptr<const JoinBuildSpec> spec, std::unique_ptr<
   ANTB1_CHECK(spec_ != nullptr && input_ != nullptr);
 }
 
+JoinBuild::JoinBuild(std::shared_ptr<const JoinBuild> membership_source, ProfileNode* consumer)
+    : profile_(consumer),
+      kind_(plan::JoinKind::kSemi),
+      membership_source_(std::move(membership_source)) {
+  ANTB1_CHECK(membership_source_ != nullptr);
+  const auto kind = membership_source_->kind();
+  const bool supported = kind == plan::JoinKind::kInner || kind == plan::JoinKind::kLeft;
+  ANTB1_CHECK(supported);
+  spec_ = membership_source_->spec();
+}
+
 JoinBuild::~JoinBuild() = default;
 
 arrow::Status JoinBuild::Prepare(ExecContext& ctx) {
   Release();
+  if (membership_source_ != nullptr) {
+    // The enclosing join prepares its build before opening this probe. Keep the SEMI's
+    // ordinary exact lookup, including NULL handling and one output per matching probe.
+    if (!membership_source_->table() || !membership_source_->columns()) {
+      return arrow::Status::Invalid("membership probe before its enclosing join build");
+    }
+    table_ = membership_source_->table();
+    columns_ = membership_source_->columns();
+    key_filter_ = membership_source_->key_filter();
+    needs_pruning_retry_ = membership_source_->needs_pruning_retry();
+    if (profile_ != nullptr) {
+      profile_->AddNoThrow("reused_membership_build", MetricUnit::kCount, 1);
+    }
+    return arrow::Status::OK();
+  }
   const auto start = std::chrono::steady_clock::now();
   arrow::Status status;
   try {
@@ -811,7 +837,7 @@ void BuildRowEmitter::Reset(int64_t position) {
   position_ = position;
   null_chunk_ = 0;
   null_row_ = 0;
-  rows_.clear();
+  Free(rows_);
 }
 
 arrow::Status BuildRowEmitter::StartGather(const std::shared_ptr<JoinBuild>& build,
@@ -2181,7 +2207,13 @@ arrow::Status HashJoinOperator::Pull() {
     if (own_tail_) {
       // The marks are final: the build rows no probe row matched come next, and the build stays
       // until they have (End releases it).
-      if (kind_ == plan::JoinKind::kFull && !full_counts_ && !bounded_consumer_) {
+      if (kind_ == plan::JoinKind::kLeft) {
+        // The grouped COUNT may have produced very few matches. Reuse the probe's
+        // charged references and allow for a whole batch of unmatched outer rows.
+        const auto capacity = Narrow<std::size_t>(std::min(batch_size_, table_->num_rows()));
+        ARROW_RETURN_NOT_OK(Fit(build_rows_, capacity, memory_));
+        tail_rows_.TakeScratch(std::move(build_rows_));
+      } else if (kind_ == plan::JoinKind::kFull && !full_counts_ && !bounded_consumer_) {
         const ProfileTimer emit_wall(profile(), "emit_wall");
         ARROW_RETURN_NOT_OK(tail_rows_.StartGather(build_, ctx_, profile()));
       }

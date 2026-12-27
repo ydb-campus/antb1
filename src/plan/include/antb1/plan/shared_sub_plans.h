@@ -23,6 +23,10 @@ namespace antb1::plan {
 
 class PlannerTrace;
 
+// The semi join directly below the grouped probe can test membership in the
+// enclosing join's build. A LEFT join back for COUNT also keeps unmatched rows.
+[[nodiscard]] bool CanReuseMembershipBuild(const JoinNode& parent);
+
 // A shared result and its readers. With a combined producer, each reader takes one disjoint
 // group-key partition; otherwise every member computes the same rows.
 struct SharedSubPlan {

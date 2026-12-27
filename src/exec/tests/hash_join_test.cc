@@ -2345,6 +2345,36 @@ TEST_F(HashJoinTest, BuildsHoldNothingOnceTheirPartsAreDone) {
   }
 }
 
+TEST_F(HashJoinTest, MembershipSharesOnlyThePreparedTableAndReleasesItsOwnReferences) {
+  MemoryBudget budget(std::nullopt);
+  ExecContext ctx = ContextOf(nullptr, 3, &budget);
+  const auto table = KeyTable("b", 3, 4, [](int64_t i) { return i % 5; });
+  const auto owner = ScanBuild(table, {0});
+  ProfileNode profile;
+  JoinBuild membership(owner, &profile);
+  EXPECT_TRUE(membership.Prepare(ctx).IsInvalid());
+  EXPECT_FALSE(MetricOf(profile, "reused_membership_build").has_value());
+  ASSERT_TRUE(owner->Prepare(ctx).ok());
+  const auto bytes = budget.bytes_allocated();
+  ASSERT_GT(bytes, 0);
+  ASSERT_TRUE(membership.Prepare(ctx).ok());
+  EXPECT_EQ(membership.table(), owner->table());
+  EXPECT_EQ(membership.columns(), owner->columns());
+  EXPECT_EQ(membership.key_filter(), owner->key_filter());
+  EXPECT_EQ(MetricOf(profile, "reused_membership_build"), 1);
+  EXPECT_EQ(budget.bytes_allocated(), bytes);
+
+  membership.Release();
+  EXPECT_EQ(membership.table(), nullptr);
+  EXPECT_EQ(membership.columns(), nullptr);
+  EXPECT_EQ(membership.key_filter(), nullptr);
+  EXPECT_NE(owner->table(), nullptr);
+  EXPECT_EQ(budget.bytes_allocated(), bytes);
+  owner->Release();
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+  EXPECT_TRUE(membership.Prepare(ctx).IsInvalid());
+}
+
 // A build's columns (JoinColumns) follow its table: none before Prepare; after it every chunk's
 // array of every field, the very arrays the table's chunks keep, held with the table, their vector
 // charged to the budget; none after Release, while whoever took them (a probe, until its End)
@@ -8561,6 +8591,31 @@ TEST_F(HashJoinTest, SerialPreservedBuildEmitsTheEntireNullKeyTail) {
   EXPECT_TRUE((*result)->ValidateFull().ok());
   EXPECT_EQ(RowsOf(**result),
             (Rows{{"null", "null", "null", "null"}, {"null", "null", "null", "null"}}));
+}
+
+TEST_F(HashJoinTest, SerialPreservedBuildChargesTheUnmatchedBatchAndReleasesItOnClose) {
+  const auto schema = Int64Schema({"k"});
+  const auto spec = SpecOf(schema, {Column(0, "k", LogicalType::kBigInt)}, /*keep_null_keys=*/true);
+  MemoryBudget budget(std::nullopt);
+  auto build = std::make_shared<JoinBuild>(spec, SourceOf(schema, {Int64s({1, 2, 3, 4})}), nullptr,
+                                           plan::JoinKind::kLeft);
+  auto join = MakeJoin(std::make_unique<ScriptedSource>(schema, std::vector<Batch>{}),
+                       std::move(build), {0}, /*prepares=*/true, BuildSide::kLeft);
+  ASSERT_NE(join, nullptr);
+  std::vector<int64_t> bytes;
+  for (const int64_t size : {1, 4, 1}) {
+    auto ctx = ContextOf(nullptr, size);
+    ctx.budget = &budget;  // Count the join's own storage independently of Arrow buffers.
+    ASSERT_TRUE(join->Open(ctx).ok());
+    const auto batch = join->Next();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    EXPECT_EQ(batch->selected_rows(), size);
+    bytes.push_back(budget.bytes_allocated());
+    ASSERT_TRUE(join->Close().ok());
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+  }
+  EXPECT_EQ(bytes[1] - bytes[0], 3 * static_cast<int64_t>(sizeof(JoinRowRef)));
+  EXPECT_EQ(bytes.front(), bytes.back());
 }
 
 TEST_F(HashJoinTest, SerialPreservedBuildSplitsDuplicateMatchesAndEmitsItsTail) {

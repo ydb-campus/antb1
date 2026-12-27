@@ -23,7 +23,7 @@ can miss a covered site because its inputs never reached that decision.
 | --- | ---: | ---: | ---: |
 | bind | 47 | 0 | 0 |
 | unnest | 23 | 0 | 0 |
-| rewrite | 27 | 0 | 0 |
+| rewrite | 28 | 0 | 0 |
 | place | 13 | 0 | 0 |
 | share | 27 | 0 | 0 |
 | order | 10 | 0 | 0 |
@@ -119,7 +119,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | 21 | prefer_grouped_build | rewrite.group_build |
 | 22 | exchange_aggregates | place.walk place.legality place.lookup place.price place.width place.enumeration place.construct place.exchange cost.group_rows share.collect share.equivalence share.group share.result share.bounds share.protect |
 | 23 | aggregate_window | rewrite.window share.collect share.equivalence share.group |
-| 24 | remove_self_membership | rewrite.membership |
+| 24 | remove_self_membership | rewrite.membership rewrite.count_build |
 | 25 | reassociate_null_rejected_left | rewrite.guarded rewrite.output |
 | 26 | reassociate_anti | rewrite.preserved |
 | 27 | scalar_on_build | rewrite.scalar rewrite.output |
@@ -243,6 +243,7 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | rewrite.group_build | plan/optimizer.cc#PreferGroupedBuild | rewrite.prefer_grouped_build | covered | Distinguishes build shape, pushed keys, width, equality and key type, provenance, range and ratio failures. Reports a final residual lookup selected using the overlap estimate. Separately reports prefix precomputation or its refusal due to residual shape, unsafe expressions, probe dependencies, payload requirements, column ID exhaustion or disjoint key ranges. |
 | rewrite.window | plan/optimizer.cc#RewriteAggregateWindow | rewrite.aggregate_window rewrite.window_proof | covered | Identifies each attempted summary side and its first mismatch, including source identity, row bound, argument and residual safety. |
 | rewrite.membership | plan/optimizer.cc#RemoveRepeatedSelfJoinMembership | rewrite.remove_self_membership | covered | Reports semi and inner join shape, key, build scan, type and membership proof outcomes. |
+| rewrite.count_build | plan/optimizer.cc#PreferCountMembershipBuild | rewrite.membership_build | covered | Reports a preserved build for correlated COUNT, blocking consumers, unsafe expressions, unsuitable joins, missing exact builds and unbounded payloads. Compares estimated outer and grouped payloads and checks build bytes against the memory limit. |
 | rewrite.guarded | plan/optimizer.cc#ReassociateNullRejectedLeftJoin | rewrite.reassociate_null_rejected_left | covered | Distinguishes padding, outer conditions, unsafe inputs, missing estimates, reduction and guard limits. |
 | rewrite.scalar | plan/optimizer.cc#PlaceScalarEqualityOnBuild | rewrite.scalar_on_build | covered | Identifies predicate count, column equality, type, safety, scalar arity, build extraction and probe key decisions. |
 | rewrite.output | plan/optimizer.cc#OptimizeBoundPlan | rewrite.preserve_output | covered | Reports discarded candidates at steps 2, 25 and 27. With snapshots enabled, candidate_id links to the discarded tree. |

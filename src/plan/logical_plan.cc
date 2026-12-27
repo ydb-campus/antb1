@@ -1921,6 +1921,12 @@ bool HasResolvableColumns(const LogicalNodePtr& root, const std::vector<OutputCo
   return !resolver.failure().has_value();
 }
 
+bool HasResolvedPositions(const LogicalNodePtr& root) {
+  Resolver resolver;
+  resolver.Walk(root);
+  return !resolver.Problem().has_value();
+}
+
 LogicalNodePtr ResolveSubtreePositions(const LogicalNodePtr& node, std::source_location location) {
   if (node == nullptr) {
     return nullptr;

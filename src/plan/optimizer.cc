@@ -38,6 +38,7 @@
 #include "arithmetic_rewrite.h"
 #include "compute_safety.h"
 #include "join_cost.h"
+#include "join_memory.h"
 #include "join_statistics.h"
 #include "logical_plan_internal.h"
 #include "post_unnesting_search.h"
@@ -95,6 +96,99 @@ void TraceRewrite(PlannerTrace* trace, const LogicalNodePtr& node, std::string_v
   if (trace != nullptr && trace->WantsDecision(rule)) {
     trace->Decision("rewrite", rule, outcome, reason, {{"node_id", trace->NodeId(node)}});
   }
+}
+
+// COUNT returns BIGINT even when compared to a narrower integer column. Comparing
+// these values in their common type is exact and cannot fail on any row.
+bool CanReorderCountFilter(const Predicate& predicate) {
+  // A folded FALSE ends a serial filter before the join opens. In the original
+  // part pipeline the grouped build runs first and can still fail (D35).
+  if (predicate.kind == Predicate::Kind::kFalse) {
+    return false;
+  }
+  return CanSkipPredicate(predicate) ||
+         (predicate.kind == Predicate::Kind::kCompareColumns && predicate.column &&
+          predicate.other && IsInteger(predicate.column->type) && IsInteger(predicate.other->type));
+}
+
+bool CanRegroupCountExpressions(const ComputeNode& compute);
+
+// Building the preserved side lets the grouped COUNT borrow the outer keys. The join
+// emits unmatched rows last, so stop at order-sensitive consumers, including LIMIT
+// above a sort with ties, and at expressions whose first error could change.
+LogicalNodePtr PreferCountMembershipBuild(const LogicalNodePtr& node, RowEstimates& estimates,
+                                          const BindOptions& options) {
+  auto* trace = options.trace;
+  const auto reject = [&](std::string_view reason) {
+    TraceRewrite(trace, node, "membership_build", TraceOutcome::kRejected, reason);
+    return node;
+  };
+  if (const auto* join = std::get_if<JoinNode>(node.get())) {
+    if (join->kind != JoinKind::kLeft || join->build != BuildSide::kRight ||
+        !std::holds_alternative<GroupAggregateNode>(*join->right)) {
+      return reject("no_grouped_left_join");
+    }
+    auto changed = *join;
+    changed.build = BuildSide::kLeft;
+    auto candidate = ResolveSubtreePositions(Make(std::move(changed)));
+    const auto& preserved = std::get<JoinNode>(*candidate);
+    if (!CanReuseMembershipBuild(preserved)) {
+      return reject("no_exact_count_build");
+    }
+    const auto size = EstimateCountBuild(preserved, estimates);
+    if (!size) {
+      return reject("unbounded_count_build");
+    }
+    // The original final join streams the outer rows in parts. Only trade that
+    // for a serial gather if its retained payload fits in the grouped payload
+    // we avoid building. Duplicate keys multiply only the former.
+    const auto& group = std::get<GroupAggregateNode>(*join->right);
+    const int64_t group_width =
+        JoinFieldBytes(group.keys.front().type) + (8 * std::ssize(group.aggregates));
+    const auto bytes = JoinBuildBytes(size->rows, size->width, JoinKind::kLeft, BuildSide::kLeft,
+                                      /*keyed=*/true);
+    const bool fits = FitsJoinMemory(bytes, options.memory_limit);
+    const bool reuse =
+        fits && Int128{size->rows} * size->width <= Int128{size->groups} * group_width;
+    if (trace != nullptr && trace->WantsDecision("membership_build")) {
+      const std::string_view rejection = fits ? "larger_payload" : "over_budget";
+      trace->Decision("rewrite", "membership_build",
+                      reuse ? TraceOutcome::kApplied : TraceOutcome::kRejected,
+                      reuse ? "preserved_count" : rejection,
+                      {{"node_id", trace->NodeId(node)},
+                       {"rows", size->rows},
+                       {"width", size->width},
+                       {"groups", size->groups},
+                       {"group_width", group_width},
+                       {"build_bytes", bytes}});
+    }
+    return reuse ? candidate : node;
+  }
+  if (const auto* filter = std::get_if<FilterNode>(node.get())) {
+    if (!std::ranges::all_of(filter->predicates, CanReorderCountFilter)) {
+      return reject("unsafe_filter");
+    }
+  } else if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
+    if (!CanRegroupCountExpressions(*compute)) {
+      return reject("unsafe_compute");
+    }
+  } else if (const auto* project = std::get_if<ProjectNode>(node.get())) {
+    // Project expands a constant once per row of the new, potentially larger batch.
+    if (std::ranges::any_of(project->constants, [](const auto& value) {
+          return value && value->type == LogicalType::kVarchar;
+        })) {
+      return reject("string_projection");
+    }
+  } else if (const auto* aggregate = std::get_if<AggregateNode>(node.get())) {
+    if (!std::ranges::all_of(aggregate->aggregates, IsPlainCount)) {
+      return reject("other_aggregate");
+    }
+  } else if (!std::holds_alternative<SortNode>(*node)) {
+    return reject("order_sensitive");
+  }
+  return MapInputs(node, [&](const LogicalNodePtr& input) {
+    return PreferCountMembershipBuild(input, estimates, options);
+  });
 }
 
 void TraceDiscardedOutput(PlannerTrace* trace, const LogicalNodePtr& retained,
@@ -934,6 +1028,7 @@ class ComputeSafety {
   enum class Use : std::uint8_t { kFilter, kSharedProducer, kScalarKey };
   Use use = Use::kFilter;
   bool use_aggregate_extrema = false;
+  bool fixed_width_only = false;
   std::optional<JoinExpression> join_expression;
   RowEstimates* estimates = nullptr;
   PlannerTrace* trace = nullptr;
@@ -3060,6 +3155,9 @@ namespace {
 
 bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check_comparisons,
                        ComputeSafety& safety) {
+  if (safety.fixed_width_only && expr.type == LogicalType::kVarchar) {
+    return false;
+  }
   if (std::holds_alternative<ColumnExpr>(expr.node) ||
       std::holds_alternative<ConstantExpr>(expr.node)) {
     return true;
@@ -3105,6 +3203,17 @@ bool SafeScalarOperand(const Expr& expr, const LogicalNodePtr& input, bool check
            std::ranges::all_of(arms->thens, safe_arm) && safe_arm(arms->otherwise);
   }
   return safety.Arithmetic(expr, input);
+}
+
+// Intermediate strings can also exceed the offset limit in a combined batch,
+// even if the final expression is fixed-width.
+bool CanRegroupCountExpressions(const ComputeNode& compute) {
+  ComputeSafety safety;
+  safety.use = ComputeSafety::Use::kScalarKey;
+  safety.fixed_width_only = true;
+  return std::ranges::all_of(compute.exprs, [&](const ExprPtr& expr) {
+    return SafeScalarOperand(*expr, compute.input, true, safety);
+  });
 }
 
 }  // namespace
@@ -4457,6 +4566,9 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   ARROW_RETURN_NOT_OK(end(candidate));
   begin(24, candidate);
   candidate = RemoveRepeatedSelfJoinMembership(candidate, trace);
+  if (decorrelated) {
+    candidate = PreferCountMembershipBuild(candidate, join_estimates, options);
+  }
   ARROW_RETURN_NOT_OK(end(candidate));
   bool guarded_reassociation = false;
   if (memory_fallback != nullptr) {

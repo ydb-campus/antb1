@@ -151,6 +151,16 @@ class RowEstimates {
   std::vector<std::pair<OverlapLookup, OverlapSelection>> overlaps_;
 };
 
+// A LEFT join already matched by CanReuseMembershipBuild. Only fixed-width
+// outer rows can be gathered into a single batch across part boundaries.
+struct CountBuildSize {
+  int64_t rows;
+  int64_t width;
+  int64_t groups;
+};
+
+std::optional<CountBuildSize> EstimateCountBuild(const JoinNode& join, RowEstimates& estimates);
+
 // The distinct values a grouping of `columns` over `node` would produce -- the groups a
 // pre-aggregation there would build (docs/adr/0032-aggregate-placement.md's gate). The product of
 // each column's KeyDomain, saturated, capped at the node's own estimated rows, since a grouping

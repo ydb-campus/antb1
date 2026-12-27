@@ -2278,6 +2278,10 @@ with none of them beside it is a filter the run declined.
     value of the column chunk's dictionary rather than once per row. `dict_pieces` appears only where a predicate
     is on a VARCHAR column, and a 0 there means the chunk's encoding did not allow it. Neither is visible in a
     result, which is why both are reported: a scan that stops doing either answers exactly the same;
+  - `reused_membership_build` on a `PartGroupAggregate` counts how often its input semi join
+    acquired the enclosing join's hash table for membership tests. This includes a `LEFT JOIN`
+    that preserves the outer rows of a correlated `COUNT`. The profile shows
+    the shared build once under the enclosing join. A skipped probe records no reuse.
   - `raw_parts` counts accepted GROUP BY parts that sent rows directly to the final partitions. `raw_rows`
     counts those rows and `local_rows` counts rows grouped within the part. For an exact SUM with two integer
     or date keys, the `group_tasks` choice `route_pairs` means the sample found little reduction within or
@@ -2803,8 +2807,15 @@ are not prerequisites for using the 2.0 oracle. Intentional differences are regi
   than twice its size and exceeds `--build-side-ratio`. When the optimizer moves selective inner
   joins onto the preserved input, it repeats this comparison after the last move. It emits passing pairs during the
   right-input probe, then emits each unmatched left row with NULLs for the right columns.
-  It uses a right build when the right input has no part pipeline or a streaming `LIMIT` can stop
-  the join early. An uncorrelated `EXISTS` or `NOT EXISTS`, a `NOT IN`, a keyless `LEFT JOIN`
+  It uses a right build when a streaming `LIMIT` can stop the join early or the right input
+  has no part pipeline, with one exception. For correlated `COUNT(*)` and `COUNT(column)`,
+  the semi join below the grouping can reuse the preserved input's hash table. This avoids
+  reading the outer input twice and still gives zero to rows with no match. The optimizer
+  keeps the original build direction under `LIMIT`, `OFFSET` and windows. It also keeps the
+  right build when the join must retain a VARCHAR or a consumer computes or projects a string
+  literal. It compares the estimated outer payload with the grouped keys and counts and
+  checks the estimated hash table against the memory limit before switching.
+  An uncorrelated `EXISTS` or `NOT EXISTS`, a `NOT IN`, a keyless `LEFT JOIN`
   and a `FULL JOIN` build on their right input.
 - Execution: the row groups of a query run on `--threads` threads (default: the hardware threads).
   `--batch-size N` sets the maximum rows per execution batch, from 1 through 1,048,576 (default: 65,536).
