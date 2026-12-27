@@ -182,6 +182,47 @@ TEST(Session, ReusesFilteredOuterBuildForGroupedMembershipFromSql) {
   EXPECT_EQ(MetricOf(*group, "reused_membership_build"), 1);
 }
 
+TEST(Session, ReusesOuterBuildForCorrelatedCountsFromSql) {
+  auto session = NewSession();
+  ASSERT_NE(session, nullptr);
+  ASSERT_TRUE(session->RegisterParquet("riders", {Fixture("star/riders.parquet")}).ok());
+  ASSERT_TRUE(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}).ok());
+  const auto check = [&](std::string_view argument, const std::vector<int64_t>& counts) {
+    const auto sql = std::format(
+        "SELECT (SELECT COUNT({}) FROM trips t WHERE t.tr_rider = r.rd_id) AS n "
+        "FROM riders r WHERE r.rd_id IN (7, 127, 240) ORDER BY r.rd_row",
+        argument);
+    SCOPED_TRACE(sql);
+    const auto result = session->Execute(sql);
+    ASSERT_TRUE(result.ok()) << result.status();
+    arrow::Int64Builder expected;
+    ASSERT_TRUE(expected.AppendValues(counts).ok());
+    const auto values = expected.Finish();
+    ASSERT_TRUE(values.ok()) << values.status();
+    EXPECT_TRUE(result->table->column(0)->Equals(arrow::ChunkedArray(*values)));
+
+    const auto profile = session->ExplainAnalyze(sql);
+    ASSERT_TRUE(profile.ok()) << profile.status();
+    const auto* group = FindNode(*profile->root, "PartGroupAggregate");
+    ASSERT_NE(group, nullptr);
+    EXPECT_EQ(group->rows(), 2);
+    EXPECT_EQ(MetricOf(*group, "reused_membership_build"), 1);
+  };
+  // Riders 7 and 127 each occur twice and have 13 trips. Only one trip for 127
+  // has a promo. Rider 240 has no trips and must get zero for both counts.
+  check("*", {13, 13, 13, 13, 0});
+  check("t.tr_promo", {0, 0, 1, 1, 0});
+
+  // A comparison above BIGINT_MAX folds to FALSE. The original pipeline still
+  // prepares the COUNT build before filtering, so the overflow must be visible.
+  const auto overflow = session->Execute(
+      "SELECT COUNT(*) FROM riders r WHERE "
+      "(SELECT COUNT(t.tr_pickup * 2147483647) FROM trips t WHERE t.tr_rider = r.rd_id) "
+      "> 9223372036854775808");
+  ASSERT_FALSE(overflow.ok());
+  EXPECT_NE(overflow.status().message().find("Overflow in multiplication"), std::string::npos);
+}
+
 TEST(Session, PlansFusedBookingExistenceChecksFromSql) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

@@ -3374,6 +3374,71 @@ TEST_F(PhysicalPlannerTest, ReusesOnlyTheMatchingOuterBuildForGroupedMembership)
   }
 }
 
+TEST_F(PhysicalPlannerTest, PreservedCountBuildReusesKeysAndPadsUnmatchedBindings) {
+  using Values = std::vector<std::optional<int64_t>>;
+  const auto table = [](const Values& keys, const Values& values) {
+    const auto schema =
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+    auto batch = arrow::RecordBatch::Make(schema, Narrow<int64_t>(keys.size()),
+                                          {Int64s(keys), Int64s(values)});
+    return std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{std::move(batch)});
+  };
+  const auto bindings = table({3, std::nullopt, 1, 1, 4}, {1, 2, 3, 4, 5});
+  const auto facts = table({1, 1, 2, 4, std::nullopt}, {std::nullopt, 10, 20, std::nullopt, 50});
+  const plan::BoundColumn key{.id = ColumnId{4}};
+  const plan::BoundColumn value{.index = 1, .id = ColumnId{5}};
+  const auto semi = Node(plan::JoinNode{
+      .kind = plan::JoinKind::kSemi,
+      .left = Node(plan::ScanNode{.table = facts, .fields = {0, 1}, .ids = {key.id, value.id}}),
+      .right = Node(plan::ScanNode{.table = bindings, .fields = {0}, .ids = {ColumnId{3}}}),
+      .keys = {{.left = key, .right = {.id = ColumnId{3}}}},
+      .outer_key_restriction = plan::JoinNode::Restriction::kExact});
+  const auto group = Node(plan::GroupAggregateNode{
+      .input = semi,
+      .keys = {key},
+      .key_ids = {ColumnId{6}},
+      .aggregates = {{.kind = plan::AggKind::kCountStar, .id = ColumnId{7}},
+                     {.kind = plan::AggKind::kCount, .arg = value, .id = ColumnId{8}}}});
+  const auto joined = Node(
+      plan::JoinNode{.kind = plan::JoinKind::kLeft,
+                     .left = Node(plan::ScanNode{
+                         .table = bindings, .fields = {0, 1}, .ids = {ColumnId{1}, ColumnId{2}}}),
+                     .right = group,
+                     .keys = {{.left = {.id = ColumnId{1}}, .right = {.id = ColumnId{6}}}},
+                     .build = plan::BuildSide::kLeft});
+
+  // Sort by the binding's payload. Both copies of key 1 see the same counts, and
+  // the existing group with no non-NULL values differs from a missing group.
+  const auto ordered =
+      Node(plan::SortNode{.input = joined, .keys = {{.column = {.index = 1, .id = ColumnId{2}}}}});
+  ProfileNode profile(true);
+  auto op = BuildPhysicalPlan(PlanOf(ordered, 5), &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  EXPECT_NE(PhysicalDecision(profile, "keep_build", "count_membership"), nullptr);
+  for (int run = 1; run <= 2; ++run) {
+    const auto rows = Drain(**op, {.batch_size = 2});
+    ASSERT_TRUE(rows.ok()) << rows.status();
+    EXPECT_EQ(bindings->scans(), run);
+    EXPECT_EQ(Int64Column(**rows, 0), (Values{3, std::nullopt, 1, 1, 4}));
+    EXPECT_EQ(Int64Column(**rows, 1), (Values{1, 2, 3, 4, 5}));
+    EXPECT_EQ(Int64Column(**rows, 2), (Values{std::nullopt, std::nullopt, 1, 1, 4}));
+    EXPECT_EQ(Int64Column(**rows, 3), (Values{std::nullopt, std::nullopt, 2, 2, 1}));
+    EXPECT_EQ(Int64Column(**rows, 4), (Values{std::nullopt, std::nullopt, 1, 1, 0}));
+  }
+
+  // A streaming LIMIT must still see the first binding, even though it has no match.
+  const auto limited = Node(plan::LimitNode{.input = joined, .limit = 1});
+  ProfileNode fallback(true);
+  auto original = BuildPhysicalPlan(PlanOf(limited, 5), &fallback);
+  ASSERT_TRUE(original.ok()) << original.status();
+  EXPECT_NE(PhysicalDecision(fallback, "build_right", "early_stop"), nullptr);
+  const auto first = Drain(**original, {.batch_size = 2});
+  ASSERT_TRUE(first.ok()) << first.status();
+  EXPECT_EQ(bindings->scans(), 4);
+  EXPECT_EQ(Int64Column(**first, 0), (Values{3}));
+  EXPECT_EQ(Int64Column(**first, 3), (Values{std::nullopt}));
+}
+
 class OrderedSumTest : public PhysicalPlannerTest {
  protected:
   using Values = std::vector<std::optional<int64_t>>;

@@ -557,6 +557,13 @@ aliases and allowing the copy to omit payload columns. The semi join keeps one r
 matching probe even when the enclosing build has duplicate keys. The enclosing join still
 emits every match.
 
+For a correlated `COUNT(*)` or `COUNT(column)`, the join back must also preserve outer rows
+with no matches. When the same proof holds, the LEFT join can build on its preserved input
+and lend that exact table to the semi join below the grouped count. The grouped probe runs
+in parts and the LEFT join emits unmatched rows, including NULL keys, after its last match.
+The existing scalar expression maps each missing group to zero. This change in row order
+rules out consumers such as limits and windows. A memory retry keeps the original right build.
+
 For an optional semi join inserted during decorrelation, the planner can build the membership
 set from a smaller scan. It follows aliases and inner join equalities until it finds one scan
 covering every key in the tuple. The full scan must be at most a quarter of the probe input

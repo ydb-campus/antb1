@@ -621,7 +621,8 @@ struct JoinNode {
   bool shared_group_prefilter = false;
   // Only a semi join inserted by decorrelation may admit extra keys. Unless
   // unnesting proved them safe, an execution guard must retry the exact input.
-  enum class Restriction : std::uint8_t { kNone, kGuarded, kSafe };
+  // A LEFT join back can share its exact key set, but must never widen it.
+  enum class Restriction : std::uint8_t { kNone, kGuarded, kSafe, kExact };
   Restriction outer_key_restriction = Restriction::kNone;
   // The build has exactly two outputs, the lookup key and the period to carry.
   bool routes_periods = false;

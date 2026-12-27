@@ -238,6 +238,15 @@ bool InputMayStopEarly(const plan::LogicalNode& node, bool may_stop_early) {
                             std::holds_alternative<plan::UnionAllNode>(node));
 }
 
+// The grouped probe is blocking, but the SEMI below it must still run in a part
+// pipeline to borrow the preserved side's table. Recheck after substitutions.
+bool CanSharePreservedBuild(const plan::JoinNode& join) {
+  if (join.kind != plan::JoinKind::kLeft || !plan::CanReuseMembershipBuild(join)) {
+    return false;
+  }
+  return PipelineScan(std::get<plan::GroupAggregateNode>(*join.right).input) != nullptr;
+}
+
 // Resolve build-side fallbacks before a consumer asks PipelineScan about its input.
 // Otherwise that consumer sees a left-building sink, chooses a serial implementation, and only
 // later discovers that Build turned the join into a streaming right build. Resolve children first:
@@ -275,7 +284,8 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
       plan::Traits(join->kind).may_build_left && EmitsBuildRows(join->kind, join->build) &&
       // The preserved-build sink buffers a part's pairs before yielding its first row.
       ((join->kind == plan::JoinKind::kLeft && (join->keys.empty() || may_stop_early)) ||
-       PipelineScan(current, /*through_right_join=*/true) == nullptr)) {
+       (PipelineScan(current, /*through_right_join=*/true) == nullptr &&
+        !CanSharePreservedBuild(*join)))) {
     plan::JoinNode right = *join;
     right.build = plan::BuildSide::kRight;
     auto rebuilt = std::make_shared<const plan::LogicalNode>(std::move(right));
@@ -307,6 +317,9 @@ plan::LogicalNodePtr PreparePhysicalJoins(const plan::LogicalNodePtr& node,
       reason = "fixed_side";
     } else if (!EmitsBuildRows(join->kind, join->build)) {
       reason = "streams_probe";
+    } else if (join->kind == plan::JoinKind::kLeft &&
+               std::holds_alternative<plan::GroupAggregateNode>(*join->right)) {
+      reason = "count_membership";
     }
     if (trace != nullptr) {
       trace->Decision("physical", "keep_build", plan::TraceOutcome::kUnchanged, reason,
@@ -4987,9 +5000,8 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
       const auto rebuilt = std::make_shared<const plan::LogicalNode>(plan::LogicalNode(right));
       return Build(rebuilt, part, slot, late, top_n, builds);
     }
-    // A FULL join needs a build tail in either direction. The plain join path below lets it
-    // prepare its own build and marks, then emit unmatched build rows after its serial probe
-    // ends (ADR 0037's OJ2). PreparePhysicalJoins already normalizes LEFT joins without parts.
+    // A FULL join or a LEFT join sharing its build with a grouped COUNT prepares its
+    // own build and marks, then emits unmatched build rows after the serial probe ends.
   }
   if (!part.has_value()) {
     if (const plan::ScanNode* scan = PipelineScan(node, false, slot)) {

@@ -6,6 +6,10 @@
 
 namespace antb1::plan {
 
+constexpr bool IsPlainCount(const AggregateCall& call) {
+  return call.kind == AggKind::kCountStar || call.kind == AggKind::kCount;
+}
+
 // A projection of column references only, including aliases and repeated reads.
 const ProjectNode* DirectProject(const LogicalNodePtr& node);
 

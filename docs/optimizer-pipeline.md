@@ -141,7 +141,7 @@ and records `limit_barrier` or `aggregate_placement` in `direct_reason`.
 | 21 | `PreferGroupedBuild` | Reconsider the build side if step 12 changed the tree by pushing group keys and step 20 left it unchanged. |
 | 22 | `ExchangeAggregates` for filtered lookups | If step 12 changed the tree by pushing group keys, revisit affected placements on the early-placement path. |
 | 23 | `RewriteAggregateWindow` | Replace an eligible join to a grouped average with a window computation. |
-| 24 | `RemoveRepeatedSelfJoinMembership` | Remove redundant membership work. |
+| 24 | `RemoveRepeatedSelfJoinMembership`, `PreferCountMembershipBuild` | Remove redundant membership work and share the preserved build for eligible correlated counts. |
 | 25 | `ReassociateNullRejectedLeftJoin` | Try a guarded reassociation when the caller can retain a fallback. |
 | 26 | `ReassociatePreservedJoins` for ANTI | Reconsider selective inner joins on the preserved side using updated estimates. |
 | 27 | `PlaceScalarEqualityOnBuild` | Move eligible scalar equality evaluation to the build side. |

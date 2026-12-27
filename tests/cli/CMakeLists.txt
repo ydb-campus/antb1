@@ -1004,9 +1004,8 @@ antb1_add_cli_golden(
     --table
     "cities=${_f}/star/cities.parquet"
 )
-# A correlated COUNT whose comparison passes its 0 is joined back LEFT (ADR 0041's SQ6): the join builds the grouped
-# riders, padded for the cities without one, the count is read above it through COALESCE(count, 0), and the semi-join
-# reduction restricts the one key over a bare scan, which D5 does not reach under a LEFT join.
+# The correlated COUNT joins back LEFT (ADR 0041's SQ6). The preserved cities supply the same
+# keys to the semi join below the grouped riders. COALESCE(count, 0) keeps cities without riders.
 antb1_add_cli_golden(
   explain_unnest_left_join_back
   ARGS

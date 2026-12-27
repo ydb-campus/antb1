@@ -97,6 +97,64 @@ void TraceRewrite(PlannerTrace* trace, const LogicalNodePtr& node, std::string_v
   }
 }
 
+// COUNT returns BIGINT even when compared to a narrower integer column. Comparing
+// these values in their common type is exact and cannot fail on any row.
+bool CanReorderCountFilter(const Predicate& predicate) {
+  // A folded FALSE ends a serial filter before the join opens. In the original
+  // part pipeline the grouped build runs first and can still fail (D35).
+  if (predicate.kind == Predicate::Kind::kFalse) {
+    return false;
+  }
+  return CanSkipPredicate(predicate) ||
+         (predicate.kind == Predicate::Kind::kCompareColumns && predicate.column &&
+          predicate.other && IsInteger(predicate.column->type) && IsInteger(predicate.other->type));
+}
+
+// Building the preserved side lets the grouped COUNT borrow the outer keys. The join
+// emits unmatched rows last, so stop at order-sensitive consumers, including LIMIT
+// above a sort with ties, and at expressions whose first error could change.
+LogicalNodePtr PreferCountMembershipBuild(const LogicalNodePtr& node, PlannerTrace* trace) {
+  const auto reject = [&](std::string_view reason) {
+    TraceRewrite(trace, node, "membership_build", TraceOutcome::kRejected, reason);
+    return node;
+  };
+  if (const auto* join = std::get_if<JoinNode>(node.get())) {
+    if (join->kind != JoinKind::kLeft || join->build != BuildSide::kRight ||
+        !std::holds_alternative<GroupAggregateNode>(*join->right)) {
+      return reject("no_grouped_left_join");
+    }
+    auto changed = *join;
+    changed.build = BuildSide::kLeft;
+    auto candidate = ResolveSubtreePositions(Make(std::move(changed)));
+    if (!CanReuseMembershipBuild(std::get<JoinNode>(*candidate))) {
+      return reject("no_exact_count_build");
+    }
+    TraceRewrite(trace, node, "membership_build", TraceOutcome::kApplied, "preserved_count");
+    return candidate;
+  }
+  if (const auto* filter = std::get_if<FilterNode>(node.get())) {
+    if (!std::ranges::all_of(filter->predicates, CanReorderCountFilter)) {
+      return reject("unsafe_filter");
+    }
+  } else if (const auto* compute = std::get_if<ComputeNode>(node.get())) {
+    if (!std::ranges::all_of(compute->exprs, [&](const ExprPtr& expr) {
+          return CanEvaluateOnUnmatchedRow(*expr, compute->input);
+        })) {
+      return reject("unsafe_compute");
+    }
+  } else if (const auto* aggregate = std::get_if<AggregateNode>(node.get())) {
+    if (!std::ranges::all_of(aggregate->aggregates, IsPlainCount)) {
+      return reject("other_aggregate");
+    }
+  } else if (!std::holds_alternative<ProjectNode>(*node) &&
+             !std::holds_alternative<SortNode>(*node)) {
+    return reject("order_sensitive");
+  }
+  return MapInputs(node, [trace](const LogicalNodePtr& input) {
+    return PreferCountMembershipBuild(input, trace);
+  });
+}
+
 void TraceDiscardedOutput(PlannerTrace* trace, const LogicalNodePtr& retained,
                           const LogicalNodePtr& discarded) {
   if (trace != nullptr && trace->WantsDecision("preserve_output")) {
@@ -4457,6 +4515,9 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
   ARROW_RETURN_NOT_OK(end(candidate));
   begin(24, candidate);
   candidate = RemoveRepeatedSelfJoinMembership(candidate, trace);
+  if (decorrelated) {
+    candidate = PreferCountMembershipBuild(candidate, trace);
+  }
   ARROW_RETURN_NOT_OK(end(candidate));
   bool guarded_reassociation = false;
   if (memory_fallback != nullptr) {

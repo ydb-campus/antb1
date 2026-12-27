@@ -2060,7 +2060,8 @@ std::optional<SharedSubPlan> SharedTopNBuild(const LogicalPlan& plan, const Orig
         if (!dependency.parallel_decimal_columns) {
           return reject("unsafe_parallel_merge");
         }
-        if (semi->outer_key_restriction != JoinNode::Restriction::kNone) {
+        if (semi->outer_key_restriction == JoinNode::Restriction::kSafe ||
+            semi->outer_key_restriction == JoinNode::Restriction::kGuarded) {
           dependency.parallel_restriction = aggregate->input;
         }
         report(TraceOutcome::kApplied, "parallel_readers", &dependency);
@@ -3097,14 +3098,25 @@ bool CanReuseMembershipBuild(const JoinNode& parent) {
   const auto& build = left ? parent.left : parent.right;
   const auto& probe = left ? parent.right : parent.left;
   const auto* group = std::get_if<GroupAggregateNode>(probe.get());
-  if (group == nullptr || parent.kind != JoinKind::kInner || !PlainMembershipKey(parent)) {
+  const bool preserved = left && parent.kind == JoinKind::kLeft;
+  if (group == nullptr || (!preserved && parent.kind != JoinKind::kInner) ||
+      !PlainMembershipKey(parent)) {
     return false;
   }
   const auto* semi = std::get_if<JoinNode>(group->input.get());
   if (semi == nullptr || semi->kind != JoinKind::kSemi || semi->build != BuildSide::kRight ||
-      semi->outer_key_restriction == JoinNode::Restriction::kNone || !PlainMembershipKey(*semi) ||
-      group->keys.size() != 1 || group->key_ids.size() != 1 ||
-      !std::ranges::all_of(group->aggregates, CanReadSharedJoin)) {
+      !PlainMembershipKey(*semi) || group->keys.size() != 1 || group->key_ids.size() != 1) {
+    return false;
+  }
+  using Restriction = JoinNode::Restriction;
+  if (preserved) {
+    if (semi->outer_key_restriction != Restriction::kExact || group->aggregates.empty() ||
+        !std::ranges::all_of(group->aggregates, IsPlainCount)) {
+      return false;
+    }
+  } else if ((semi->outer_key_restriction != Restriction::kSafe &&
+              semi->outer_key_restriction != Restriction::kGuarded) ||
+             !std::ranges::all_of(group->aggregates, CanReadSharedJoin)) {
     return false;
   }
   const auto& key = parent.keys.front();

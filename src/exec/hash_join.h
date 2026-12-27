@@ -107,7 +107,7 @@ class JoinBuild {
   JoinBuild(std::shared_ptr<const JoinBuildSpec> spec, std::unique_ptr<Operator> input,
             ProfileNode* profile, plan::JoinKind kind,
             std::optional<int> verify_dimension_business_field = {});
-  // A right-built SEMI that tests membership in an enclosing INNER's already prepared table.
+  // A right-built SEMI that tests membership in an enclosing join's already prepared table.
   // Its own Prepare and Release only acquire and drop references for the probe pipeline.
   JoinBuild(std::shared_ptr<const JoinBuild> membership_source, ProfileNode* consumer);
   JoinBuild(const JoinBuild&) = delete;
@@ -300,6 +300,9 @@ class BuildRowEmitter {
  public:
   BuildRowEmitter() = default;
   BuildRowEmitter(std::shared_ptr<arrow::Schema> schema, int build_offset, bool unmatched);
+
+  // The serial probe has already charged this batch of row references to its budget.
+  void TakeScratch(std::vector<JoinRowRef> rows) { rows_ = std::move(rows); }
 
   // Optional, once after the marks are final. Workers gather whole keyed batches in order.
   arrow::Status StartGather(const std::shared_ptr<JoinBuild>& build, const ExecContext& ctx,
@@ -687,7 +690,7 @@ class HashJoinOperator final : public Operator {
   // emits no row of its own (its sink emits the marked build rows); a FULL join emits its pairs
   // and padded rows as a left join does (EmitsProbeAndBuildRows).
   bool emits_build_;
-  // A FULL join that prepares its own build (a serial probe, not a part's): it makes its own
+  // A FULL or preserved LEFT join that prepares its own build (a serial probe): it makes its own
   // marks and, once its input ends, emits the build rows no probe row matched through tail_rows_
   // before it releases the build (ADR 0037's OJ2).
   bool own_tail_ = false;

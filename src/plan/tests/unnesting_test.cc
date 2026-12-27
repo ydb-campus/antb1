@@ -2283,6 +2283,8 @@ TEST(UnnestingTest, PricesFilteredMembershipButCapsTheWholeScan) {
   EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
   semi.outer_key_restriction = JoinNode::Restriction::kGuarded;
   EXPECT_EQ(CheaperKeyRestriction(semi), nullptr);
+  semi.outer_key_restriction = JoinNode::Restriction::kExact;
+  EXPECT_EQ(CheaperKeyRestriction(semi, nullptr, std::array{filtered}), nullptr);
   semi.outer_key_restriction = JoinNode::Restriction::kSafe;
   const auto cheaper = CheaperKeyRestriction(semi);
   ASSERT_NE(cheaper, nullptr);

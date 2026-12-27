@@ -503,11 +503,9 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
   // check whether a consumer is already pruned by one" -- and a wrong guess here is not a wrong
   // answer but a rewrite that pays twice for one reduction.
   //
-  // **A LEFT join back (ADR 0041's SQ6) gets no D5 at all**, so this rewrite is the only reduction
-  // there: D5 offers a join's keys to the scan of the aggregation under its *probe*, and only where
-  // the join drops the probe rows that match nothing (ProbeDropsUnmatchedRows), while a LEFT join
-  // keeps every outer row and builds the aggregation. Without the restriction it would group and
-  // build every inner key.
+  // A LEFT join back (ADR 0041's SQ6) initially builds the aggregation. D5 offers keys only
+  // to a probe that drops unmatched rows. Keep this restriction even for a bare scan so the
+  // original plan groups only relevant keys and a later COUNT rewrite can reuse the outer build.
   if (join_back == JoinBack::kInner && equivalent.size() == 1 &&
       !NeedsKeyRestriction(input, equivalent.begin()->second, trace)) {
     restriction(TraceOutcome::kSkipped, "single_scan_key");
@@ -586,7 +584,9 @@ LogicalNodePtr RestrictToTheOuterKeys(LogicalNodePtr input, const DependentJoinN
                 .build = build,
                 .estimate = rows,  // a semi join keeps a subset of its probe
                 .span = join.span};
-  if (base == join.left && join_back == JoinBack::kInner) {
+  if (base == join.left && join_back == JoinBack::kLeft) {
+    semi.outer_key_restriction = JoinNode::Restriction::kExact;
+  } else if (base == join.left) {
     // Keep the exact clone until the optimizer has saved its memory retry.
     semi.outer_key_restriction =
         allow_extra_groups ? JoinNode::Restriction::kSafe : JoinNode::Restriction::kGuarded;
@@ -5324,8 +5324,8 @@ arrow::Result<Rewritten> ValueJoin(const Correlation& correlation, const Spine& 
     }
     return Rewritten{.node = std::move(out), .right = std::move(right)};
   }
-  // LEFT builds its right input: it pads that side, which only a probe of the left one can tell
-  // (JoinKindTraits: no may_build_left).
+  // Start with a right build. A grouped COUNT can later share an exact outer build
+  // once the optimizer has saved this direction for a memory retry.
   LogicalNodePtr top =
       Make(JoinNode{.kind = spine.independent_having ? JoinKind::kOneRow : JoinKind::kLeft,
                     .left = probe,
@@ -9257,8 +9257,9 @@ class Walker {
 
 LogicalNodePtr CheaperKeyRestriction(const JoinNode& semi, PlannerTrace* trace,
                                      std::span<const LogicalNodePtr> shared_readers) {
-  if (semi.outer_key_restriction == JoinNode::Restriction::kNone ||
-      (shared_readers.empty() && semi.outer_key_restriction != JoinNode::Restriction::kSafe) ||
+  const bool guarded =
+      semi.outer_key_restriction == JoinNode::Restriction::kGuarded && !shared_readers.empty();
+  if ((!guarded && semi.outer_key_restriction != JoinNode::Restriction::kSafe) ||
       semi.kind != JoinKind::kSemi || semi.build != BuildSide::kRight || semi.keys.empty() ||
       !semi.residual.empty() || std::ranges::any_of(semi.keys, &JoinKey::null_equal)) {
     return nullptr;

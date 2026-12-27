@@ -4448,6 +4448,61 @@ TEST(OptimizerTest, TheSemiJoinReductionRestrictsTheAggregatesInput) {
   EXPECT_EQ(PositionMismatch(plan), std::nullopt) << Explain(plan);
 }
 
+TEST(OptimizerTest, BuildsOnThePreservedSideForCorrelatedCountsAndKeepsTheOriginalForRetry) {
+  // The seven outer rows restrict a grouped scan of 100 rows. A left build emits
+  // unmatched rows last, which LIMIT can observe even after a sort with ties.
+  const auto catalog = MakeCatalog();
+  for (const auto& [sql, reuse] : {
+           std::pair{"SELECT (SELECT COUNT(m.i32) FROM t m WHERE m.i16=o.i16) FROM ok o "
+                     "ORDER BY o.s",
+                     true},
+           std::pair{"SELECT COUNT(*) FROM ok o WHERE "
+                     "(SELECT COUNT(*) FROM t m WHERE m.i16=o.i16) = 0",
+                     true},
+           std::pair{"SELECT COUNT(*) FROM ok o WHERE o.i16 < "
+                     "(SELECT COUNT(*) FROM t m WHERE m.i16=o.i16)",
+                     true},
+           std::pair{"SELECT (SELECT COUNT(*) FROM t m WHERE m.i16=o.i16) FROM ok o LIMIT 1",
+                     false},
+           std::pair{"SELECT (SELECT COUNT(m.i32) FROM t m WHERE m.i16=o.i16) FROM ok o "
+                     "ORDER BY o.s LIMIT 1 OFFSET 1",
+                     false},
+           std::pair{"SELECT (SELECT MAX(m.i32) FROM t m WHERE m.i16=o.i16) FROM ok o", false},
+           std::pair{"SELECT (SELECT COUNT(DISTINCT m.i32) FROM t m WHERE m.i16=o.i16) "
+                     "FROM ok o",
+                     false},
+       }) {
+    SCOPED_TRACE(sql);
+    auto options = DPccp();
+    options.memory_limit = 1'000'000;
+    const auto bound = BindSql(sql, catalog, options);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    LogicalPlan fallback;
+    testing::TraceRecorder events;
+    PlannerTrace trace(events);
+    options.trace = &trace;
+    trace.Start();
+    const auto plan = Optimize(*bound, options, &fallback);
+    trace.Finish(plan.ok());
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    const auto* join = testing::FirstJoin(*plan);
+    ASSERT_NE(join, nullptr) << Explain(*plan);
+    EXPECT_EQ(join->kind, JoinKind::kLeft);
+    EXPECT_EQ(join->build, reuse ? BuildSide::kLeft : BuildSide::kRight) << Explain(*plan);
+    EXPECT_EQ(CanReuseMembershipBuild(*join), reuse);
+    EXPECT_EQ(events.Find("membership_build", "preserved_count") != nullptr, reuse);
+    EXPECT_EQ(PositionMismatch(*plan), std::nullopt);
+    if (reuse) {
+      const auto* retry = testing::FirstJoin(fallback);
+      ASSERT_NE(retry, nullptr);
+      EXPECT_EQ(retry->kind, JoinKind::kLeft);
+      EXPECT_EQ(retry->build, BuildSide::kRight);
+      EXPECT_EQ(OutputIds(*fallback.root), OutputIds(*plan->root));
+      EXPECT_EQ(PositionMismatch(fallback), std::nullopt);
+    }
+  }
+}
+
 // **Stacked rewrites may not multiply the plan.** The pass is top-down, so a dependent join still
 // in this one's left input is one the rewrite has not reached; cloning it would duplicate a rewrite
 // that clones in turn, and k stacked correlated subqueries would cost 2^k nodes. Measured before

@@ -1645,6 +1645,27 @@ class MembershipBuildTest : public ::testing::Test {
   bool Matches() const { return Matches(parent_.left, semi_.right); }
 };
 
+TEST_F(MembershipBuildTest, PreservedBuildRequiresAnExactRestrictionAndPlainCounts) {
+  parent_.kind = JoinKind::kLeft;
+  EXPECT_FALSE(Matches());
+  semi_.outer_key_restriction = JoinNode::Restriction::kExact;
+  EXPECT_TRUE(Matches());
+  group_.aggregates.push_back({.kind = AggKind::kCount,
+                               .arg = BoundColumn{.index = 1, .id = ColumnId{2}},
+                               .id = ColumnId{5}});
+  EXPECT_TRUE(Matches());
+  parent_.build = BuildSide::kRight;
+  EXPECT_FALSE(Matches());
+  parent_.build = BuildSide::kLeft;
+  parent_.kind = JoinKind::kInner;
+  EXPECT_FALSE(Matches());
+  parent_.kind = JoinKind::kLeft;
+  group_.aggregates.back().kind = AggKind::kMin;
+  EXPECT_FALSE(Matches());
+  group_.aggregates.clear();
+  EXPECT_FALSE(Matches());
+}
+
 TEST_F(MembershipBuildTest, RequiresAnExactKeyAcrossTheJoinAndGroup) {
   parent_.build = BuildSide::kRight;
   ASSERT_TRUE(Matches());

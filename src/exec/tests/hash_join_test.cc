@@ -8512,6 +8512,31 @@ TEST_F(HashJoinTest, SerialPreservedBuildEmitsTheEntireNullKeyTail) {
             (Rows{{"null", "null", "null", "null"}, {"null", "null", "null", "null"}}));
 }
 
+TEST_F(HashJoinTest, SerialPreservedBuildChargesTheUnmatchedBatchAndReleasesItOnClose) {
+  const auto schema = Int64Schema({"k"});
+  const auto spec = SpecOf(schema, {Column(0, "k", LogicalType::kBigInt)}, /*keep_null_keys=*/true);
+  MemoryBudget budget(std::nullopt);
+  auto build = std::make_shared<JoinBuild>(spec, SourceOf(schema, {Int64s({1, 2, 3, 4})}), nullptr,
+                                           plan::JoinKind::kLeft);
+  auto join = MakeJoin(std::make_unique<ScriptedSource>(schema, std::vector<Batch>{}),
+                       std::move(build), {0}, /*prepares=*/true, BuildSide::kLeft);
+  ASSERT_NE(join, nullptr);
+  std::vector<int64_t> bytes;
+  for (const int64_t size : {1, 4, 1}) {
+    auto ctx = ContextOf(nullptr, size);
+    ctx.budget = &budget;  // Count the join's own storage independently of Arrow buffers.
+    ASSERT_TRUE(join->Open(ctx).ok());
+    const auto batch = join->Next();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    EXPECT_EQ(batch->selected_rows(), size);
+    bytes.push_back(budget.bytes_allocated());
+    ASSERT_TRUE(join->Close().ok());
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+  }
+  EXPECT_EQ(bytes[1] - bytes[0], 3 * static_cast<int64_t>(sizeof(JoinRowRef)));
+  EXPECT_EQ(bytes.front(), bytes.back());
+}
+
 TEST_F(HashJoinTest, SerialPreservedBuildSplitsDuplicateMatchesAndEmitsItsTail) {
   const auto schema = Int64Schema({"k", "v"});
   const auto key = Column(0, "k", LogicalType::kBigInt);
