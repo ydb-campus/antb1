@@ -188,6 +188,8 @@ TEST_F(DecimalTest, CompareExactIsExactAcrossScalesAndIntegers) {
   }
   EXPECT_TRUE(
       CompareExact(*one, *Doubles({1.0, 1.0, 1.0}), CompareOp::kEq, pool).status().IsInvalid());
+  EXPECT_TRUE(
+      CompareExact(*Doubles({1.0, 1.0, 1.0}), *one, CompareOp::kEq, pool).status().IsInvalid());
   EXPECT_TRUE(CompareExact(*one, *ints->Slice(0, 2), CompareOp::kEq, pool).status().IsInvalid());
 }
 
@@ -347,6 +349,83 @@ std::shared_ptr<arrow::Array> Decimals64(int precision, int scale,
     EXPECT_TRUE((v.has_value() ? builder.Append(arrow::Decimal64(*v)) : builder.AppendNull()).ok());
   }
   return builder.Finish().ValueOrDie();
+}
+
+TEST_F(DecimalTest, CompareExactReadsMixedWidthSlicesWithoutLosingPrecision) {
+  auto* const pool = arrow::default_memory_pool();
+  constexpr std::int64_t kMax = 999999999999999999;
+  const Int128 two = PowerOfTen(21) * 2;
+  // Scaling the first two narrow values up would overflow Int128. The next two
+  // differ from the wide values by one unit at the finer scale.
+  const auto narrow = Decimals64(18, 0, {0, kMax, -kMax, 2, -2, std::nullopt, 0})->Slice(1);
+  const auto wide =
+      Decimals(38, 21, {0, 0, 0, kInt128Max, kInt128Min, two + 1, -two - 1, 0, std::nullopt})
+          ->Slice(3);
+  const auto forward = CompareExact(*narrow, *wide, CompareOp::kGt, pool);
+  const auto reverse = CompareExact(*wide, *narrow, CompareOp::kLt, pool);
+  ASSERT_TRUE(forward.ok()) << forward.status();
+  ASSERT_TRUE(reverse.ok()) << reverse.status();
+  EXPECT_EQ(BoolValues(**forward),
+            (std::vector<std::optional<bool>>{true, false, false, true, kNull, kNull}));
+  EXPECT_TRUE((*reverse)->Equals(*forward));
+}
+
+TEST_F(DecimalTest, CastsReadWideSlicesAndIgnoreInvalidValuesUnderNulls) {
+  auto* const pool = arrow::default_memory_pool();
+  const auto from = LogicalType::Decimal(38, 20);
+  const auto to = LogicalType::Decimal(6, 2);
+  const Int128 eighth = PowerOfTen(20) / 8;
+  const Int128 half = PowerOfTen(20) / 2;
+  // Neither the value before the slice nor the bytes under the NULL can be cast.
+  auto data =
+      Decimals(38, 20, {kInt128Max, eighth, -eighth, kInt128Min, half, -half})->data()->Copy();
+  data->buffers[0] = Int16s({1, 1, 1, std::nullopt, 1, 1})->null_bitmap();
+  data->SetNullCount(1);
+  const auto values = arrow::MakeArray(data)->Slice(1);
+  const auto decimal = CastToDecimal(*values, from, to, "d", pool);
+  const auto integer = CastToInteger(*values, from, LogicalType::kSmallInt, "d", pool);
+  const auto real = DecimalToDouble(*values, pool);
+  ASSERT_TRUE(decimal.ok()) << decimal.status();
+  ASSERT_TRUE(integer.ok()) << integer.status();
+  ASSERT_TRUE(real.ok()) << real.status();
+  EXPECT_TRUE((*decimal)->Equals(Decimals64(6, 2, {13, -13, std::nullopt, 50, -50})));
+  EXPECT_TRUE((*integer)->Equals(Int16s({0, 0, std::nullopt, 1, -1})));
+  EXPECT_TRUE((*real)->Equals(Doubles({0.125, -0.125, std::nullopt, 0.5, -0.5})));
+}
+
+TEST_F(DecimalTest, CastsDistinguishSignedAndUnsignedSlicesAndReportTheFirstOverflow) {
+  auto* const pool = arrow::default_memory_pool();
+  const auto money = LogicalType::Decimal(7, 2);
+  const auto signed_values = Int16s({7, -32768, std::nullopt, -1})->Slice(1);
+  const auto unsigned_values = testing::UInt16s({9, 8, 32767, std::nullopt, 65535})->Slice(2);
+  const auto low = CastToDecimal(*signed_values, LogicalType::kSmallInt, money, "s", pool);
+  const auto high = CastToDecimal(*unsigned_values, LogicalType::kUSmallInt, money, "u", pool);
+  ASSERT_TRUE(low.ok()) << low.status();
+  ASSERT_TRUE(high.ok()) << high.status();
+  EXPECT_TRUE((*low)->Equals(Decimals64(7, 2, {-3276800, std::nullopt, -100})));
+  EXPECT_TRUE((*high)->Equals(Decimals64(7, 2, {3276700, std::nullopt, 6553500})));
+  EXPECT_EQ(CastToInteger(**high, money, LogicalType::kSmallInt, "u", pool).status().message(),
+            "Failed to cast decimal value 65535 to type INT16 when casting from source column u");
+}
+
+TEST_F(DecimalTest, CastsAndComparisonsSkipMissingValuesOfAllNullColumns) {
+  auto* const pool = arrow::default_memory_pool();
+  for (const auto type : {LogicalType::Decimal(18, 2), LogicalType::Decimal(38, 2)}) {
+    SCOPED_TRACE(ToString(type));
+    const auto bitmap = arrow::AllocateEmptyBitmap(3).ValueOrDie();
+    const auto missing =
+        arrow::MakeArray(arrow::ArrayData::Make(plan::ToArrow(type), 3, {bitmap, nullptr}, 3));
+    const auto ints = Int64s({1, 2, 3});
+    for (const auto& out : {DecimalToDouble(*missing, pool),
+                            CastToDecimal(*missing, type, LogicalType::Decimal(5, 1), "", pool),
+                            CastToInteger(*missing, type, LogicalType::kInteger, "", pool),
+                            CompareExact(*ints, *missing, CompareOp::kEq, pool),
+                            CompareExact(*missing, *ints, CompareOp::kEq, pool)}) {
+      ASSERT_TRUE(out.ok()) << out.status();
+      EXPECT_EQ((*out)->length(), 3);
+      EXPECT_EQ((*out)->null_count(), 3);
+    }
+  }
 }
 
 // Every comparison a filter makes against a DECIMAL column of the narrow physical width (ADR

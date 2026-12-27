@@ -30,6 +30,50 @@ namespace {
 
 using ArrayPtr = std::shared_ptr<arrow::Array>;
 
+// A borrowed, slice-adjusted view of an exact numeric input. Arrow stores decimals as
+// native-endian, two's-complement unscaled integers. Copying one value works even for
+// unaligned buffers. Callers test validity before reading (an all-NULL array may omit data).
+template <class Value>
+struct UnscaledView {
+  const std::uint8_t* bytes;
+  int scale;
+
+  [[nodiscard]] Int128 operator[](int64_t row) const {
+    Value value = 0;
+    std::memcpy(&value, bytes + (static_cast<std::size_t>(row) * sizeof(Value)), sizeof(Value));
+    return value;
+  }
+};
+
+// Resolve signedness and physical width once, outside the consuming loop. INT64 and
+// DECIMAL64 share a reader. A column's declared precision never restricts what we read.
+template <class Result = ArrayPtr, class Visit>
+arrow::Result<Result> VisitUnscaled(const arrow::Array& array, const Visit& visit) {
+  const auto bind = [&]<class Value>(int scale = 0) {
+    constexpr int64_t kWidth = sizeof(Value);
+    const auto* bytes = array.data()->GetValuesSafe<std::uint8_t>(1, array.offset() * kWidth);
+    return visit(UnscaledView<Value>{bytes, scale});
+  };
+  switch (array.type_id()) {
+    case arrow::Type::INT16:
+      return bind.template operator()<std::int16_t>();
+    case arrow::Type::UINT16:
+      return bind.template operator()<std::uint16_t>();
+    case arrow::Type::INT32:
+      return bind.template operator()<std::int32_t>();
+    case arrow::Type::INT64:
+      return bind.template operator()<std::int64_t>();
+    case arrow::Type::DECIMAL64:
+      return bind.template operator()<std::int64_t>(
+          static_cast<const arrow::DecimalType&>(*array.type()).scale());
+    case arrow::Type::DECIMAL128:
+      return bind.template operator()<Int128>(
+          static_cast<const arrow::DecimalType&>(*array.type()).scale());
+    default:
+      return arrow::Status::Invalid("exact comparison of ", array.type()->ToString());
+  }
+}
+
 bool Holds(plan::CompareOp op, int order) {
   switch (op) {
     case plan::CompareOp::kEq:
@@ -90,75 +134,35 @@ arrow::Status DecimalColumnBuilder::Finish(std::shared_ptr<arrow::Array>* out) {
 }
 
 arrow::Result<UnscaledValues> ReadUnscaled(const arrow::Array& array) {
-  UnscaledValues out{.values = std::vector<Int128>(static_cast<std::size_t>(array.length())),
-                     .scale = 0};
-  const auto read = [&]<class ArrayType> {
-    const auto& typed = static_cast<const ArrayType&>(array);
-    for (int64_t i = 0; i < typed.length(); ++i) {
-      if (typed.IsValid(i)) {
-        if constexpr (std::is_same_v<ArrayType, arrow::Decimal128Array>) {
-          out.values[static_cast<std::size_t>(i)] = ToInt128(arrow::Decimal128(typed.GetValue(i)));
-        } else if constexpr (std::is_same_v<ArrayType, arrow::Decimal64Array>) {
-          // A decimal64's eight bytes are its unscaled value, two's complement and little-endian
-          // on both targets, so they widen by sign extension (ADR 0021's N3).
-          std::int64_t value = 0;
-          std::memcpy(&value, typed.GetValue(i), sizeof(value));
-          out.values[static_cast<std::size_t>(i)] = value;
-        } else {
-          out.values[static_cast<std::size_t>(i)] = typed.Value(i);
-        }
+  return VisitUnscaled<UnscaledValues>(array, [&](auto read) {
+    UnscaledValues out{.values = std::vector<Int128>(static_cast<std::size_t>(array.length())),
+                       .scale = read.scale};
+    for (int64_t i = 0; i < array.length(); ++i) {
+      if (array.IsValid(i)) {
+        out.values[static_cast<std::size_t>(i)] = read[i];
       }
     }
-  };
-  switch (array.type_id()) {
-    case arrow::Type::INT16:
-      read.template operator()<arrow::Int16Array>();
-      break;
-    case arrow::Type::UINT16:
-      read.template operator()<arrow::UInt16Array>();
-      break;
-    case arrow::Type::INT32:
-      read.template operator()<arrow::Int32Array>();
-      break;
-    case arrow::Type::INT64:
-      read.template operator()<arrow::Int64Array>();
-      break;
-    case arrow::Type::DECIMAL64:
-      read.template operator()<arrow::Decimal64Array>();
-      out.scale = static_cast<const arrow::Decimal64Type&>(*array.type()).scale();
-      break;
-    case arrow::Type::DECIMAL128:
-      read.template operator()<arrow::Decimal128Array>();
-      out.scale = static_cast<const arrow::Decimal128Type&>(*array.type()).scale();
-      break;
-    default:
-      return arrow::Status::Invalid("exact comparison of ", array.type()->ToString());
-  }
-  return out;
+    return out;
+  });
 }
 
 arrow::Result<ArrayPtr> DecimalToDouble(const arrow::Array& values, arrow::MemoryPool* pool) {
-  if (values.type_id() != arrow::Type::DECIMAL128 && values.type_id() != arrow::Type::DECIMAL64) {
+  if (!IsDecimalType(*values.type())) {
     return arrow::Status::Invalid("DECIMAL to DOUBLE of ", values.type()->ToString());
   }
-  // Through ReadUnscaled rather than the bytes, so this reads either physical width (ADR 0021's
-  // decimal64 item). It is one pass a batch on a path no measured query takes; the formula below
-  // is DuckDB's and does not change with the width.
-  ARROW_ASSIGN_OR_RAISE(const UnscaledValues read, ReadUnscaled(values));
-  const auto& type = static_cast<const arrow::DecimalType&>(*values.type());
-  arrow::DoubleBuilder builder(pool);
-  ARROW_RETURN_NOT_OK(builder.Reserve(values.length()));
-  for (int64_t i = 0; i < values.length(); ++i) {
-    if (values.IsNull(i)) {
-      builder.UnsafeAppendNull();
-    } else {
-      builder.UnsafeAppend(DuckDbDecimalToDouble(read.values[static_cast<std::size_t>(i)],
-                                                 type.precision(), type.scale()));
+  const auto precision = static_cast<const arrow::DecimalType&>(*values.type()).precision();
+  return VisitUnscaled(values, [&](auto read) -> arrow::Result<ArrayPtr> {
+    arrow::DoubleBuilder builder(pool);
+    ARROW_RETURN_NOT_OK(builder.Reserve(values.length()));
+    for (int64_t i = 0; i < values.length(); ++i) {
+      if (values.IsNull(i)) {
+        builder.UnsafeAppendNull();
+      } else {
+        builder.UnsafeAppend(DuckDbDecimalToDouble(read[i], precision, read.scale));
+      }
     }
-  }
-  ArrayPtr out;
-  ARROW_RETURN_NOT_OK(builder.Finish(&out));
-  return out;
+    return builder.Finish();
+  });
 }
 
 arrow::Status DecimalCastError(Int128 value, plan::LogicalType from, plan::LogicalType to,
@@ -178,25 +182,26 @@ arrow::Status DecimalCastError(Int128 value, plan::LogicalType from, plan::Logic
 arrow::Result<ArrayPtr> CastToDecimal(const arrow::Array& values, plan::LogicalType from,
                                       plan::LogicalType to, std::string_view column,
                                       arrow::MemoryPool* pool) {
-  ARROW_ASSIGN_OR_RAISE(const UnscaledValues read, ReadUnscaled(values));
-  const plan::IntegerRange range = plan::RangeOf(to);
-  DecimalColumnBuilder builder(to, pool);
-  ARROW_RETURN_NOT_OK(builder.Reserve(values.length()));
-  for (int64_t i = 0; i < values.length(); ++i) {
-    if (values.IsNull(i)) {
-      builder.UnsafeAppendNull();
-      continue;
+  return VisitUnscaled(values, [&](auto read) -> arrow::Result<ArrayPtr> {
+    const plan::IntegerRange range = plan::RangeOf(to);
+    DecimalColumnBuilder builder(to, pool);
+    ARROW_RETURN_NOT_OK(builder.Reserve(values.length()));
+    for (int64_t i = 0; i < values.length(); ++i) {
+      if (values.IsNull(i)) {
+        builder.UnsafeAppendNull();
+        continue;
+      }
+      const Int128 value = read[i];
+      const std::optional<Int128> cast = Rescale(value, read.scale, to.scale());
+      if (!cast.has_value() || *cast < range.min || *cast > range.max) {
+        return DecimalCastError(value, from, to, column);
+      }
+      builder.UnsafeAppend(*cast);
     }
-    const Int128 value = read.values[static_cast<std::size_t>(i)];
-    const std::optional<Int128> cast = Rescale(value, read.scale, to.scale());
-    if (!cast.has_value() || *cast < range.min || *cast > range.max) {
-      return DecimalCastError(value, from, to, column);
-    }
-    builder.UnsafeAppend(*cast);
-  }
-  ArrayPtr out;
-  ARROW_RETURN_NOT_OK(builder.Finish(&out));
-  return out;
+    ArrayPtr out;
+    ARROW_RETURN_NOT_OK(builder.Finish(&out));
+    return out;
+  });
 }
 
 std::string DuckDbDoubleText(double value) {
@@ -321,23 +326,24 @@ arrow::Result<ArrayPtr> CastToInteger(const arrow::Array& values, plan::LogicalT
       return static_cast<Int128>(rounded);
     });
   }
-  ARROW_ASSIGN_OR_RAISE(const UnscaledValues read, ReadUnscaled(values));
-  return IntegersOf(values, to, pool, [&](int64_t i) -> arrow::Result<Int128> {
-    const Int128 value = read.values[static_cast<std::size_t>(i)];
-    // A DECIMAL rounds half away from zero (Rescale); an integer is kept.
-    const std::optional<Int128> integer = Rescale(value, read.scale, 0);
-    if (integer.has_value() && *integer >= range.min && *integer <= range.max) {
-      return *integer;
-    }
-    if (from == plan::LogicalType::kDecimal) {
-      return arrow::Status::ExecutionError("Failed to cast decimal value ",
-                                           Int128ToString(integer.value_or(value)), " to type ",
-                                           PhysicalName(to), SourceSuffix(column));
-    }
-    return arrow::Status::ExecutionError(
-        "Type ", PhysicalName(from), " with value ", Int128ToString(value),
-        " can't be cast because the value is out of range for the destination type ",
-        PhysicalName(to), SourceSuffix(column));
+  return VisitUnscaled(values, [&](auto read) {
+    return IntegersOf(values, to, pool, [&](int64_t i) -> arrow::Result<Int128> {
+      const Int128 value = read[i];
+      // A DECIMAL rounds half away from zero (Rescale); an integer is kept.
+      const std::optional<Int128> integer = Rescale(value, read.scale, 0);
+      if (integer.has_value() && *integer >= range.min && *integer <= range.max) {
+        return *integer;
+      }
+      if (from == plan::LogicalType::kDecimal) {
+        return arrow::Status::ExecutionError("Failed to cast decimal value ",
+                                             Int128ToString(integer.value_or(value)), " to type ",
+                                             PhysicalName(to), SourceSuffix(column));
+      }
+      return arrow::Status::ExecutionError(
+          "Type ", PhysicalName(from), " with value ", Int128ToString(value),
+          " can't be cast because the value is out of range for the destination type ",
+          PhysicalName(to), SourceSuffix(column));
+    });
   });
 }
 
@@ -347,21 +353,20 @@ arrow::Result<ArrayPtr> CompareExact(const arrow::Array& left, const arrow::Arra
     return arrow::Status::Invalid("exact comparison of arrays of ", left.length(), " and ",
                                   right.length(), " values");
   }
-  ARROW_ASSIGN_OR_RAISE(const UnscaledValues l, ReadUnscaled(left));
-  ARROW_ASSIGN_OR_RAISE(const UnscaledValues r, ReadUnscaled(right));
-  arrow::BooleanBuilder builder(pool);
-  ARROW_RETURN_NOT_OK(builder.Reserve(left.length()));
-  for (int64_t i = 0; i < left.length(); ++i) {
-    if (left.IsNull(i) || right.IsNull(i)) {
-      builder.UnsafeAppendNull();
-      continue;
-    }
-    const auto row = static_cast<std::size_t>(i);
-    builder.UnsafeAppend(Holds(op, CompareScaled(l.values[row], l.scale, r.values[row], r.scale)));
-  }
-  ArrayPtr out;
-  ARROW_RETURN_NOT_OK(builder.Finish(&out));
-  return out;
+  return VisitUnscaled(left, [&](auto l) {
+    return VisitUnscaled(right, [&](auto r) -> arrow::Result<ArrayPtr> {
+      arrow::BooleanBuilder builder(pool);
+      ARROW_RETURN_NOT_OK(builder.Reserve(left.length()));
+      for (int64_t i = 0; i < left.length(); ++i) {
+        if (left.IsNull(i) || right.IsNull(i)) {
+          builder.UnsafeAppendNull();
+          continue;
+        }
+        builder.UnsafeAppend(Holds(op, CompareScaled(l[i], l.scale, r[i], r.scale)));
+      }
+      return builder.Finish();
+    });
+  });
 }
 
 }  // namespace antb1::exec

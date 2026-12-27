@@ -2083,6 +2083,20 @@ TEST_F(ComputeTest, ANarrowStepAgreesWithTheInt128PathAtItsBoundaries) {
        .op = ArithOp::kAdd,
        .left = "18446744073709551621",
        .right = "1"},
+      // These differ by one before scaling by 100. Even a sum of zero must
+      // fail when the first operand exceeds the limit for that scale.
+      {.what = "negative limit before rescaling",
+       .operand = d18,
+       .result = d18s,
+       .op = ArithOp::kAdd,
+       .left = "-9999999999999999",
+       .right = "9999999999999999"},
+      {.what = "one past the negative limit before rescaling",
+       .operand = d18,
+       .result = d18s,
+       .op = ArithOp::kAdd,
+       .left = "-10000000000000000",
+       .right = "10000000000000000"},
       // A rescale to scale 2 multiplies by 100, which leaves an int64 for a large operand.
       {.what = "a rescale that leaves int64",
        .operand = d18,
@@ -2116,6 +2130,53 @@ TEST_F(ComputeTest, ANarrowStepAgreesWithTheInt128PathAtItsBoundaries) {
         EXPECT_EQ(narrow.status().ToString(), wide.status().ToString()) << c.what;
       }
     }
+  }
+}
+
+TEST_F(ComputeTest, DecimalSumsRescaleEitherOperandAcrossASlicedNull) {
+  const auto input = LogicalType::Decimal(8, 2);
+  const auto cents = LogicalType::Decimal(9, 2);
+  const auto column = Named(ColumnAt(0, input), "amount");
+  const auto coarse = ConstantOf(27, LogicalType::Decimal(4, 1));
+  const auto fine = ConstantOf(-25, LogicalType::Decimal(5, 3));
+  const auto values = Decimals(input, {"99", "125", std::nullopt, "-30", "1000000000"})->Slice(1);
+  const auto difference = Arith(ArithOp::kSubtract, coarse, column, cents);
+  const auto out = Appended({difference, Arith(ArithOp::kAdd, column, coarse, cents),
+                             Arith(ArithOp::kSubtract, column, fine, LogicalType::Decimal(10, 3))},
+                            {values->Slice(0, 3)});
+  ASSERT_TRUE(out.ok()) << out.status().ToString();
+  ASSERT_EQ(out->size(), 3U);
+  EXPECT_EQ(UnscaledText(*(*out)[0]), "DECIMAL(9,2): 145 null 300");
+  EXPECT_EQ(UnscaledText(*(*out)[1]), "DECIMAL(9,2): 395 null 240");
+  EXPECT_EQ(UnscaledText(*(*out)[2]), "DECIMAL(10,3): 1275 null -275");
+  // The last difference would fit, but the column must fit the result type first.
+  EXPECT_EQ(Eval(difference, {values}).status().message(),
+            "Casting value \"10000000.00\" to type DECIMAL(9,2) failed: value is out of range! "
+            "when casting from source column amount");
+}
+
+TEST_F(ComputeTest, DecimalSumsWidenBothInputsBeforeAddingOrSubtracting) {
+  const auto input = LogicalType::Decimal(18, 0);
+  const auto result = LogicalType::Decimal(19, 0);
+  // A file can hold values beyond 18 digits. Each input fits int64, but the first
+  // two results need all 19 digits and the last exceeds even the result's range.
+  const auto left = Decimals(
+      input, {"9000000000000000000", "-9000000000000000000", std::nullopt, "9000000000000000001"});
+  const auto x = ColumnAt(0, input);
+  const auto y = ColumnAt(1, input);
+  const std::string limit(18, '9');
+  for (const auto op : {ArithOp::kAdd, ArithOp::kSubtract}) {
+    SCOPED_TRACE(op == ArithOp::kAdd ? "add" : "subtract");
+    const auto positive = op == ArithOp::kAdd ? limit : "-" + limit;
+    const auto negative = op == ArithOp::kAdd ? "-" + limit : limit;
+    const auto right = Decimals(input, {positive, negative, "1", positive});
+    const auto expr = Arith(op, x, y, result);
+    const auto out = Eval(expr, {left->Slice(0, 3), right->Slice(0, 3)});
+    ASSERT_TRUE(out.ok()) << out.status().ToString();
+    EXPECT_EQ(UnscaledText(**out), "DECIMAL(19,0): 9999999999999999999 -9999999999999999999 null");
+    const auto control = Eval(ThroughInt128(op, x, y, result), {left, right});
+    ASSERT_TRUE(control.status().IsExecutionError()) << control.status().ToString();
+    EXPECT_EQ(Eval(expr, {left, right}).status().message(), control.status().message());
   }
 }
 
@@ -2193,6 +2254,72 @@ TEST_F(ComputeTest, ANarrowProgramAnswersExactlyAndWritesEightBytesARow) {
   EXPECT_EQ(UnscaledText(**out), "DECIMAL(18,4): 94502250 20000000 0 null null 99999999999900");
 }
 
+TEST_F(ComputeTest, NarrowDecimalProductsRespectSlicesNullsAndConstantScales) {
+  const auto input = LogicalType::Decimal(12, 2);
+  const auto factor = LogicalType::Decimal(13, 2);
+  const auto x = Decimals(input, {"99", "-7", "25", "33", std::nullopt, "5", "20"});
+  const auto y =
+      Decimals(input, {"99", "99", "-25", "125", "500", "10000000000000", std::nullopt, "-450"});
+  const auto first =
+      Decimals(18, 4, {"-2625", "5625", "-4950", std::nullopt, std::nullopt, "16000"});
+  const auto second =
+      Decimals(18, 6, {"-853125", "2671875", "-4207500", std::nullopt, std::nullopt, "-1600000"});
+  // Both constants represent 3.50. Only the second needs rescaling before the first step.
+  for (const auto& shift : {ConstantOf(350, input), ConstantOf(35, LogicalType::Decimal(11, 1))}) {
+    SCOPED_TRACE(ToString(shift->type));
+    const auto product = Arith(ArithOp::kMultiply, ColumnAt(0, input),
+                               Arith(ArithOp::kSubtract, shift, ColumnAt(1, input), factor),
+                               LogicalType::Decimal(18, 4));
+    // Reuse the first output as the right operand, with the shifted column on the left.
+    const auto reused =
+        Arith(ArithOp::kMultiply, Arith(ArithOp::kAdd, shift, ColumnAt(1, input), factor), product,
+              LogicalType::Decimal(18, 6));
+    // The prefix is all valid. In the full slices a NULL in x must mask the invalid y.
+    for (const int64_t rows : {3, 6}) {
+      const auto out = Appended({product, reused}, {x->Slice(1, rows), y->Slice(2, rows)});
+      ASSERT_TRUE(out.ok()) << out.status().ToString();
+      ASSERT_EQ(out->size(), 2U);
+      EXPECT_TRUE((*out)[0]->Equals(first->Slice(0, rows))) << UnscaledText(*(*out)[0]);
+      EXPECT_TRUE((*out)[1]->Equals(second->Slice(0, rows))) << UnscaledText(*(*out)[1]);
+    }
+  }
+}
+
+TEST_F(ComputeTest, NarrowDecimalProductsReportTheFirstFailingRowAndStep) {
+  const auto input = LogicalType::Decimal(12, 2);
+  const auto factor = Arith(ArithOp::kSubtract, ConstantOf(425, input),
+                            Named(ColumnAt(1, input), "term"), LogicalType::Decimal(13, 2));
+  const auto expr =
+      Arith(ArithOp::kMultiply, ColumnAt(0, input), factor, LogicalType::Decimal(18, 4));
+  // The second product is 10^18, which fits int64 but exceeds DECIMAL(18). A later
+  // subtraction also overflows, even though its result would be multiplied by zero.
+  const auto x = Decimals(input, {"249999999", "250000000", "0"});
+  const auto y = Decimals(input, {"-3999999575", "-3999999575", "-9999999999999"});
+  EXPECT_EQ(Eval(expr, {x, y}).status().message(),
+            "Overflow in multiplication of DECIMAL(18) (250000000 * 4000000000). You might "
+            "want to add an explicit cast to a bigger decimal.");
+  EXPECT_EQ(Eval(expr, {x->Slice(2), y->Slice(2)}).status().message(),
+            "Overflow in subtract of DECIMAL(18) (425 - -9999999999999). You might "
+            "want to add an explicit cast to a bigger decimal.");
+  // Subtraction would bring this value back in range. The operand cast must still fail.
+  EXPECT_EQ(Eval(expr, {x->Slice(2), Decimals(input, {"10000000000000"})}).status().message(),
+            "Casting value \"100000000000.00\" to type DECIMAL(13,2) failed: value is out of "
+            "range! when casting from source column term");
+  // A product of 2^64 would pass a range check on the wrapped low word alone.
+  EXPECT_EQ(Eval(expr, {Decimals(input, {"4294967296"}), Decimals(input, {"-4294966871"})})
+                .status()
+                .message(),
+            "Overflow in multiplication of DECIMAL(18) (4294967296 * 4294967296). You might "
+            "want to add an explicit cast to a bigger decimal.");
+  // The constant fits until the first step rescales it. A zero multiplier cannot hide that.
+  const auto shift = ConstantOf(100000000000000000, LogicalType::Decimal(18, 0));
+  const auto sum = Arith(ArithOp::kAdd, shift, ColumnAt(1, input), LogicalType::Decimal(18, 2));
+  const auto scaled = Arith(ArithOp::kMultiply, sum, ColumnAt(0, input), expr->type);
+  EXPECT_EQ(Eval(scaled, {x->Slice(2), y->Slice(0, 1)}).status().message(),
+            "Casting value \"100000000000000000\" to type DECIMAL(18,2) failed: value is out of "
+            "range!");
+}
+
 // A result past 18 digits is decimal128 and still answers: the width band is the result type's.
 TEST_F(ComputeTest, AResultPast18DigitsStaysDecimal128) {
   const LogicalType d38 = LogicalType::Decimal(38, 0);
@@ -2228,6 +2355,44 @@ TEST_F(ComputeTest, DecimalProgramsReadSlicedValuesAndValidityAtBothWidths) {
         (*out)->Equals(Decimals(type, {wide ? "18446744073709551633" : "17", std::nullopt, "57",
                                        std::nullopt, "105", "132", std::nullopt, "192", "225"})))
         << UnscaledText(**out);
+  }
+}
+
+TEST_F(ComputeTest, DecimalProgramsIntersectSlicedInputsInOneOutputBitmap) {
+  constexpr std::size_t kRows = 509;
+  using Values = std::vector<std::optional<std::string>>;
+  Values expected(kRows, "4");
+  for (const std::size_t row : {0U, 63U, 64U, 127U, 508U}) {
+    expected[row] = std::nullopt;
+  }
+  for (const auto type : {LogicalType::Decimal(18, 0), LogicalType::Decimal(38, 0)}) {
+    SCOPED_TRACE(ToString(type));
+    const auto sliced = [&](std::size_t offset, std::size_t first, std::size_t second) {
+      Values values(offset + kRows, "1");
+      values[offset + first] = std::nullopt;
+      values[offset + second] = std::nullopt;
+      return Decimals(type, values)->Slice(Narrow<int64_t>(offset));
+    };
+    // The final input masks an overflow in the first sum at the end of a partial word.
+    Values valid(kRows, "1");
+    valid.back() = std::string(type.width(), '9');
+    const auto batch = BatchOf(
+        {Decimals(type, valid), sliced(5, 0, 64), sliced(67, 63, 64), sliced(11, 127, kRows - 1)});
+    const auto expr =
+        Arith(ArithOp::kMultiply, Arith(ArithOp::kAdd, ColumnAt(0, type), ColumnAt(1, type), type),
+              Arith(ArithOp::kAdd, ColumnAt(2, type), ColumnAt(3, type), type), type);
+    // Arrow rounds each buffer to 64 bytes. Only the values and one bitmap fit.
+    const int64_t value_bytes = type.width() <= 18 ? 4096 : 8192;
+    MemoryBudget budget(value_bytes + 64);
+    {
+      const auto out = EvaluateExpr(*expr, *batch, &budget);
+      ASSERT_TRUE(out.ok()) << out.status().ToString();
+      EXPECT_TRUE((*out)->ValidateFull().ok());
+      EXPECT_EQ((*out)->null_count(), 5);
+      EXPECT_TRUE((*out)->Equals(Decimals(type, expected)));
+      EXPECT_EQ(budget.bytes_allocated(), value_bytes + 64);
+    }
+    EXPECT_EQ(budget.bytes_allocated(), 0);
   }
 }
 
@@ -2271,8 +2436,8 @@ TEST_F(ComputeTest, DecimalProgramResultsOwnTheirValuesAndValidityInTheQueryPool
       ASSERT_TRUE(out.ok()) << out.status().ToString();
       output = *out;
     }
-    // A single nullable input lets ProgramValidity borrow its bitmap. The result must copy it
-    // into the query pool, otherwise destroying a scan's input pool leaves a dangling owner.
+    // Even for one nullable input, the result must own its bitmap in the query pool
+    // so it can outlive the scan's input pool.
     EXPECT_EQ(input_pool.bytes_allocated(), 0);
     EXPECT_GT(output_pool.bytes_allocated(), 0);
     EXPECT_TRUE(output->ValidateFull().ok());

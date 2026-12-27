@@ -450,6 +450,8 @@ struct DecimalProgram {
     // fit: a column can hold a value past its declared width, so each is tested as it is read.
     std::int64_t left_factor64 = 1;
     std::int64_t right_factor64 = 1;
+    std::int64_t left_limit64 = 0;  // largest magnitude before rescaling an addend
+    std::int64_t right_limit64 = 0;
     std::int64_t min64 = 0;
     std::int64_t max64 = 0;
     bool narrow = false;
@@ -569,6 +571,19 @@ bool FitsInt64(const Int128& v, std::int64_t* out) {
   return true;
 }
 
+// A DECIMAL range is symmetric. Each positive scale factor times its precomputed
+// limit fits the result type, so neither the rescale nor the following addition
+// or subtraction (at most twice an 18-digit value) can overflow int64.
+bool NarrowSummands(const DecimalProgram::Step& step, std::int64_t& x, std::int64_t& y) {
+  if (x < -step.left_limit64 || x > step.left_limit64 || y < -step.right_limit64 ||
+      y > step.right_limit64) {
+    return false;
+  }
+  x *= step.left_factor64;
+  y *= step.right_factor64;
+  return true;
+}
+
 // One step of a narrow program in int64 (ADR 0021's decimal64 item, N1): an int64 multiply costs
 // about a quarter of an Int128 one, and this engine's own capping rule puts most steps within
 // reach of it.
@@ -581,37 +596,18 @@ bool FitsInt64(const Int128& v, std::int64_t* out) {
 // the design does not rest on that argument.
 bool NarrowStep(const DecimalProgram::Step& step, std::int64_t x, std::int64_t y,
                 std::int64_t* out) {
-  if (step.left_factor64 != 1 && __builtin_mul_overflow(x, step.left_factor64, &x)) {
-    return false;
-  }
-  if ((step.left_factor64 != 1 || step.check_left) && (x < step.min64 || x > step.max64)) {
-    return false;
-  }
-  if (step.right_factor64 != 1 && __builtin_mul_overflow(y, step.right_factor64, &y)) {
-    return false;
-  }
-  if ((step.right_factor64 != 1 || step.check_right) && (y < step.min64 || y > step.max64)) {
-    return false;
-  }
   std::int64_t value = 0;
-  switch (step.op) {
-    case plan::ArithOp::kAdd:
-      if (__builtin_add_overflow(x, y, &value)) {
-        return false;
-      }
-      break;
-    case plan::ArithOp::kSubtract:
-      if (__builtin_sub_overflow(x, y, &value)) {
-        return false;
-      }
-      break;
-    case plan::ArithOp::kMultiply:
-      if (__builtin_mul_overflow(x, y, &value)) {
-        return false;
-      }
-      break;
-    default:
-      return false;  // % keeps the Int128 path; Compile admits none, so this is a guard
+  if (step.op == plan::ArithOp::kMultiply) {
+    // Multiplication uses unscaled inputs without an operand range check.
+    if (__builtin_mul_overflow(x, y, &value)) {
+      return false;
+    }
+  } else {
+    if (!NarrowSummands(step, x, y)) {
+      return false;
+    }
+    // Compile admits only +, - and *.
+    value = step.op == plan::ArithOp::kAdd ? x + y : x - y;
   }
   if (value < step.min64 || value > step.max64) {
     return false;
@@ -661,6 +657,80 @@ bool BindNarrowProgramInput(const DecimalProgram::Source& source, const DecimalP
   return false;
 }
 
+// Dispatch one addition or subtraction per batch. If either operand needs the
+// general path, retry from this row to preserve the order of cast and overflow errors.
+template <bool NarrowOutput>
+int64_t StoreDecimalSums(const DecimalProgram::Step& step, const NarrowProgramInput& left,
+                         const NarrowProgramInput& right, int64_t rows, const std::uint8_t* valid,
+                         std::uint8_t*& out, int64_t& null_count) {
+  constexpr int64_t kWidth = NarrowOutput ? 8 : 16;
+  const auto store = [&](auto combine) -> int64_t {
+    for (int64_t row = 0; row < rows; ++row, out += kWidth) {
+      if (valid != nullptr && !arrow::bit_util::GetBit(valid, Narrow<std::uint64_t>(row))) {
+        StoreUnscaled<NarrowOutput>(out, 0);
+        ++null_count;
+        continue;
+      }
+      const auto i = Narrow<std::size_t>(row);
+      auto x = left.values[i * left.stride];
+      auto y = right.values[i * right.stride];
+      if constexpr (NarrowOutput) {
+        if (!NarrowSummands(step, x, y)) {
+          return row;
+        }
+        const auto value = combine(x, y);
+        if (value < step.min64 || value > step.max64) {
+          return row;
+        }
+        StoreUnscaled<true>(out, value);
+      } else {
+        // With equal scales every int64 operand fits a result with at least 19 digits.
+        const auto value = combine(Int128{x}, Int128{y});
+        if (value < step.range.min || value > step.range.max) {
+          return row;
+        }
+        StoreUnscaled<false>(out, value);
+      }
+    }
+    return rows;
+  };
+  if (step.op == plan::ArithOp::kAdd) {
+    return store([](auto x, auto y) { return x + y; });
+  }
+  return store([](auto x, auto y) { return x - y; });
+}
+
+// For a two-step Decimal64 product without NULLs, rescale the constant once
+// and keep the intermediate sum or difference in a register.
+// As in NarrowStep, leave the first failing row for the full program to diagnose.
+int64_t StoreAdjustedProducts(const DecimalProgram::Step& adjust,
+                              const DecimalProgram::Step& product, std::int64_t constant,
+                              const std::int64_t* terms, const std::int64_t* factors, int64_t rows,
+                              std::uint8_t*& out) {
+  if (__builtin_mul_overflow(constant, adjust.left_factor64, &constant) ||
+      constant < adjust.min64 || constant > adjust.max64) {
+    return 0;
+  }
+  const bool subtract = adjust.op == plan::ArithOp::kSubtract;
+  for (int64_t row = 0; row < rows; ++row, out += sizeof(std::int64_t)) {
+    // A file can hold an out-of-range operand even when the arithmetic cancels it.
+    const auto term = terms[row];
+    if (term < adjust.min64 || term > adjust.max64) {
+      return row;
+    }
+    // Both operands have at most 18 digits, so their sum or difference fits int64.
+    const auto adjusted = subtract ? constant - term : constant + term;
+    std::int64_t value = 0;
+    if (adjusted < adjust.min64 || adjusted > adjust.max64 ||
+        __builtin_mul_overflow(factors[row], adjusted, &value) || value < product.min64 ||
+        value > product.max64) {
+      return row;
+    }
+    StoreUnscaled<true>(out, value);
+  }
+  return rows;
+}
+
 // Writes a prefix using prebound, physically narrow operands. The original
 // program starts at the returned row: zero for an unsupported shape, the first
 // row whose checked step needs the generic path, or rows when everything fits.
@@ -679,11 +749,37 @@ int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
   std::array<std::int64_t, kMaxProgramSteps> slots{};
   std::array<Inputs, kMaxProgramSteps> inputs{};
   const std::span<const DecimalProgram::Step> steps(program.steps);
+  const bool sum = steps.size() == 1 &&
+                   (steps[0].op == plan::ArithOp::kAdd || steps[0].op == plan::ArithOp::kSubtract);
+  // Even two Decimal64 columns may need a 19-digit result. With matching scales
+  // we can widen just the arithmetic, keeping both inputs in place.
+  const bool widen_sum =
+      !NarrowOutput && sum && steps[0].left_factor == 1 && steps[0].right_factor == 1;
   for (std::size_t s = 0; s < steps.size(); ++s) {
     const DecimalProgram::Step& step = steps[s];
-    if (!step.narrow || !BindNarrowProgramInput(step.left, program, slots, inputs[s].left) ||
+    if ((!step.narrow && !widen_sum) ||
+        !BindNarrowProgramInput(step.left, program, slots, inputs[s].left) ||
         !BindNarrowProgramInput(step.right, program, slots, inputs[s].right)) {
       return 0;
+    }
+  }
+  if (sum) {
+    return StoreDecimalSums<NarrowOutput>(steps[0], inputs[0].left, inputs[0].right, rows, valid,
+                                          out, null_count);
+  }
+  if constexpr (NarrowOutput) {
+    using Kind = DecimalProgram::Source::Kind;
+    if (valid == nullptr && steps.size() == 2 && steps[1].op == plan::ArithOp::kMultiply &&
+        (steps[0].op == plan::ArithOp::kAdd || steps[0].op == plan::ArithOp::kSubtract) &&
+        steps[0].left.kind == Kind::kConstant && steps[0].right.kind == Kind::kColumn &&
+        steps[0].right_factor64 == 1) {
+      // Compile emits steps in postorder. One factor is step 0, the other
+      // must be a column (including a result reused from an earlier expression).
+      const auto& factor = steps[1].left.kind == Kind::kStep ? inputs[1].right : inputs[1].left;
+      if (factor.stride == 1) {
+        return StoreAdjustedProducts(steps[0], steps[1], inputs[0].left.constant,
+                                     inputs[0].right.values, factor.values, rows, out);
+      }
     }
   }
   for (int64_t row = 0; row < rows; ++row, out += kWidth) {
@@ -706,26 +802,46 @@ int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
   return rows;
 }
 
-template <bool NarrowOutput>
-arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t rows,
-                                       const std::uint8_t* valid,
-                                       const std::shared_ptr<arrow::DataType>& type,
-                                       arrow::MemoryPool* pool);
-
-arrow::Result<ArrayPtr> RunDecimalProgram(const DecimalProgram& program, int64_t rows,
-                                          const std::uint8_t* valid, plan::LogicalType result,
-                                          arrow::MemoryPool* pool) {
-  // One test per call, not per row: the width is a property of the result type.
-  std::shared_ptr<arrow::DataType> type = plan::ToArrow(result);
-  if (type->id() == arrow::Type::DECIMAL64) {
-    return RunProgramInto<true>(program, rows, valid, type, pool);
+// A row is valid only if every operand is valid. Build the result's bitmap directly in
+// the query pool so it outlives the input arrays, even for one nullable column. Each
+// input may start at a different bit offset. All-valid batches need no bitmap.
+arrow::Result<std::shared_ptr<arrow::Buffer>> ProgramValidity(const DecimalProgram& program,
+                                                              int64_t rows,
+                                                              arrow::MemoryPool* pool) {
+  std::shared_ptr<arrow::Buffer> bitmap;
+  for (const auto& operand : program.columns) {
+    const auto& column = *operand.array;
+    if (column.null_count() == 0) {
+      continue;
+    }
+    if (bitmap == nullptr) {
+      ARROW_ASSIGN_OR_RAISE(bitmap, arrow::internal::CopyBitmap(pool, column.null_bitmap_data(),
+                                                                column.offset(), rows));
+    } else {
+      arrow::internal::BitmapAnd(bitmap->data(), 0, column.null_bitmap_data(), column.offset(),
+                                 rows, 0, bitmap->mutable_data());
+    }
   }
-  return RunProgramInto<false>(program, rows, valid, type, pool);
+  return bitmap;
 }
 
 template <bool NarrowOutput>
 arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t rows,
-                                       const std::uint8_t* valid,
+                                       const std::shared_ptr<arrow::DataType>& type,
+                                       arrow::MemoryPool* pool);
+
+arrow::Result<ArrayPtr> RunDecimalProgram(const DecimalProgram& program, int64_t rows,
+                                          plan::LogicalType result, arrow::MemoryPool* pool) {
+  // One test per call, not per row: the width is a property of the result type.
+  std::shared_ptr<arrow::DataType> type = plan::ToArrow(result);
+  if (type->id() == arrow::Type::DECIMAL64) {
+    return RunProgramInto<true>(program, rows, type, pool);
+  }
+  return RunProgramInto<false>(program, rows, type, pool);
+}
+
+template <bool NarrowOutput>
+arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t rows,
                                        const std::shared_ptr<arrow::DataType>& type,
                                        arrow::MemoryPool* pool) {
   constexpr int64_t kWidth = NarrowOutput ? 8 : 16;
@@ -734,10 +850,8 @@ arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t ro
   }
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> values,
                         arrow::AllocateBuffer(rows * kWidth, pool));
-  std::shared_ptr<arrow::Buffer> bitmap;
-  if (valid != nullptr) {
-    ARROW_ASSIGN_OR_RAISE(bitmap, arrow::internal::CopyBitmap(pool, valid, 0, rows));
-  }
+  ARROW_ASSIGN_OR_RAISE(auto bitmap, ProgramValidity(program, rows, pool));
+  const auto* valid = bitmap == nullptr ? nullptr : bitmap->data();
   int64_t null_count = 0;
   std::uint8_t* out = values->mutable_data();
   const int64_t first_row =
@@ -1807,41 +1921,6 @@ struct Evaluator {
     return bytes.make_array();
   }
 
-  // The rows every column the program reads has a value for, as one bitmap; nullptr when none of
-  // them has a NULL, which is the common case and lets the run test no bitmap at all. A row without
-  // a value is NULL whatever the arithmetic would have made of it, so no step runs for it.
-  arrow::Result<std::shared_ptr<arrow::Buffer>> ProgramValidity(
-      const DecimalProgram& program) const {
-    const arrow::Array* only = nullptr;
-    std::size_t nullable = 0;
-    for (const DecimalOperand& column : program.columns) {
-      if (column.array->null_count() != 0) {
-        ++nullable;
-        only = column.array;
-      }
-    }
-    if (nullable == 0) {
-      return nullptr;
-    }
-    // One nullable column at no offset: its own bitmap, whose bits are then the rows. A sliced
-    // array's bitmap starts at the buffer, not at the array's first row, so that one is combined
-    // below through IsValid, which reads the offset.
-    if (nullable == 1 && only->offset() == 0) {
-      return only->null_bitmap();
-    }
-    const int64_t rows = row_count;
-    ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> valid, arrow::AllocateBitmap(rows, pool));
-    std::uint8_t* const bits = valid->mutable_data();
-    for (int64_t row = 0; row < rows; ++row) {
-      bool ok = true;
-      for (const DecimalOperand& column : program.columns) {
-        ok = ok && column.array->IsValid(row);
-      }
-      arrow::bit_util::SetBitTo(bits, row, ok);
-    }
-    return valid;
-  }
-
   // Adds `expr` to `program` as a step, with the steps its operands need below it, and says where
   // its result is read from. Nothing when the tree is not one the program covers: a node that is
   // not a DECIMAL +, - or * over a column, a constant or another such node, or a tree deeper than
@@ -1916,8 +1995,8 @@ struct Evaluator {
     const Int128 left_factor = ScaleFactor(arith->left->type, expr.type, arith->op);
     const Int128 right_factor = ScaleFactor(arith->right->type, expr.type, arith->op);
     const bool rescales = arith->op != plan::ArithOp::kMultiply;
-    // A column whose values a rescale has not already confirmed has to be checked against this
-    // step's range. A reused expression's array carries `checked`, so it is not re-checked.
+    // The Int128 path checks columns that have not already been range-checked
+    // by a rescale or by an earlier expression.
     const auto unchecked = [&](const Source& source, const Int128& factor) {
       return rescales && source.kind == Source::Kind::kColumn && factor == 1 &&
              !program.columns[source.at].checked;
@@ -1945,6 +2024,10 @@ struct Evaluator {
                      FitsInt64(added.range.max, &added.max64) &&
                      FitsInt64(left_factor, &added.left_factor64) &&
                      FitsInt64(right_factor, &added.right_factor64);
+      if (added.narrow && rescales) {
+        added.left_limit64 = added.max64 / added.left_factor64;
+        added.right_limit64 = added.max64 / added.right_factor64;
+      }
     }
     return Source{.kind = Source::Kind::kStep, .at = program.steps.size() - 1};
   }
@@ -1961,9 +2044,7 @@ struct Evaluator {
       if (const std::optional<DecimalProgram::Source> root = Compile(e, program);
           root.has_value() && root->kind == DecimalProgram::Source::Kind::kStep &&
           !program.columns.empty()) {
-        ARROW_ASSIGN_OR_RAISE(const std::shared_ptr<arrow::Buffer> valid, ProgramValidity(program));
-        return RunDecimalProgram(program, row_count, valid == nullptr ? nullptr : valid->data(),
-                                 e.type, pool);
+        return RunDecimalProgram(program, row_count, e.type, pool);
       }
       // Each operand in its own type (DECIMAL(38,0) and HUGEINT share an Arrow type); for +, - and
       // % the left one is computed and rescaled before the right one is computed, as in DuckDB.
