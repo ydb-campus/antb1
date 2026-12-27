@@ -652,11 +652,20 @@ exits; the budget, which counts allocations, is unchanged.
 input on any thread: it keeps the selected rows whose keys are not NULL, splits them into 64 partitions by
 `exec::KeyHashes` modulo 64 (the GROUP BY rule) with one Take per column, and keeps each row's hash. An
 `exec::JoinTableBuilder` takes the parts on the consumer thread in any order and hands them to `exec::PartitionLanes` in
-part order, so every partition lists its rows in (part, row) order; `Finish` builds the partitions in parallel (one at a
-time under memory pressure) into an immutable `exec::JoinTable`. One SMALLINT, INTEGER, BIGINT, USMALLINT, DATE or
-TIMESTAMP key whose values span fewer than 8 times the rows gets the direct layout, an offsets array indexed by the key
-minus the smallest key; every other key the hashed layout: per partition, `bit_ceil(rows)` buckets on the hash bits
-above the partition's, each listing its distinct keys with their hash and range of rows. For an equality join on
+part order, so every partition lists its rows in (part, row) order. `Finish` builds an immutable `exec::JoinTable`
+in parallel when the executor and memory budget allow it.
+
+For a single SMALLINT, INTEGER, BIGINT, USMALLINT, DATE or TIMESTAMP key, the direct layout indexes an offsets
+array by the key minus its minimum. The span must be below 8 times the build row count, or below 32 times that
+count if the budget can afford the sparse index ([ADR 0026](adr/0026-join-performance.md)). Direct builds
+initialize the offsets and row references in parallel once the arrays total 8 MiB. For clustered inputs with
+at least eight parts, these parallel builds target 8, 16, 32 or 64 key ranges, up to the number of parts.
+The count and fill passes omit trailing empty ranges. Each task walks the overlapping parts in order.
+The build keeps the hash partitions if the ranges would visit more than twice the input rows in total or
+any task would visit more than four times its fair share. Each task reports duplicates once after counting its keys.
+
+The hashed layout uses `bit_ceil(rows)` buckets per partition, selected by the hash bits above the partition's.
+Each bucket lists its distinct keys with their hash and range of rows. For an equality join on
 both keys of a two-key GROUP BY (integer or DATE), the planner can prove that each indexed key occurs once.
 It follows direct column references through projections and windows back to the two distinct grouping positions.
 The build then keeps the hashes in bucket order and skips grouping duplicates. Entry `i` refers to row `first + i`
