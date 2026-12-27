@@ -2683,15 +2683,7 @@ class FilteredGroups {
       }
       return;
     }
-    if (ordered_join_ != nullptr
-            ? !(exact_ ? CanCombineExactPartitions(node, *group, trace_)
-                       : CanSeparateStates(node, *group, trace_))
-            : !std::ranges::all_of(group->aggregates, [](const auto& call) {
-                return FixedBytes(call.type) > 0 && call.type != LogicalType::kDouble &&
-                       (call.kind == AggKind::kCountStar || call.kind == AggKind::kCount ||
-                        call.kind == AggKind::kSum || call.kind == AggKind::kMin ||
-                        call.kind == AggKind::kMax);
-              })) {
+    if (!SupportsStates(node, *group)) {
       Candidate(node, false, "unsupported_states");
       return;
     }
@@ -2718,12 +2710,14 @@ class FilteredGroups {
     if (found == candidates_.end() || !safe_root_.value_or(true)) {
       return std::nullopt;
     }
+    const bool separate = SeparateStates(std::get<GroupAggregateNode>(*node));
+    const bool lookup_pair = ordered_join_ != nullptr || separate;
     for (auto* bucket : found->second) {
       auto partitions = std::exchange(*bucket, {});  // try each candidate only once
       if (!covered.empty()) {
         std::erase_if(partitions, [&](const auto& part) { return Overlaps(part.member, covered); });
       }
-      if (partitions.size() < 2 || (ordered_join_ != nullptr && partitions.size() != 2)) {
+      if (partitions.size() < 2 || (lookup_pair && partitions.size() != 2)) {
         if (trace_ != nullptr && !partitions.empty()) {
           Candidate(node, false, "reader_count", partitions.size());
         }
@@ -2752,7 +2746,7 @@ class FilteredGroups {
         continue;
       }
       const auto& widest = partitions[group->widest];
-      if (!WorthSharingPartitions(widest, values, ordered_join_ != nullptr, trace_)) {
+      if (!WorthSharingPartitions(widest, values, lookup_pair, trace_)) {
         continue;
       }
       if (ordered_join_ != nullptr) {
@@ -2766,8 +2760,8 @@ class FilteredGroups {
           Candidate(node, false, "unsafe_ordered_output", partitions.size(), values.size(), rows);
           return std::nullopt;
         }
-        group->separate_partition_states = !exact_;
       }
+      group->separate_partition_states = separate;
       group->combined_producer =
           WithPartitions(widest.member, widest.equality, values, group->widens_join_build);
       for (const auto& part : partitions) {
@@ -2785,6 +2779,31 @@ class FilteredGroups {
   }
 
  private:
+  // Deferred dimension joins can contain both exact and floating branches. Only the
+  // latter need one accumulation and merge order per reader of the shared scan.
+  bool SeparateStates(const GroupAggregateNode& group) const {
+    if (ordered_join_ != nullptr) {
+      return !exact_;
+    }
+    return std::ranges::any_of(group.aggregates,
+                               [](const auto& call) { return call.type == LogicalType::kDouble; });
+  }
+
+  bool SupportsStates(const LogicalNodePtr& node, const GroupAggregateNode& group) const {
+    if (SeparateStates(group)) {
+      return CanSeparateStates(node, group, trace_);
+    }
+    if (ordered_join_ != nullptr) {
+      return CanCombineExactPartitions(node, group, trace_);
+    }
+    return std::ranges::all_of(group.aggregates, [](const auto& call) {
+      return FixedBytes(call.type) > 0 &&
+             (call.kind == AggKind::kCountStar || call.kind == AggKind::kCount ||
+              call.kind == AggKind::kSum || call.kind == AggKind::kMin ||
+              call.kind == AggKind::kMax);
+    });
+  }
+
   void Candidate(const LogicalNodePtr& node, bool accepted, std::string_view reason,
                  std::size_t readers = 0, std::size_t values = 0, int64_t rows = -1) const {
     if (trace_ != nullptr && trace_->WantsDecision("partition_candidate")) {

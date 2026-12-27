@@ -118,8 +118,16 @@ bool KeepsPartial(const LogicalNodePtr& node, std::size_t index, const Aggregate
     }
     return keeps;
   };
-  if (call.type != state.type || call.type == LogicalType::kDouble) {
-    return decide(false, call.type != state.type ? "type_mismatch" : "floating_state");
+  if (call.type != state.type) {
+    return decide(false, "type_mismatch");
+  }
+  if (call.type == LogicalType::kDouble) {
+    // The partial SUM already added its inputs to +0 in their original order. A final
+    // SUM of that one result only adds +0 again, or returns NULL for a NULL partial.
+    // Other floating states can retain e.g. a negative zero from the input.
+    const bool sum = call.kind == AggKind::kSum && state.kind == AggKind::kSum && state.arg &&
+                     state.arg->type == LogicalType::kDouble;
+    return decide(sum, sum ? "singleton_double_sum" : "floating_state");
   }
   if (call.kind == AggKind::kSumCounts) {
     if (call.type != LogicalType::kBigInt) {

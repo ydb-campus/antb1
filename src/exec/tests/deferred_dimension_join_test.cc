@@ -362,6 +362,73 @@ TEST_F(DeferredDimensionJoinTest, SharesFixedBandsAndRetriesTheirIndependentAggr
   }
 }
 
+TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerBand) {
+  for (const std::string_view name : {"sensors", "sensor_copy", "duplicates", "duplicate_copy"}) {
+    const auto sensors = Sensors(2, name.starts_with("duplicate") ? "m" : "a", "yard");
+    sensors->set_claimed_rows(32);
+    ASSERT_TRUE(catalog_.Register(std::string(name), sensors).ok());
+  }
+  const auto schema =
+      arrow::schema({arrow::field("slot", arrow::int64()), arrow::field("channel", arrow::int64()),
+                     arrow::field("reading", arrow::float64())});
+  arrow::RecordBatchVector parts;
+  for (const double leading : {1e16, -1e16}) {
+    // Slot 1 loses a unit in each part before the two subtotals cancel. Slot 4 is all NULL.
+    parts.push_back(arrow::RecordBatch::Make(
+        schema, 7,
+        {Int64s({1, 1, 1, 2, 2, 4, 4}), Int64s({0, 0, 1, 0, 1, 0, 1}),
+         testing::ArrayOf<arrow::DoubleBuilder, double>(
+             arrow::float64(), {leading, 1., 2., -0., 3., std::nullopt, std::nullopt})}));
+  }
+  const auto packets = std::make_shared<MemoryTable>(schema, std::move(parts), true);
+  packets->set_claimed_rows(20'000'000);
+  ASSERT_TRUE(catalog_.Register("packets", packets).ok());
+  const auto lookup =
+      arrow::schema({arrow::field("channel", arrow::int64()), arrow::field("band", arrow::int64()),
+                     arrow::field("weight", arrow::float64())});
+  const auto bands = arrow::RecordBatch::Make(
+      lookup, 2,
+      {Int64s({0, 1}), Int64s({7, 9}),
+       testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), {1., 2.})});
+  const auto weights = std::make_shared<MemoryTable>(lookup, arrow::RecordBatchVector{bands}, true);
+  ASSERT_TRUE(catalog_.Register("bands", weights).ok());
+  const auto query = [](std::string_view left, std::string_view right) {
+    const auto stream = [](std::string_view dimension, int band) {
+      return std::format(
+          "SELECT d.code,d.site,l.band,SUM(f.reading*l.weight) AS total FROM packets f "
+          "JOIN bands l ON f.channel=l.channel JOIN {} d ON f.slot=d.slot "
+          "WHERE l.band={} GROUP BY d.code,d.site,l.band",
+          dimension, band);
+    };
+    return std::format(
+        "WITH a AS ({}), b AS ({}) SELECT a.code,a.total,b.total FROM a JOIN b "
+        "ON a.code=b.code ORDER BY a.code,a.total,b.total LIMIT 20",
+        stream(left, 7), stream(right, 9));
+  };
+  ProfileNode control;
+  const auto expected = Execute(query("sensors", "sensor_copy"), control, 2, {.disabled = true});
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_EQ((*expected)->num_rows(), 3);
+  EXPECT_EQ((*expected)->column(1)->null_count(), 1);
+  EXPECT_EQ((*expected)->column(2)->null_count(), 1);
+  EXPECT_EQ(packets->scanned_parts().size(), 4U);
+  ProfileNode candidate;
+  const auto actual = Execute(query("sensors", "sensors"), candidate);
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  ASSERT_TRUE((*actual)->Equals(**expected));
+  const auto& totals = *(*actual)->column(1);
+  EXPECT_EQ(totals.GetScalar(0).ValueOrDie()->ToString(), "0");  // SUM of negative zeros
+  EXPECT_EQ(totals.GetScalar(2).ValueOrDie()->ToString(), "0");  // per-part cancellation
+  ASSERT_EQ(MetricOf(candidate, "dimension_verified"), 1) << candidate.name();
+  ASSERT_FALSE(candidate.children().empty());
+  const auto& fast = *candidate.children().front();
+  EXPECT_EQ(MetricOf(fast, "shared_rows"), 6);
+  ASSERT_FALSE(fast.children().empty());
+  EXPECT_EQ(MetricOf(*fast.children().front(), "split_scan_parts"), 2);
+  EXPECT_EQ(packets->scanned_parts().size(), 6U);
+  CheckQueries(query("duplicates", "duplicates"), query("duplicates", "duplicate_copy"), false, 5);
+}
+
 TEST_F(DeferredDimensionJoinTest, DeclinesAWidenedLookupOnlyWhenItsRetainedKeysExceedTheCap) {
   const auto sensors = Sensors(2, "a", "yard");
   sensors->set_claimed_rows(32);
