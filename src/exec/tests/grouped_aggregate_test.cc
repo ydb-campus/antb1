@@ -314,6 +314,64 @@ TEST_F(GroupedAggregateTest, BatchProgramUpdatesAndMergesEveryEligibleType) {
   }
 }
 
+TEST_F(GroupedAggregateTest, BatchProgramHonorsOffsetsForMultipleDecimalSumsAndAverages) {
+  constexpr std::int64_t kRows = 1025;
+  constexpr std::int64_t kOffset = 11;
+  constexpr std::uint32_t kGroups = 16;
+  Rng rng(8291);
+  std::vector<std::uint32_t> ids(kRows);
+  for (auto& id : ids) {
+    id = static_cast<std::uint32_t>(rng.Below(kGroups));
+  }
+  const auto decimal = LogicalType::Decimal(18, 2);
+  arrow::FieldVector fields;
+  arrow::ArrayVector columns;
+  std::vector<plan::AggregateCall> calls;
+  arrow::ArrayVector expected;
+  for (int i = 0; i < 9; ++i) {
+    const auto kind = i % 2 == 0 ? AggKind::kSum : AggKind::kAvg;
+    const auto type = kind == AggKind::kSum ? LogicalType::Decimal(38, 2) : LogicalType::kDouble;
+    const auto name = "v" + std::to_string(i);
+    calls.push_back({.kind = kind, .arg = Column(i, name, decimal), .type = type});
+    fields.push_back(arrow::field(name, plan::ToArrow(decimal)));
+    auto builder = arrow::MakeBuilder(plan::ToArrow(decimal)).ValueOrDie();
+    for (std::int64_t row = 0; row < kRows + kOffset + 3; ++row) {
+      const Int128 value = static_cast<Int128>(row - 512) * (i + 1);
+      ASSERT_TRUE(AppendUnscaled(*builder, value).ok());
+    }
+    columns.push_back(builder->Finish().ValueOrDie()->Slice(3));
+    auto oracle = MakeGrouped({.kind = kind, .input = decimal, .result = type});
+    oracle->Resize(kGroups);
+    ASSERT_TRUE(oracle->Consume(columns.back()->Slice(kOffset).get(), ids).ok());
+    expected.push_back(Finalized(*oracle));
+  }
+  const auto batch = arrow::RecordBatch::Make(arrow::schema(fields), kRows + kOffset, columns);
+  for (std::size_t width = 1; width <= calls.size(); ++width) {
+    SCOPED_TRACE(width);
+    MemoryReservation memory;
+    std::vector<std::unique_ptr<GroupedAggregateState>> states;
+    const auto prefix = std::span(calls).first(width);
+    for (const auto& call : prefix) {
+      states.push_back(MakeGrouped({.kind = call.kind, .input = decimal, .result = call.type}));
+    }
+    const auto program =
+        GroupedAggregateProgram::Make(prefix, states, arrow::default_memory_pool());
+    ASSERT_TRUE(program.ok()) << program.status();
+    ASSERT_TRUE(program->Resize(kGroups, memory).ok());
+    const auto bound = program->Bind(*batch);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    // Fixed-key tables publish IDs in chunks of 256, including a final short chunk.
+    for (std::size_t begin = 0; begin < ids.size(); begin += 256) {
+      const auto chunk =
+          std::span(ids).subspan(begin, std::min<std::size_t>(256, ids.size() - begin));
+      ASSERT_TRUE(bound->Consume(kOffset + begin, chunk).ok());
+    }
+    for (std::size_t i = 0; i < width; ++i) {
+      EXPECT_TRUE(Finalized(*states[i])->Equals(expected[i])) << i;
+    }
+  }
+}
+
 TEST_F(GroupedAggregateTest, BatchProgramKeepsFallibleCallOrderAndValidatesTheBoundType) {
   const auto decimal = LogicalType::Decimal(28, 3);
   const auto sum_type = LogicalType::Decimal(38, 3);

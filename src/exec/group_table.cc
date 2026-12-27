@@ -478,11 +478,15 @@ arrow::Status GroupTable::ConsumeRows(const arrow::RecordBatch& rows,
     ARROW_RETURN_NOT_OK(ConsumeRoutedSums(*routing, rows, group_ids, states_));
     return Account();
   }
-  for (std::size_t i = 0; i < aggregates_.size(); ++i) {
-    const plan::AggregateCall& call = aggregates_[i];
-    const arrow::Array* values =
-        call.arg.has_value() ? rows.column(call.arg->index).get() : nullptr;
-    ARROW_RETURN_NOT_OK(states_[i]->Consume(values, group_ids));
+  ARROW_ASSIGN_OR_RAISE(const bool fused,
+                        TryConsumeDecimalSums(rows, group_ids, aggregates_, states_));
+  if (!fused) {
+    for (std::size_t i = 0; i < aggregates_.size(); ++i) {
+      const plan::AggregateCall& call = aggregates_[i];
+      const arrow::Array* values =
+          call.arg.has_value() ? rows.column(call.arg->index).get() : nullptr;
+      ARROW_RETURN_NOT_OK(states_[i]->Consume(values, group_ids));
+    }
   }
   if (group_ids_out != nullptr) {
     group_ids_out->assign(group_ids.begin(), group_ids.end());

@@ -254,6 +254,7 @@ class GroupedCount final : public MappedAggregateState<GroupedCount> {
  public:
   // type: the argument type, or nullptr for COUNT(*).
   explicit GroupedCount(std::shared_ptr<arrow::DataType> type) : type_(std::move(type)) {}
+  void AddCount(std::uint32_t g, std::int64_t n) { counts_[g] += n; }
 
   [[nodiscard]] std::uint32_t num_groups() const override {
     return static_cast<std::uint32_t>(counts_.size());
@@ -517,8 +518,8 @@ Int128 HugeIntAt(const std::uint8_t* base, std::size_t row) {
   return static_cast<Int128>(bits);
 }
 
-// SUM or AVG of a HUGEINT or DECIMAL argument (decimal128): every addition is checked. A
-// DECIMAL(p,s) sums to DECIMAL(38,s) and averages as DuckDB does.
+// SUM or AVG of a HUGEINT or DECIMAL argument. A DECIMAL(p,s) sums to DECIMAL(38,s)
+// and averages as DuckDB does.
 class GroupedHugeIntSum final : public MappedAggregateState<GroupedHugeIntSum> {
  public:
   GroupedHugeIntSum(bool average, plan::LogicalType input) : average_(average), input_(input) {}
@@ -660,7 +661,8 @@ class GroupedHugeIntSum final : public MappedAggregateState<GroupedHugeIntSum> {
                                          plan::ToString(input_), " column exceeds 128 bits");
   }
 
-  // A merge folds one value per group, not per row, so it keeps the checked form.
+  friend class DecimalSums;  // folds batch partials with the same checked add as a merge
+
   arrow::Status Add(std::uint32_t group, Int128 value, std::int64_t count) {
     const auto next = CheckedAdd(sums_[group], value);
     if (!next.has_value()) {
@@ -707,6 +709,108 @@ class GroupedSumAlias final : public GroupedAggregateState {
  private:
   const GroupedHugeIntSum* owner_;
   bool average_;
+};
+
+// Consecutive rows often hit the same few groups. Split those dependent updates across
+// four lanes and share the group lookup and count across all the non-null decimal columns.
+// Scratch is bounded by the number of lanes, groups and columns (at most 9 KiB).
+class DecimalSums {
+ public:
+  static bool Eligible(GroupIds ids, std::uint32_t groups) {
+    // Amortize binding and folding over at least one full fixed-key chunk.
+    return ids.size() >= 256 && groups <= kMaxGroups;
+  }
+
+  // Bind the entire batch before changing any state. A later column can still need the
+  // ordinary loop, for example when it has NULLs and needs its own row count.
+  bool Bind(GroupedAggregateState* state, const arrow::Array* values, std::size_t offset) {
+    if (values == nullptr) {
+      if (count_ != nullptr) {
+        return false;
+      }
+      count_ = dynamic_cast<GroupedCount*>(state);
+      return count_ != nullptr;
+    }
+    if (values->type_id() != arrow::Type::DECIMAL64 || size_ == kMaxColumns ||
+        values->null_count() != 0) {
+      return false;
+    }
+    auto* sum = dynamic_cast<GroupedHugeIntSum*>(state);
+    if (sum == nullptr) {
+      return false;
+    }
+    sums_[size_] = sum;
+    data_[size_] = AsDecimalValues(*values).GetValue(Narrow<std::int64_t>(offset));
+    ++size_;
+    return true;
+  }
+
+  arrow::Result<bool> TryConsume(GroupIds ids, std::uint32_t groups) const {
+    // A fixed column count lets the inner loop keep the input addresses in registers.
+    switch (size_) {
+      case 1:
+        return Consume<1>(ids, groups);
+      case 2:
+        return Consume<2>(ids, groups);
+      case 3:
+        return Consume<3>(ids, groups);
+      case 4:
+        return Consume<4>(ids, groups);
+      case 5:
+        return Consume<5>(ids, groups);
+      case 6:
+        return Consume<6>(ids, groups);
+      case 7:
+        return Consume<7>(ids, groups);
+      case 8:
+        return Consume<8>(ids, groups);
+      default:
+        return false;  // COUNT(*) alone
+    }
+  }
+
+ private:
+  static constexpr std::size_t kMaxColumns = 8;
+  static constexpr std::size_t kMaxGroups = 16;
+
+  template <std::size_t kColumns>
+  arrow::Result<bool> Consume(GroupIds ids, std::uint32_t groups) const {
+    // Even outside the declared precision, fewer than 2^63 signed 64-bit values fit
+    // in Int128. Wider inputs must keep checking each addition in row order.
+    struct Partial {
+      std::array<Int128, kColumns> values{};
+      std::int64_t count = 0;
+    };
+    std::array<std::array<Partial, kMaxGroups>, 4> lanes{};
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      auto& dest = lanes[i % lanes.size()][ids[i]];
+      for (std::size_t j = 0; j < kColumns; ++j) {
+        dest.values[j] += GroupedHugeIntSum::ValueAt<sizeof(std::int64_t)>(data_[j], i);
+      }
+      ++dest.count;
+    }
+    for (std::uint32_t g = 0; g < groups; ++g) {
+      Partial total;
+      for (const auto& lane : lanes) {
+        total.count += lane[g].count;
+        for (std::size_t j = 0; j < kColumns; ++j) {
+          total.values[j] += lane[g].values[j];
+        }
+      }
+      for (std::size_t j = 0; j < kColumns; ++j) {
+        ARROW_RETURN_NOT_OK(sums_[j]->Add(g, total.values[j], total.count));
+      }
+      if (count_ != nullptr) {
+        count_->AddCount(g, total.count);
+      }
+    }
+    return true;
+  }
+
+  std::size_t size_ = 0;
+  std::array<GroupedHugeIntSum*, kMaxColumns> sums_{};
+  std::array<const std::uint8_t*, kMaxColumns> data_{};
+  GroupedCount* count_ = nullptr;
 };
 
 // SUM or AVG of a DOUBLE column: values are added in row order within each group.
@@ -1257,6 +1361,40 @@ class GroupedCountDistinct final : public GroupedAggregateState {
 
 }  // namespace
 
+arrow::Result<bool> TryConsumeDecimalSums(
+    const arrow::RecordBatch& rows, GroupIds ids, std::span<const plan::AggregateCall> calls,
+    std::span<const std::unique_ptr<GroupedAggregateState>> states) {
+  ANTB1_CHECK(calls.size() == states.size());
+  if (states.empty() || (states.size() == 1 && !calls.front().arg)) {
+    return false;
+  }
+  const auto groups = states.front()->num_groups();
+  if (!DecimalSums::Eligible(ids, groups)) {
+    return false;
+  }
+  DecimalSums batch;
+  for (std::size_t i = 0; i < states.size(); ++i) {
+    auto* state = states[i].get();
+    if (dynamic_cast<GroupedSumAlias*>(state) != nullptr) {
+      continue;
+    }
+    const arrow::Array* values = nullptr;
+    if (const auto& arg = calls[i].arg; arg.has_value()) {
+      values = rows.column(arg->index).get();
+      if (values->type_id() != arrow::Type::DECIMAL64 ||
+          std::cmp_not_equal(values->length(), ids.size()) ||
+          !values->type()->Equals(*plan::ToArrow(arg->type))) {
+        return false;
+      }
+    }
+    if (!batch.Bind(state, values, 0)) {
+      return false;
+    }
+  }
+  ARROW_RETURN_NOT_OK(CheckRows(nullptr, nullptr, ids, groups));
+  return batch.TryConsume(ids, groups);
+}
+
 arrow::Status ConsumeRoutedSums(const RoutedSums& routing, const arrow::RecordBatch& rows,
                                 GroupIds ids,
                                 std::span<const std::unique_ptr<GroupedAggregateState>> states) {
@@ -1421,9 +1559,27 @@ arrow::Status GroupedAggregateProgram::BoundBatch::Update(std::size_t offset, Gr
   if (std::ranges::max(ids) >= groups) {
     return arrow::Status::Invalid("group id outside the ", groups, " groups of the state");
   }
+  const auto column = [&](const Instruction& op) {
+    return op.column < 0 ? nullptr : columns_[static_cast<std::size_t>(op.column)].get();
+  };
+  if (rows.empty() && DecimalSums::Eligible(ids, groups)) {
+    DecimalSums batch;
+    bool bound = true;
+    for (const auto& op : program_.instructions_) {
+      if (!batch.Bind(op.state, column(op), offset)) {
+        bound = false;
+        break;
+      }
+    }
+    if (bound) {
+      ARROW_ASSIGN_OR_RAISE(const bool fused, batch.TryConsume(ids, groups));
+      if (fused) {
+        return arrow::Status::OK();
+      }
+    }
+  }
   for (const auto& op : program_.instructions_) {
-    const auto* values =
-        op.column < 0 ? nullptr : columns_[static_cast<std::size_t>(op.column)].get();
+    const auto* values = column(op);
     ARROW_RETURN_NOT_OK(rows.empty() ? op.state->ConsumeRange(values, offset, ids)
                                      : op.state->ConsumeSelected(values, rows, ids));
   }
