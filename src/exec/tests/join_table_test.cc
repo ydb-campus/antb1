@@ -1484,19 +1484,19 @@ Probe ManyPartsProbe(std::size_t parts, bool hashed) {
   return Int64Probe(keys);
 }
 
-// A sparse direct index crosses the parallel initialization threshold with only 512K rows.
-// Exercise the range traversal on the same executor as the other arrival-order checks.
-void CheckLargeDirectBuild(arrow::internal::ThreadPool* pool) {
-  SCOPED_TRACE("large direct index");
+// Exercise the medium and large direct indexes on the arrival-order test's executor.
+void CheckParallelDirectBuild(arrow::internal::ThreadPool* pool, std::size_t key_parts) {
+  SCOPED_TRACE(key_parts);
   constexpr int64_t kRows = 8192;
-  constexpr int64_t kWidth = kRows * 32;
+  constexpr int64_t kStride = 32;
+  constexpr int64_t kWidth = kRows * kStride;
   BuildData data({LogicalType::kBigInt});
-  for (std::size_t part = 0; part < kJoinPartitions; ++part) {
+  for (std::size_t part = 0; part < key_parts; ++part) {
     const int64_t start = (Narrow<int64_t>(part) - 1) * kWidth;
     std::vector<std::optional<int64_t>> keys;
     keys.reserve(kRows);
     for (int64_t row = 0; row < kRows; ++row) {
-      keys.emplace_back(start + (row * 32));
+      keys.emplace_back(start + (row * kStride));
     }
     data.Add(part, {Int64s(keys)});
     if (part == 0) {
@@ -1504,7 +1504,7 @@ void CheckLargeDirectBuild(arrow::internal::ThreadPool* pool) {
       data.Add(part, {Int64s({-kWidth, std::nullopt, 0})});
     }
   }
-  data.Add(kJoinPartitions, {Int64s({std::nullopt})});
+  data.Add(key_parts, {Int64s({std::nullopt})});
   const auto spec = JoinBuildSpec::Make(data.schema(), data.keys());
   ASSERT_TRUE(spec.ok());
   auto parts = MakeParts(data, *spec);
@@ -1523,8 +1523,11 @@ void CheckLargeDirectBuild(arrow::internal::ThreadPool* pool) {
     ProfileNode profile(true);
     const auto table = Assemble(*spec, *parts, pool, reverse, &budget, nullptr, &profile);
     ASSERT_TRUE(table.ok()) << table.status().ToString();
+    // One range per populated part, including both endpoints of the key span.
+    const auto span = (Narrow<int64_t>(key_parts) * kWidth) - kStride;
+    const auto range_width = (span / Narrow<int64_t>(key_parts)) + 1;
     testing::ExpectRuntimeChoice(profile, "join_layout", "affordable", plan::TraceOutcome::kApplied,
-                                 {{"parallel_init", true}, {"range_width", kWidth}});
+                                 {{"parallel_init", true}, {"range_width", range_width}});
     EXPECT_EQ(RowRefs(**table), reference);
     EXPECT_FALSE((*table)->unique());
     EXPECT_EQ(Matches(**table, Int64Probe({-kWidth, -1, 0, std::nullopt})),
@@ -1540,7 +1543,7 @@ void CheckLargeDirectBuild(arrow::internal::ThreadPool* pool) {
     ASSERT_TRUE(table.ok()) << table.status().ToString();
     testing::ExpectRuntimeChoice(profile, "join_layout", "affordable", plan::TraceOutcome::kApplied,
                                  {{"parallel_init", true}, {"range_width", 0}});
-    EXPECT_EQ(Matches(**table, Int64Probe({32})).front().size(), 6U);
+    EXPECT_EQ(Matches(**table, Int64Probe({kStride})).front().size(), 6U);
   }
   EXPECT_EQ(budget.bytes_allocated(), 0);
   // One part submits one task per partition for merging. Fail the fourth initialization
@@ -1563,7 +1566,8 @@ void CheckLargeDirectBuild(arrow::internal::ThreadPool* pool) {
 // Whatever order the parts arrive in, and on any number of threads, the table is the same.
 TEST_F(JoinTableTest, PartsMayArriveInAnyOrder) {
   const auto pool = MakeThreadPool();
-  CheckLargeDirectBuild(pool.get());
+  CheckParallelDirectBuild(pool.get(), 8);
+  CheckParallelDirectBuild(pool.get(), kJoinPartitions);
   for (const bool hashed : {false, true}) {
     SCOPED_TRACE(hashed);
     const BuildData data = ManyParts(6, hashed);

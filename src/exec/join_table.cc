@@ -1055,12 +1055,15 @@ arrow::Status JoinTable::InitializeStorage(std::size_t rows, std::size_t offsets
 
 std::uint64_t JoinTable::DirectRangeWidth(
     std::span<const std::shared_ptr<const JoinBuildPart>> parts, std::size_t rows) const {
-  // Every lane inspects every part's bounds. A part crossing a boundary needs to be
-  // scanned by both lanes. Bound both total work and the slowest lane's share of it.
-  if (parts.size() < kJoinPartitions || parts.size() > rows / kJoinPartitions) {
+  // Use fewer ranges for a build with only a few clustered parts. Splitting one part
+  // among many lanes makes each of them read the same keys. Use a target of at least
+  // eight so the skew check rules out any lane reading more than half the rows.
+  constexpr std::size_t kMinRangeLanes = 8;
+  const auto lanes = std::bit_floor(std::min(parts.size(), kJoinPartitions));
+  if (lanes < kMinRangeLanes || parts.size() > rows / kJoinPartitions) {
     return 0;
   }
-  const auto width = (span_ / kJoinPartitions) + 1;
+  const auto width = (span_ / lanes) + 1;
   const auto lane_of = [&](int64_t key) {
     return (static_cast<std::uint64_t>(key) - static_cast<std::uint64_t>(min_key_)) / width;
   };
@@ -1075,7 +1078,7 @@ std::uint64_t JoinTable::DirectRangeWidth(
     for (auto lane = lane_of(part->min_key_); lane <= last; ++lane) {
       total += count;
       visits[lane] += count;
-      if (total > 2 * rows || visits[lane] > 4 * rows / kJoinPartitions) {
+      if (total > 2 * rows || visits[lane] > 4 * rows / lanes) {
         return 0;
       }
     }
@@ -1113,7 +1116,7 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
                                    Narrow<int64_t>(base_bytes))));
   layout_ = direct ? Layout::kDirect : Layout::kHashed;
   // Reserve everything but the hashed directories before allocation, including the direct
-  // index's spare counting slot. Each parallel task initializes at least 1 MiB on average.
+  // index's spare counting slot.
   const auto offsets = direct ? Narrow<std::size_t>(span + 3) : 0;
   const auto index_bytes = offsets * sizeof(std::uint32_t);
   ARROW_RETURN_NOT_OK(memory_.Resize(Narrow<int64_t>(base_bytes + index_bytes)));
@@ -1122,8 +1125,12 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
     span_ = span;
   }
   auto* const build_executor = OneAtATime(budget_, 0) ? nullptr : executor;
+  // Direct builds initialize both arrays before counting keys. Even at 128 KiB per
+  // task, initializing them serially can take longer than the parallel count and fill.
+  constexpr std::size_t kKiB = 1024;
+  const auto bytes_per_task = direct ? 128 * kKiB : 1024 * kKiB;
   const bool parallel_init =
-      build_executor != nullptr && row_bytes + index_bytes >= kJoinPartitions * 1024 * 1024;
+      build_executor != nullptr && row_bytes + index_bytes >= kJoinPartitions * bytes_per_task;
   const auto range_width = direct && parallel_init ? DirectRangeWidth(parts, num_rows) : 0;
   if (profile != nullptr && profile->choices() != nullptr) {
     std::string_view reason;
@@ -1214,6 +1221,8 @@ arrow::Status JoinTable::BuildDirect(std::span<const std::shared_ptr<const JoinB
   const auto index_of = [this](int64_t value) {
     return static_cast<std::uint64_t>(value) - static_cast<std::uint64_t>(min_key_);
   };
+  const auto lanes =
+      range_width == 0 ? kJoinPartitions : Narrow<std::size_t>(span_ / range_width) + 1;
   const auto for_each_row = [&](std::size_t partition, const auto& visit) {
     VisitDirectType(key.type, [&]<class T>(T /*type*/) {
       if (range_width > 0) {
@@ -1258,13 +1267,14 @@ arrow::Status JoinTable::BuildDirect(std::span<const std::shared_ptr<const JoinB
   arrow::internal::Executor* const scan_executor =
       total >= kLeastParallelOffsets ? executor : nullptr;
   std::array<bool, kJoinPartitions> repeats{};
-  ARROW_RETURN_NOT_OK(ForEach(executor, kJoinPartitions, [&](std::size_t partition) {
+  ARROW_RETURN_NOT_OK(ForEach(executor, lanes, [&](std::size_t partition) {
+    // A nonzero previous count means a duplicate. Publish once per lane so workers
+    // do not write to the same cache line for every repeated key.
+    std::uint32_t previous_counts = 0;
     for_each_row(partition, [&](std::uint64_t index, JoinRowRef /*ref*/) {
-      const std::uint32_t count = ++offsets_[index + 2];
-      if (count > 1) {
-        repeats[partition] = true;
-      }
+      previous_counts |= offsets_[index + 2]++;
     });
+    repeats[partition] = previous_counts != 0;
     return arrow::Status::OK();
   }));
   // The prefix sum, in blocks rather than one sequential pass: each block scans its own slice and
@@ -1307,7 +1317,7 @@ arrow::Status JoinTable::BuildDirect(std::span<const std::shared_ptr<const JoinB
     }));
   }
 
-  ARROW_RETURN_NOT_OK(ForEach(executor, kJoinPartitions, [&](std::size_t partition) {
+  ARROW_RETURN_NOT_OK(ForEach(executor, lanes, [&](std::size_t partition) {
     for_each_row(partition,
                  [&](std::uint64_t index, JoinRowRef ref) { rows_[offsets_[index + 1]++] = ref; });
     return arrow::Status::OK();
