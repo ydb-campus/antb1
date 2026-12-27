@@ -38,6 +38,18 @@ std::optional<int64_t> MetricOf(const ProfileNode& node, std::string_view name) 
   return std::nullopt;
 }
 
+const ProfileNode* FindSharedProducer(const ProfileNode& node) {
+  if (node.shared_producer() != nullptr) {
+    return node.shared_producer();
+  }
+  for (const auto* child : node.children()) {
+    if (const auto* producer = FindSharedProducer(*child)) {
+      return producer;
+    }
+  }
+  return nullptr;
+}
+
 // A separate read of just the keys can observe different values from the group payload. A
 // missing payload table models a decode failure confined to that column's data pages.
 class SensorPayloadTable final : public plan::Table {
@@ -380,6 +392,12 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
          testing::ArrayOf<arrow::DoubleBuilder, double>(
              arrow::float64(), {leading, 1., 2., -0., 3., std::nullopt, std::nullopt})}));
   }
+  // Band 7 keeps this unit only if the first two parts merge first. Band 9 keeps
+  // its weighted unit only if the large readings cancel first within this part.
+  parts.push_back(arrow::RecordBatch::Make(
+      schema, 4,
+      {Int64s({1, 1, 1, 1}), Int64s({0, 1, 1, 1}),
+       testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), {1., 1e16, -1e16, 1.})}));
   const auto packets = std::make_shared<MemoryTable>(schema, std::move(parts), true);
   packets->set_claimed_rows(20'000'000);
   ASSERT_TRUE(catalog_.Register("packets", packets).ok());
@@ -411,22 +429,60 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
   ASSERT_EQ((*expected)->num_rows(), 3);
   EXPECT_EQ((*expected)->column(1)->null_count(), 1);
   EXPECT_EQ((*expected)->column(2)->null_count(), 1);
-  EXPECT_EQ(packets->scanned_parts().size(), 4U);
+  EXPECT_EQ(packets->scanned_parts().size(), 6U);
+  auto before = packets->scanned_parts().size();
   ProfileNode candidate;
   const auto actual = Execute(query("sensors", "sensors"), candidate);
   ASSERT_TRUE(actual.ok()) << actual.status();
   ASSERT_TRUE((*actual)->Equals(**expected));
   const auto& totals = *(*actual)->column(1);
   EXPECT_EQ(totals.GetScalar(0).ValueOrDie()->ToString(), "0");  // SUM of negative zeros
-  EXPECT_EQ(totals.GetScalar(2).ValueOrDie()->ToString(), "0");  // per-part cancellation
+  EXPECT_EQ(totals.GetScalar(2).ValueOrDie()->ToString(), "1");
+  EXPECT_EQ((*actual)->column(2)->GetScalar(2).ValueOrDie()->ToString(), "10");
   ASSERT_EQ(MetricOf(candidate, "dimension_verified"), 1) << candidate.name();
   ASSERT_FALSE(candidate.children().empty());
   const auto& fast = *candidate.children().front();
   EXPECT_EQ(MetricOf(fast, "shared_rows"), 6);
   ASSERT_FALSE(fast.children().empty());
-  EXPECT_EQ(MetricOf(*fast.children().front(), "split_scan_parts"), 2);
-  EXPECT_EQ(packets->scanned_parts().size(), 6U);
-  CheckQueries(query("duplicates", "duplicates"), query("duplicates", "duplicate_copy"), false, 5);
+  const auto& split = *fast.children().front();
+  EXPECT_EQ(MetricOf(split, "split_scan_parts"), 3);
+  EXPECT_EQ(MetricOf(split, "split_rows_0"), 9);
+  EXPECT_EQ(MetricOf(split, "split_rows_1"), 9);
+  const auto* producer = FindSharedProducer(fast);
+  ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(MetricOf(*producer, "local_rows"), 18);
+  EXPECT_EQ(MetricOf(*producer, "local_groups"), 14);
+  EXPECT_EQ(packets->scanned_parts().size() - before, 3U);
+
+  before = packets->scanned_parts().size();
+  ProfileNode ordinary;
+  const auto reference = Execute(query("duplicates", "duplicate_copy"), ordinary);
+  ASSERT_TRUE(reference.ok()) << reference.status();
+  ASSERT_EQ((*reference)->num_rows(), 5);
+  EXPECT_EQ(ordinary.name(), "SharedGroupPartitions");
+  EXPECT_EQ(packets->scanned_parts().size() - before, 3U);
+
+  before = packets->scanned_parts().size();
+  ProfileNode fallback;
+  const auto retried = Execute(query("duplicates", "duplicates"), fallback);
+  ASSERT_TRUE(retried.ok()) << retried.status();
+  EXPECT_TRUE((*retried)->Equals(**reference));
+  EXPECT_EQ(fallback.name(), "DeferredDimensionJoin");
+  EXPECT_EQ(MetricOf(fallback, "dimension_fallbacks"), 1);
+  // One shared scan for the rejected candidate and one for the original plan.
+  EXPECT_EQ(packets->scanned_parts().size() - before, 6U);
+  ASSERT_GE(fallback.children().size(), 2U);
+  EXPECT_EQ(fallback.children()[1]->name(), "SharedGroupPartitions");
+
+  before = packets->scanned_parts().size();
+  ProfileNode disabled;
+  const auto separate = Execute(query("duplicates", "duplicates"), disabled, 2, {.disabled = true});
+  ASSERT_TRUE(separate.ok()) << separate.status();
+  EXPECT_TRUE((*separate)->Equals(**reference));
+  EXPECT_EQ(MetricOf(disabled, "dimension_fallbacks"), 1);
+  ASSERT_GE(disabled.children().size(), 2U);
+  EXPECT_NE(disabled.children()[1]->name(), "SharedGroupPartitions");
+  EXPECT_EQ(packets->scanned_parts().size() - before, 6U);
 }
 
 TEST_F(DeferredDimensionJoinTest, DeclinesAWidenedLookupOnlyWhenItsRetainedKeysExceedTheCap) {

@@ -22,10 +22,12 @@ using DimensionPlanBuilder = arrow::Result<std::unique_ptr<Operator>> (*)(const 
 
 // The candidate reads the dimension keys of this execution before it can commit to the late join.
 // The original plan supplies the output schema and runs if the proof or candidate fails.
+// build_original may recover sharing specific to the original tree. The schema probe and
+// the independent retry of the deferred tree always use build.
 arrow::Result<std::unique_ptr<Operator>> MakeDeferredDimensionJoin(
     plan::LogicalPlan fast, plan::LogicalPlan original, ProfileNode* profile,
     DimensionPlanBuilder build, DimensionPlanBuilder build_fast = nullptr,
-    plan::PlannerTrace* trace = nullptr);
+    plan::PlannerTrace* trace = nullptr, DimensionPlanBuilder build_original = nullptr);
 
 enum class SharedPlanGuard { kNone, kGroupPartitions, kJoinedInput, kParallelReaders };
 

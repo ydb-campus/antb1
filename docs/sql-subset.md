@@ -2334,7 +2334,8 @@ with none of them beside it is a filter the run declined.
     accumulation state. Exact aggregates under a guarded Top-N can share a grouped result that retains
     the lookup value in its grouping keys. Each reader filters `source=shared#N` for its own value.
     The guard checks for ties in the returned sort keys and at the limit boundary before returning rows.
-    `split_scan_parts` counts fact parts processed by the shared producers.
+    `split_scan_parts` counts each fact part processed by a shared producer once.
+    The producer's `local_rows` and `local_groups` include both accumulation states.
     `split_rows_0` and `split_rows_1` count joined rows routed to the first and second aggregate
     states in reader order. These counters are summed across producers. `shared_fallbacks` records
     a retry with the independent aggregates.

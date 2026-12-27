@@ -5766,6 +5766,30 @@ OperatorResult BuildIndependentGroups(const plan::LogicalPlan& plan, ProfileNode
   return BuildUnconditionalPlan(plan, profile, groups, SharedPlanGuard::kNone, {}, trace);
 }
 
+OperatorResult BuildPartitionGroups(const plan::LogicalPlan& plan, ProfileNode* profile,
+                                    plan::PlannerTrace* trace) {
+  return BuildUnconditionalPlan(plan, profile,
+                                plan::MaterializableSubPlans(plan, false, nullptr, trace),
+                                SharedPlanGuard::kGroupPartitions, {}, trace);
+}
+
+// Rejecting the dimension mapping does not invalidate a shared fact scan in the
+// original tree. Rediscover its two-reader sums under their own order and size
+// checks. A failure of that guard goes straight to the independent readers.
+OperatorResult BuildOriginalGroups(const plan::LogicalPlan& plan, ProfileNode* profile,
+                                   plan::PlannerTrace* trace) {
+  if (plan::FullyOrderedJoin(plan) != nullptr) {
+    const auto groups = plan::MaterializableSubPlans(plan, false, nullptr, trace);
+    if (std::ranges::any_of(groups, &plan::SharedSubPlan::separate_partition_states) &&
+        !SharingDisabled(plan, groups.size(), profile, trace)) {
+      return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, BuildPartitionGroups,
+                                     SharedPlanGuard::kGroupPartitions,
+                                     /*require_unique_order=*/false, trace);
+    }
+  }
+  return BuildIndependentGroups(plan, profile, trace);
+}
+
 // Only the reader partitioning was speculative. Independent group discovery would
 // also drop aggregates whose size bound depends on checking a unique join build.
 OperatorResult BuildSerialSharedReaders(const plan::LogicalPlan& plan, ProfileNode* profile,
@@ -5809,11 +5833,10 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
   };
   if (auto dimension = plan::FindDeferredDimensionJoin(plan, trace)) {
     ARROW_RETURN_NOT_OK(candidate("deferred_dimension", 0, dimension->root));
-    // Sharing differently filtered aggregates may change group emission order. Only the
-    // dimension candidate has proved that its fully ordered output can be buffered and retried.
+    // The original plan must prove its own sharing opportunities on fallback.
     dimension->shared_subplans = plan.shared_subplans;
     return MakeDeferredDimensionJoin(std::move(*dimension), plan, profile, BuildIndependentGroups,
-                                     BuildDimensionPlan, trace);
+                                     BuildDimensionPlan, trace, BuildOriginalGroups);
   }
   if (trace != nullptr) {
     trace->Decision("physical", "guard_refusal", plan::TraceOutcome::kRejected,
@@ -5832,14 +5855,8 @@ arrow::Result<std::unique_ptr<Operator>> BuildPhysicalPlan(const plan::LogicalPl
     const bool require_unique_order = std::ranges::any_of(groups, [](const auto& group) {
       return group.combined_producer && !group.separate_partition_states;
     });
-    const auto combined = [](const plan::LogicalPlan& p, ProfileNode* slot,
-                             plan::PlannerTrace* recorder) {
-      return BuildUnconditionalPlan(p, slot,
-                                    plan::MaterializableSubPlans(p, false, nullptr, recorder),
-                                    SharedPlanGuard::kGroupPartitions, {}, recorder);
-    };
     ARROW_RETURN_NOT_OK(candidate("group_partitions", groups.size(), plan.root));
-    return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, combined,
+    return MakeGuardedSharedGroups(plan, profile, BuildIndependentGroups, BuildPartitionGroups,
                                    SharedPlanGuard::kGroupPartitions, require_unique_order, trace);
   }
   if (trace != nullptr) {

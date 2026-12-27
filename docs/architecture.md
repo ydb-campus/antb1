@@ -810,7 +810,9 @@ other grouping key fixed by a common equality.
 
 Two branches summing the same DOUBLE expression for different lookup values can still
 share the fact scan under this guard. They use the separate states described below so
-each sum keeps its own input and merge order.
+each sum keeps its own input and merge order. If dimension verification fails, the
+original plan can still qualify for a shared scan under its own ordering and size
+checks. It reads the facts again and discards all results from the failed attempt.
 
 If widening a lookup build could make its key range span extra probe parts, the producer must
 retain the exact lookup keys. An unchanged build that exceeds the exact-key limit can use the
