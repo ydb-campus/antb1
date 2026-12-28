@@ -27,6 +27,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/table.h"
 
+#include "../bloom_runs.h"
 #include "../group_table.h"
 #include "exec_test_util.h"
 #include "runtime_choice.h"
@@ -327,6 +328,73 @@ TEST_F(ScanFilterTest, SparseBloomMatchesFullHashesAcrossTilesAndSlices) {
       }
       const plan::ScanValues values{.array = slice, .rows = kRows};
       ASSERT_TRUE((*filter)->Apply(0, values, offset, selected.data()).ok());
+      EXPECT_EQ(selected, expected);
+      EXPECT_EQ(dropped->load(), expected_drops);
+    }
+  }
+}
+
+TEST_F(ScanFilterTest, BloomRunsVerifyTheFirstTileWhenRepeatsAlignWithSamples) {
+  // Every sampled pair is equal at shift zero, but most keys occur only once.
+  std::vector<int32_t> keys(16384);
+  for (const int32_t shift : {0, 512}) {
+    for (std::size_t row = 0; row < keys.size(); ++row) {
+      const auto i = Narrow<int32_t>(row);
+      keys[row] = (i % 4096) >= shift && (i % 4096) < shift + 128 ? -1 : i;
+    }
+    EXPECT_FALSE(UseBloomRuns(std::span<const int32_t>(keys)));
+  }
+  // Pairs fit exactly. Splitting one pair outside the samples adds one run.
+  for (std::size_t row = 0; row < keys.size(); ++row) {
+    keys[row] = Narrow<int32_t>(row / 2);
+  }
+  const std::span<const int32_t> pairs(keys);
+  EXPECT_TRUE(UseBloomRuns(pairs));
+  EXPECT_TRUE(UseBloomRuns(pairs.first(1024)));
+  EXPECT_FALSE(UseBloomRuns(pairs.first(1023)));
+  keys[511] = -1;
+  EXPECT_FALSE(UseBloomRuns(pairs));
+  EXPECT_FALSE(UseBloomRuns(pairs.first(1024)));
+}
+
+TEST_F(ScanFilterTest, RepeatedBloomKeysMatchFullHashesAcrossRunsAndSlices) {
+  // More than a tile of short runs, a long miss, then alternating hits and misses.
+  constexpr int64_t kRows = 16393;
+  constexpr int64_t kLowBits = std::numeric_limits<std::uint32_t>::max();
+  std::vector<std::optional<int32_t>> cells(kRows + 1, 0);
+  std::vector<std::optional<int64_t>> wide(kRows + 1, 0);
+  for (std::size_t row = 0; row + 1 < cells.size(); ++row) {
+    const bool hit = row < 8192 ? (row / 5) % 2 == 0 : (row >= 14336 && row % 2 == 0);
+    cells[row + 1] = hit ? -1 : 1;
+    // BIGINT keys agree in their low 32 bits.
+    wide[row + 1] = hit ? -1 : kLowBits;
+  }
+  wide.back() = 1;  // End the BIGINT slice with a miss and the INTEGER slice with a hit.
+  const auto narrow = testing::Int32s(cells);
+  cells[3].reset();  // A NULL inside the first matching run must use the NULL hash.
+  for (const auto& array : {narrow, Int64s(wide), testing::Int32s(cells)}) {
+    const auto slice = array->Slice(1, kRows);
+    const auto hashes = KeyHashes(arrow::compute::ExecBatch({slice}, kRows)).ValueOrDie();
+    const auto built = KeyFilter::Make(1, nullptr).ValueOrDie();
+    ASSERT_NE(built, nullptr);
+    built->Add(hashes.front());
+    auto dropped = std::make_shared<std::atomic<int64_t>>(0);
+    const auto filter = MakeKeyScanFilter(built, 0, dropped).ValueOrDie();
+    int64_t expected_drops = 0;
+    for (const int64_t offset : {0, 11}) {
+      const auto bytes = Narrow<std::size_t>(arrow::bit_util::BytesForBits(offset + kRows));
+      std::vector<std::uint8_t> selected(bytes, 0xff);
+      auto expected = selected;
+      for (int64_t row = 0; row < kRows; ++row) {
+        // The second mask excludes the first row of each short run.
+        const bool present = offset == 0 || row % 5 != 0;
+        const bool keep = present && built->MayContain(hashes[Narrow<std::size_t>(row)]);
+        arrow::bit_util::SetBitTo(selected.data(), offset + row, present);
+        arrow::bit_util::SetBitTo(expected.data(), offset + row, keep);
+        expected_drops += present && !keep ? 1 : 0;
+      }
+      const plan::ScanValues values{.array = slice, .rows = kRows};
+      ASSERT_TRUE(filter->Apply(0, values, offset, selected.data()).ok());
       EXPECT_EQ(selected, expected);
       EXPECT_EQ(dropped->load(), expected_drops);
     }
