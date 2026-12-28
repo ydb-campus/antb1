@@ -2325,6 +2325,7 @@ with none of them beside it is a filter the run declined.
   - `part_time` (the part tasks' time, summed);
   - `DeferredDimensionJoin` shows a guarded plan that fetches dimension attributes after joining grouped
     branches on an integer key. Its final `HashBuild` reports `dimension_check`, the time spent verifying the keys.
+    `dimension_key_index` reports the temporary space for the string uniqueness index and its column pointers.
     With a finite Top-N over projected sort keys, the guard can also verify the sorted result for ties
     through one row beyond the limit. `dimension_verified` counts completed runs of the guarded plan.
     `dimension_fallbacks` counts retries

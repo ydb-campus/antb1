@@ -794,7 +794,12 @@ positive zero again leaves it unchanged, and an all-NULL partial stays NULL. The
 the original grouping for floating-point keys and floating-point MIN and MAX.
 
 The final hash build proves that its integer keys are unique and non-NULL and checks the business
-identifiers in the same retained rows for duplicates and NULLs. The executor buffers up to 256 MiB
+identifiers in the same retained rows for duplicates and NULLs. For binary strings, a temporary
+index stores a row number and a short hash tag in each four-byte slot. A matching tag requires
+an exact comparison against the retained string. A long probe chain or a refusal to allocate
+the index releases its scratch space before the ordinary grouping table checks uniqueness.
+Both checks use the same 256 MiB scratch limit within the query budget.
+The executor buffers up to 256 MiB
 of sorted output and validates the scans before releasing any rows. The query also validates the
 winning plan's files at completion. If the proof fails or the attempt cannot finish within its
 memory allowance, the executor releases the attempt and runs the original plan.

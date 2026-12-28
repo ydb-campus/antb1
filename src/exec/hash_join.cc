@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <arrow/util/bit_util.h>
 #include <arrow/util/bitmap_generate.h>
 #include <arrow/util/bitmap_ops.h>
+#include <arrow/util/hashing.h>
 
 #include "antb1/common/check.h"
 #include "antb1/common/narrow.h"
@@ -41,10 +43,12 @@
 
 #include "encoded_lookup_cache.h"
 #include "gather.h"
+#include "key_routing_hash.h"
 #include "key_table.h"
 #include "part_operators.h"
 #include "part_scheduler.h"
 #include "partition_lanes.h"
+#include "pool_vector.h"
 #include "scalar_subquery.h"
 #include "slice.h"
 
@@ -69,6 +73,65 @@ bool SameLookupBuild(const JoinBuildSpec& a, const JoinBuildSpec& b) {
   return true;
 }
 
+// The build owns all strings for the duration of this check. Index its rows directly, without
+// copying keys or producing group IDs. On an oversized index or a long probe chain, release
+// both temporary arrays before letting the general check retry.
+arrow::Result<std::optional<bool>> TryUniqueBinaryKeys(const JoinTable& table, int field,
+                                                       arrow::MemoryPool* pool,
+                                                       ProfileNode* profile) {
+  const auto rows = table.rows();
+  constexpr auto kMaxSlots = plan::kMaxSharedResultBytes / sizeof(std::uint32_t);
+  if (rows.size() > kMaxSlots / 2) {
+    return std::nullopt;
+  }
+  PoolVector<const arrow::BinaryArray*> columns(pool);
+  ARROW_RETURN_NOT_OK(columns.Reserve(table.chunks().size()));
+  for (const auto& batch : table.chunks()) {
+    const auto& column = batch->columns()[Narrow<std::size_t>(field)];
+    if (column->null_count() != 0) {
+      return false;
+    }
+    columns.push_back(static_cast<const arrow::BinaryArray*>(column.get()));
+  }
+  const auto key_at = [&](std::size_t index) {
+    const auto ref = rows[index];
+    return columns[ref.chunk]->GetView(ref.row);
+  };
+
+  // At most half full, so a one-based row index fits in the mask (zero is empty).
+  // The spare bits hold a hash tag to avoid chasing unrelated strings on collisions.
+  const auto capacity = std::bit_ceil(2 * rows.size());
+  const auto mask = Narrow<std::uint32_t>(capacity - 1);
+  PoolVector<std::uint32_t> slots(pool);
+  ARROW_RETURN_NOT_OK(slots.Assign(capacity, 0));
+  if (profile != nullptr) {
+    profile->Max("dimension_key_index", MetricUnit::kBytes,
+                 slots.memory_usage() + columns.memory_usage());
+  }
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const auto key = key_at(i);
+    // Mix short strings with a common prefix before extracting the tag and bucket.
+    const auto value =
+        arrow::internal::ComputeStringHash<0>(key.data(), Narrow<int64_t>(key.size()));
+    const auto hash = FinishGroupKeyHash(MixGroupKeyHash(kGroupKeySeed, value));
+    const auto tag = Narrow<std::uint32_t>(hash >> 32U) & ~mask;
+    auto pos = Narrow<std::uint32_t>(hash & mask);
+    constexpr int kMaxProbes = 64;
+    for (int probes = 0; slots[pos] != 0; ++probes) {
+      if (probes == kMaxProbes) {
+        return std::nullopt;
+      }
+      const auto entry = slots[pos];
+      if ((entry & ~mask) == tag && key_at((entry & mask) - 1) == key) {
+        return false;
+      }
+      pos = (pos + 1) & mask;
+    }
+    slots[pos] = tag | Narrow<std::uint32_t>(i + 1);
+  }
+  return true;
+}
+
 // Deferred dimension joins replace equality on a business key with equality on the surrogate
 // key of this build. Verify the *same retained values* the join probes and gathers. The join
 // index already determined uniqueness and counted NULL surrogate keys when it was built.
@@ -80,8 +143,19 @@ arrow::Result<bool> VerifyDimension(const JoinTable& table, int business_field,
     return false;
   }
   MemoryBudget scratch(plan::kMaxSharedResultBytes, ctx.pool);
-  arrow::compute::ExecContext kernels(&scratch);
   const auto& type = table.spec().schema()->field(business_field)->type();
+  if (type->id() == arrow::Type::BINARY || type->id() == arrow::Type::STRING) {
+    const auto result = TryUniqueBinaryKeys(table, business_field, &scratch, profile);
+    if (result.ok()) {
+      const auto& unique = *result;
+      if (unique.has_value()) {
+        return *unique;
+      }
+    } else if (!result.status().IsOutOfMemory()) {
+      return result.status();
+    }
+  }
+  arrow::compute::ExecContext kernels(&scratch);
   ARROW_ASSIGN_OR_RAISE(auto business_keys,
                         MakeKeyTable({type}, &kernels, {}, ctx.budget, profile));
   for (const auto& batch : table.chunks()) {

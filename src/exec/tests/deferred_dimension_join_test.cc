@@ -10,8 +10,10 @@
 #include <vector>
 
 #include <arrow/api.h>
+#include <arrow/util/hashing.h>
 #include <gtest/gtest.h>
 
+#include "antb1/common/narrow.h"
 #include "antb1/exec/key_filter.h"
 #include "antb1/exec/physical_planner.h"
 #include "antb1/plan/binder.h"
@@ -20,6 +22,7 @@
 #include "antb1/plan/planner_trace.h"
 #include "antb1/sql/parser.h"
 
+#include "../key_routing_hash.h"
 #include "exec_test_util.h"
 
 namespace antb1::exec {
@@ -130,17 +133,22 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
     }
   }
 
-  static std::shared_ptr<MemoryTable> Sensors(std::optional<int64_t> last_slot,
-                                              const std::optional<std::string>& last_code,
-                                              const std::optional<std::string>& last_site) {
-    const auto schema =
-        arrow::schema({arrow::field("slot", arrow::int64()), arrow::field("code", arrow::binary()),
-                       arrow::field("site", arrow::binary())});
+  static std::shared_ptr<arrow::Schema> SensorSchema() {
+    return arrow::schema({arrow::field("slot", arrow::int64()),
+                          arrow::field("code", arrow::binary()),
+                          arrow::field("site", arrow::binary())});
+  }
+
+  static std::shared_ptr<MemoryTable> Sensors(
+      std::optional<int64_t> last_slot, const std::optional<std::string>& last_code,
+      const std::optional<std::string>& last_site,
+      const std::vector<std::optional<std::string>>& first_codes = {"m", "d", "k"}) {
+    const auto schema = SensorSchema();
     // Put any duplicate in a different part and batch from the first occurrence.
     arrow::RecordBatchVector parts{
         arrow::RecordBatch::Make(
             schema, 3,
-            {Int64s({1, 4, 5}), Strings({"m", "d", "k"}), Strings({"lab", std::nullopt, "hall"})}),
+            {Int64s({1, 4, 5}), Strings(first_codes), Strings({"lab", std::nullopt, "hall"})}),
         arrow::RecordBatch::Make(
             schema, 1, {Int64s({last_slot}), Strings({last_code}), Strings({last_site})})};
     return std::make_shared<MemoryTable>(schema, std::move(parts), true);
@@ -148,11 +156,14 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
 
   void RegisterSensors(std::optional<int64_t> last_slot,
                        const std::optional<std::string>& last_code,
-                       const std::optional<std::string>& last_site) {
+                       const std::optional<std::string>& last_site,
+                       const std::vector<std::optional<std::string>>& first_codes = {"m", "d",
+                                                                                     "k"}) {
     // The control uses two independent registrations of the same data, so a dimension common to
     // both branches cannot be factored out. Keep its sort, aggregates and row multiplicities.
     for (const char* name : {"sensors", "sensor_copy"}) {
-      ASSERT_TRUE(catalog_.Register(name, Sensors(last_slot, last_code, last_site)).ok());
+      const auto sensors = Sensors(last_slot, last_code, last_site, first_codes);
+      ASSERT_TRUE(catalog_.Register(name, sensors).ok());
     }
   }
 
@@ -250,7 +261,40 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
     EXPECT_EQ(candidate.name(), "DeferredDimensionJoin");
     const std::string_view counter = verified ? "dimension_verified" : "dimension_fallbacks";
     EXPECT_EQ(MetricOf(candidate, counter), 1) << counter;
+    if (verified) {
+      EXPECT_GT(MetricSum(candidate, "dimension_key_index"), 0);
+    }
     EXPECT_TRUE((*actual)->Equals(**expected));
+  }
+
+  void CheckLongProbeChain(bool duplicate) {
+    // At least 66 distinct codes start in the last slot of a 256-slot index. Exceeding
+    // the probe bound must leave the ordinary uniqueness check to decide this join.
+    constexpr int64_t kRows = 67;
+    std::vector<std::optional<int64_t>> slots;
+    std::vector<std::optional<std::string>> codes;
+    for (int i = 0; i < 100000 && codes.size() < kRows; ++i) {
+      const auto code = std::to_string(i);
+      const auto value =
+          arrow::internal::ComputeStringHash<0>(code.data(), Narrow<int64_t>(code.size()));
+      if ((FinishGroupKeyHash(MixGroupKeyHash(kGroupKeySeed, value)) & 255U) == 255U) {
+        codes.emplace_back(code);
+        slots.emplace_back(Narrow<int64_t>(codes.size()));
+      }
+    }
+    ASSERT_EQ(codes.size(), kRows);
+    if (duplicate) {
+      // The duplicate follows the probe limit and must still invalidate the dimension.
+      codes.back() = codes.front();
+    }
+    const auto schema = SensorSchema();
+    const auto batch =
+        arrow::RecordBatch::Make(schema, kRows, {Int64s(slots), Strings(codes), Strings(codes)});
+    for (const char* name : {"sensors", "sensor_copy"}) {
+      auto sensors = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true);
+      ASSERT_TRUE(catalog_.Register(name, sensors).ok());
+    }
+    Check(!duplicate, 4);
   }
 
   void CheckOrdinaryBands(std::string_view condition, std::string_view band_filter,
@@ -272,6 +316,36 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
 TEST_F(DeferredDimensionJoinTest, UniqueDimensionDefersLookupAcrossGroupedJoins) {
   ASSERT_NO_FATAL_FAILURE(RegisterSensors(2, "a", "yard"));
   Check(true, 3);
+}
+
+TEST_F(DeferredDimensionJoinTest, DistinguishesEmptyAndCommonPrefixBinaryKeys) {
+  const auto prefix = std::string(4096, 'x') + '\0';
+  ASSERT_NO_FATAL_FAILURE(RegisterSensors(2, prefix + 'b', "yard", {prefix + 'a', "", prefix}));
+  Check(true, 3);
+}
+
+TEST_F(DeferredDimensionJoinTest, DistinctBinaryKeysWithTheSameHashRemainUnique) {
+  // Setting the high bit of both 64-bit halves cancels in Arrow's 16-byte string hash.
+  const std::string zeros(16, '\0');
+  auto other = zeros;
+  other[7] = '\x80';
+  other[15] = '\x80';
+  ASSERT_NO_FATAL_FAILURE(RegisterSensors(2, other, "yard", {zeros, "", "k"}));
+  Check(true, 3);
+}
+
+TEST_F(DeferredDimensionJoinTest, DuplicateBinaryKeyAcrossBatchesPreservesCrossMatches) {
+  const auto prefix = std::string(4096, 'x') + '\0';
+  ASSERT_NO_FATAL_FAILURE(RegisterSensors(2, prefix + 'a', "yard", {prefix + 'a', "", prefix}));
+  Check(false, 5);
+}
+
+TEST_F(DeferredDimensionJoinTest, LongProbeChainRetriesTheOrdinaryUniquenessCheck) {
+  CheckLongProbeChain(/*duplicate=*/false);
+}
+
+TEST_F(DeferredDimensionJoinTest, DuplicateBeyondProbeLimitUsesTheOriginalJoin) {
+  CheckLongProbeChain(/*duplicate=*/true);
 }
 
 TEST_F(DeferredDimensionJoinTest, StoppedLiveCandidateIsNotRetriedWithIndependentGroups) {
