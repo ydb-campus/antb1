@@ -2269,8 +2269,8 @@ with none of them beside it is a filter the run declined.
     row), `key_dropped` (the rows it rejected, which the scan's own `rows` no longer counts) and `key_pruned` (the
     parts ruled out whole, because the build published no key their key column spans — those parts are not read at
     all, so they contribute no time and no rows). These appear beside `N pushed predicates` where a scan has both:
-    it applies their conjunction, so `key_dropped` counts the rows the keys cleared and no others — the bit is tested
-    before it is touched, whichever of the two reaches a row first. `key_exact_filter` is 1 when the scan
+    it applies their conjunction, so `key_dropped` counts only rows still selected when the key filter
+    rejects them. `key_exact_filter` is 1 when the scan
     applies a later join's exact membership filter. `key_exact_dropped` counts rows it clears from the current
     selection. On large scans with the same probe and memory limits as the two-key fallback,
     a later inner join can supply an exact bitmap alongside the primary join filter on a different column.
@@ -2278,7 +2278,10 @@ with none of them beside it is a filter the run declined.
     than 65,536 indexed rows and at least eight slots per row. The bitmap uses at most 512 KiB.
     It leaves part pruning and existing small key lists unchanged. When fewer than one eighth
     of the rows remain selected in a batch of at least 64 rows, Bloom and exact bitmap
-    filters check only the selected rows.
+    filters check only the selected rows. For a NULL-free `INTEGER` or `BIGINT` batch with at least
+    1,024 rows and at least half the rows selected, Bloom samples adjacent keys. If at least half
+    the sampled pairs are equal, it hashes and checks each run of equal keys once. A possible
+    match preserves the existing selection for the entire run. A definite miss clears it.
   - of a scan with pushed predicates ([ADR 0020](adr/0020-filter-pushdown.md)): `cols_filter_only`, the columns
     read so that a predicate can be applied to them and that no batch carries, because nothing above the scan
     reads them; and `dict_pieces`, how many (column, piece) pairs had a VARCHAR predicate asked once per distinct

@@ -481,13 +481,30 @@ class KeyScanFilter final : public plan::ScanFilter {
           break;
       }
     }
-    // Both paths use the build's hash, including its treatment of NULLs.
+    // All Bloom paths use the build's hash, including its treatment of NULLs.
     const arrow::compute::ExecBatch keys({values.array}, values.rows);
-    if (const auto count = SparseCount(selected, offset, values.rows)) {
+    const auto count = SelectionCount(selected, offset, values.rows);
+    if (count && *count * 8 < values.rows) {
       if (*count == 0) {
         return SelectedGroupHashes(keys, {}, {});  // Still validate the key type.
       }
       return ApplySparse(keys, offset, selected);
+    }
+    // With fewer than half the rows selected, probing even fully masked runs
+    // can cost more than looking up just the survivors.
+    if (count && *count * 2 >= values.rows && values.rows >= 1024 &&
+        values.array->null_count() == 0) {
+      if (values.array->type_id() == arrow::Type::INT32) {
+        const auto* data = static_cast<const arrow::Int32Array&>(*values.array).raw_values();
+        if (RepeatedKeys(data, values.rows)) {
+          return ApplyRuns(keys, data, offset, selected, *count);
+        }
+      } else if (values.array->type_id() == arrow::Type::INT64) {
+        const auto* data = static_cast<const arrow::Int64Array&>(*values.array).raw_values();
+        if (RepeatedKeys(data, values.rows)) {
+          return ApplyRuns(keys, data, offset, selected, *count);
+        }
+      }
     }
     ARROW_ASSIGN_OR_RAISE(const std::vector<std::uint64_t> hashes, KeyHashes(keys));
     // How far ahead to warm the filter's cache lines. A probe row's read has no locality, so
@@ -525,15 +542,11 @@ class KeyScanFilter final : public plan::ScanFilter {
   }
 
  private:
-  // Walk only the survivors when a preceding filter left fewer than one row in eight.
-  // SelectedGroupHashes takes 32-bit batch-relative rows.
-  static std::optional<int64_t> SparseCount(const std::uint8_t* selected, int64_t offset,
-                                            int64_t rows) {
+  // SelectedGroupHashes takes 32-bit batch-relative rows. Skip counting tiny batches.
+  static std::optional<int64_t> SelectionCount(const std::uint8_t* selected, int64_t offset,
+                                               int64_t rows) {
     if (rows >= 64 && std::in_range<std::uint32_t>(rows)) {
-      const auto count = arrow::internal::CountSetBits(selected, offset, rows);
-      if (count * 8 < rows) {
-        return count;
-      }
+      return arrow::internal::CountSetBits(selected, offset, rows);
     }
     return std::nullopt;
   }
@@ -556,6 +569,72 @@ class KeyScanFilter final : public plan::ScanFilter {
     if (dropped_ != nullptr && dropped > 0) {
       dropped_->fetch_add(dropped, std::memory_order_relaxed);
     }
+  }
+
+  // Sample 64 adjacent pairs in each quarter of a batch of at least 1024 rows.
+  // Require enough repetition to at least halve the expected lookup count.
+  template <typename T>
+  static bool RepeatedKeys(const T* data, int64_t rows) {
+    constexpr int64_t kSamples = 4;
+    constexpr int64_t kPairs = 64;
+    int64_t equal = 0;
+    for (int64_t sample = 0; sample < kSamples; ++sample) {
+      const auto* start = data + (sample * (rows / kSamples));
+      for (int64_t i = 0; i < kPairs; ++i) {
+        equal += start[i] == start[i + 1] ? 1 : 0;
+      }
+    }
+    return equal * 2 >= kSamples * kPairs;
+  }
+
+  // Hash and probe once per run, even if an earlier predicate cleared its first row.
+  // A hit leaves the selection unchanged. Clear successive misses as one range.
+  template <typename T>
+  arrow::Status ApplyRuns(const arrow::compute::ExecBatch& keys, const T* data, int64_t offset,
+                          std::uint8_t* selected, int64_t before) const {
+    constexpr std::size_t kTile = 1024;
+    constexpr std::size_t kPrefetch = 64;
+    std::array<std::uint32_t, kTile + 1> starts;
+    std::array<std::uint64_t, kTile> hashes;
+    const auto rows = Narrow<std::uint32_t>(keys.length);
+    std::uint32_t first = 0;
+    std::uint32_t pending = 0;  // First row after the last hit, even across tiles.
+    while (first < rows) {
+      starts[0] = first;
+      std::size_t count = 1;
+      // Overwrite a tentative boundary on equal keys instead of branching per row.
+      auto end = first + 1;
+      for (; end < rows; ++end) {
+        starts[count] = end;
+        count += data[end] != data[end - 1] ? 1U : 0U;
+        if (count > kTile) {
+          count = kTile;
+          break;
+        }
+      }
+      starts[count] = end;
+      ARROW_RETURN_NOT_OK(SelectedGroupHashes(keys, std::span(starts).first(count),
+                                              std::span(hashes).first(count)));
+      for (std::size_t i = 0; i < count; ++i) {
+        if (i + kPrefetch < count) {
+          filter_->Prefetch(hashes[i + kPrefetch]);
+        }
+        if (filter_->MayContain(hashes[i])) {
+          if (pending < starts[i]) {
+            arrow::bit_util::ClearBitmap(selected, offset + pending, starts[i] - pending);
+          }
+          pending = starts[i + 1];
+        }
+      }
+      first = end;
+    }
+    if (pending < rows) {
+      arrow::bit_util::ClearBitmap(selected, offset + pending, rows - pending);
+    }
+    if (dropped_ != nullptr) {
+      RecordDrops(before - arrow::internal::CountSetBits(selected, offset, keys.length));
+    }
+    return arrow::Status::OK();
   }
 
   arrow::Status ApplySparse(const arrow::compute::ExecBatch& keys, int64_t offset,
@@ -609,7 +688,8 @@ class KeyScanFilter final : public plan::ScanFilter {
     // A large exact bitmap can cost a random load per row. Avoid those loads for
     // rows already rejected by a pushed predicate or a second join filter.
     if (filter_->has_exact_bitmap()) {
-      if (const auto count = SparseCount(selected, offset, array.length())) {
+      const auto count = SelectionCount(selected, offset, array.length());
+      if (count && *count * 8 < array.length()) {
         if (*count == 0) {
           return arrow::Status::OK();
         }
