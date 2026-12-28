@@ -45,7 +45,7 @@ jobs:
       # The gcc environment, activated for the later steps: the build below runs cmake directly, because CodeQL's
       # tracer does not follow processes through the static pixi binary (`pixi run codeql-build` locally).
       - if: matrix.build-mode == 'manual'
-        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           pixi-version: v0.81.0
           environments: gcc
@@ -54,7 +54,7 @@ jobs:
           cache: true
           cache-key: pixi-${{ hashFiles('pixi.lock') }}-
           cache-write: false
-      - uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
@@ -62,7 +62,7 @@ jobs:
       - name: Traced GCC build (the commands of pixi run codeql-build)
         if: matrix.build-mode == 'manual'
         run: cmake -E rm -rf build/codeql && cmake --workflow --preset codeql
-      - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:${{ matrix.language }}
           upload: never
@@ -72,7 +72,7 @@ jobs:
       # on compiled languages, so the results are filtered here before the upload.
       - name: Drop results in third-party code (tools/ci/filter_sarif.py)
         run: python3 tools/ci/filter_sarif.py sarif-results --exclude '.pixi/*' --exclude 'build/*'
-      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: sarif-results
           category: /language:${{ matrix.language }}

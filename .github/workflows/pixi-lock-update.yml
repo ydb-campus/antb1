@@ -28,7 +28,7 @@ jobs:
     steps:
       - id: app-token
         name: App token (contents and pull requests, this repository only)
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.BOT_CLIENT_ID }}
           private-key: ${{ secrets.BOT_PRIVATE_KEY }}
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # create-pull-request pushes with the App token itself
-      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa # v0.11.4
         with:
           pixi-version: v0.81.0
           run-install: false # only the pixi binary: `pixi update` re-solves without installing environments
@@ -63,7 +63,7 @@ jobs:
             echo "a maintainer reviews the diff, approves and squash-merges."
           } >>"$body"
       # Not `gh pr create`: the action signs the commit through the API and reuses, updates or closes one PR branch.
-      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.1 # zizmor: ignore[superfluous-actions]
+      - uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.1 # zizmor: ignore[superfluous-actions]
         with:
           token: ${{ steps.app-token.outputs.token }}
           branch: bot/pixi-lock-update
