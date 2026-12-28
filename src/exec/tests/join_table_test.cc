@@ -26,6 +26,7 @@
 #include <arrow/util/thread_pool.h>
 #include <gtest/gtest.h>
 
+#include "antb1/common/int128.h"
 #include "antb1/common/narrow.h"
 #include "antb1/exec/key_filter.h"
 #include "antb1/exec/memory_budget.h"
@@ -763,11 +764,123 @@ TEST_F(JoinTableTest, HashedBitmapRequiresOrdinaryEqualityAndABoundedSparseSpan)
   };
   check(kRows, kLow + (32 * kRows) - 1, false, false);  // Can use a direct index.
   check(kRows, kLow + (32 * kRows), false, true);
-  check(kRows, kLow + (64 * kRows), false, false);  // One bit too wide.
+  check(kRows, kLow + (64 * kRows), false, true);  // Above 64 slots, still under 4 MiB.
+  constexpr int64_t kSmallSpan = int64_t{4} * 1024 * 1024 * 8;
+  check(kRows, kLow + kSmallSpan - 1, false, true);
+  check(kRows, kLow + kSmallSpan, false, false);
+  // Above 4 MiB the original 64-slot limit still applies.
+  constexpr int64_t kLarge = (kSmallSpan / 64) + 1;
+  check(kLarge, kLow + (64 * kLarge) - 1, false, true);
+  check(kLarge, kLow + (64 * kLarge), false, false);
+  constexpr int64_t kFew = KeyFilter::kMaxPublishedKeys / 4;
+  check(kFew, kLow + (1024 * kFew) - 1, false, true);
+  check(kFew, kLow + (1024 * kFew), false, false);  // Too sparse even below 4 MiB.
   check(kRows, std::numeric_limits<int64_t>::max(), false, false);
   check(kRows, kLow + (40 * kRows), true, false);
   check(kRows, 40 * kRows, false, false, LogicalType::kDate);
-  check(kRows - 1, kLow + (40 * kRows), false, false);  // Still publishes the keys.
+  check(kRows - 1, kLow + (40 * kRows), false, true);  // Still publishes the keys.
+}
+
+TEST_F(JoinTableTest, SmallHashedBitmapKeepsPublishedKeysAndBudgetsBoth) {
+  constexpr int32_t kRows = 8192;
+  constexpr int32_t kBitmapBytes = kRows * 1024 / 8;
+  constexpr int32_t kLow = -32;
+  constexpr int32_t kHigh = kLow + (8 * kBitmapBytes) - 1;
+  BuildData data({LogicalType::kInteger});
+  data.Add(0, {Int32s(std::vector<std::optional<int32_t>>(kRows - 2, 0))})
+      .Add(1, {Int32s({kHigh, kLow, -1, std::nullopt})}, Bools({true, true, false, true}));
+  MemoryBudget budget(kGiB);
+  const auto spec = JoinBuildSpec::Make(data.schema(), data.keys()).ValueOrDie();
+  const auto parts = MakeParts(data, spec).ValueOrDie();
+  auto builder = JoinTableBuilder::Make(spec, 2, nullptr, 1, &budget).ValueOrDie();
+  ASSERT_TRUE(builder->Add(0, parts[0]).ok());
+  ASSERT_TRUE(builder->Add(1, parts[1]).ok());
+  ASSERT_TRUE(builder->Merged().ok());
+  const auto before = budget.bytes_allocated();
+  for (const bool tight : {false, true}) {
+    // At the tight limit only the bitmap itself would fit below half the budget.
+    MemoryReservation held;
+    held.Reset(&budget);
+    if (tight) {
+      ASSERT_TRUE(held.Resize((kGiB / 2) - before - kBitmapBytes).ok());
+    }
+    const auto filter = builder->MakeKeyFilter(kRows, true).ValueOrDie();
+    ASSERT_NE(filter, nullptr);
+    EXPECT_EQ(filter->keys(), kRows);
+    EXPECT_FALSE(filter->range_only());
+    EXPECT_EQ(filter->published_keys().size(), 3U);
+    EXPECT_FALSE(filter->MayHoldAKeyIn(kLow + 1, -1));
+    EXPECT_TRUE(filter->MayHoldAKeyIn(0, 0));
+    EXPECT_FALSE(budget.under_pressure());
+    ASSERT_EQ(filter->has_exact_bitmap(), !tight);
+    if (!tight) {
+      EXPECT_GT(filter->bytes(), kBitmapBytes);
+      EXPECT_TRUE(filter->ContainsExact(kLow));
+      EXPECT_TRUE(filter->ContainsExact(0));
+      EXPECT_TRUE(filter->ContainsExact(kHigh));
+      EXPECT_FALSE(filter->ContainsExact(-1));
+    }
+  }
+  EXPECT_EQ(budget.bytes_allocated(), before);
+}
+
+TEST_F(JoinTableTest, SmallHashedBitmapLeavesRoomForTheFinishedHashTable) {
+  constexpr int64_t kMiB = int64_t{1024} * 1024;
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys;
+  constexpr int64_t kSpan = 4 * kMiB * 8;
+  constexpr int64_t kFilterBytes = (4 * kMiB) + (kRows * sizeof(Int128));
+  std::vector<std::optional<int64_t>> keys;
+  keys.reserve(kRows);
+  for (int64_t row = 0; row < kRows; ++row) {
+    keys.emplace_back(row * (kSpan / kRows));
+  }
+  keys.back() = kSpan - 1;
+  BuildData data({LogicalType::kBigInt});
+  data.Add(0, {Int64s(keys)});
+  const auto spec = JoinBuildSpec::Make(data.schema(), data.keys()).ValueOrDie();
+  const auto check = [&](int64_t limit, bool hold_part, bool expect_bitmap) {
+    SCOPED_TRACE(limit);
+    SCOPED_TRACE(hold_part);
+    MemoryBudget budget(limit);
+    auto parts = MakeParts(data, spec, &budget).ValueOrDie();
+    auto builder = JoinTableBuilder::Make(spec, 1, nullptr, 1, &budget).ValueOrDie();
+    ASSERT_TRUE(builder->Add(0, parts.front()).ok());
+    ASSERT_TRUE(builder->Merged().ok());
+    if (!hold_part) {
+      parts.clear();
+    }
+    ASSERT_LE(budget.bytes_allocated() + kFilterBytes, limit / 2);
+    budget.ResetPeak();
+    const auto filter = builder->MakeKeyFilter(kRows, true).ValueOrDie();
+    ASSERT_NE(filter, nullptr);
+    ASSERT_EQ(filter->has_exact_bitmap(), expect_bitmap);
+    EXPECT_EQ(filter->published_keys().size(), keys.size());
+    EXPECT_FALSE(filter->MayHoldAKeyIn(1, (kSpan / kRows) - 1));
+    if (!expect_bitmap) {
+      EXPECT_LT(budget.max_memory(), 4 * kMiB);
+      EXPECT_GT(filter->bits_bytes(), 0);
+      const auto probe = Int64s({0, kSpan - 1});
+      const auto hashes = KeyHashes(arrow::compute::ExecBatch({probe}, 2)).ValueOrDie();
+      for (const auto hash : hashes) {
+        EXPECT_TRUE(filter->MayContain(hash));
+      }
+    } else {
+      EXPECT_EQ(filter->bytes(), kFilterBytes);
+      EXPECT_TRUE(filter->ContainsExact(kSpan - 1));
+    }
+    const auto table = builder->Finish().ValueOrDie();
+    EXPECT_EQ(table->layout(), JoinTable::Layout::kHashed);
+    EXPECT_FALSE(budget.under_pressure());
+    if (!expect_bitmap) {
+      EXPECT_GT(budget.bytes_allocated() - filter->bytes() + kFilterBytes, limit / 2);
+    }
+  };
+  // The bitmap and pruning keys fit until Finish adds row references and the hash index.
+  check(12 * kMiB, false, false);
+  // With 7.25 MiB available the bitmap fits only if Finish releases the 512 KiB of hashes.
+  constexpr int64_t kLimit = (14 * kMiB) + (kMiB / 2);
+  check(kLimit, true, false);
+  check(kLimit, false, true);
 }
 
 // Only the sparse half of the rule asks the budget (ADR 0026's C5a): an index of more than an

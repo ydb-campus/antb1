@@ -621,6 +621,14 @@ std::optional<int64_t> MetricOf(const ProfileNode& node, const std::string& name
   return std::nullopt;
 }
 
+int64_t SumMetric(const ProfileNode& node, const std::string& name) {
+  int64_t found = MetricOf(node, name).value_or(0);
+  for (const auto* child : node.children()) {
+    found += SumMetric(*child, name);
+  }
+  return found;
+}
+
 // ---- expressions ----
 
 plan::ExprPtr ColumnAt(int index, LogicalType type) {
@@ -7105,6 +7113,9 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
   // The outlier keeps the first build hashed and its span too wide for a bitmap.
   // The later build is direct, but too large to publish its individual keys.
   const auto lower = KeyTable("l", 1, 5, [](int64_t i) { return i == 4 ? 8'388'608 : i * 2; });
+  // The same matches with a bounded outlier. Retaining the key list for part pruning
+  // must not prevent this hashed bitmap from pairing with the later direct bitmap.
+  const auto small = KeyTable("l", 1, 5, [](int64_t i) { return i == 4 ? 4095 : i * 2; });
   const auto direct = KeyTable("l", 1, 4, [](int64_t i) { return i * 2; });
   constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
   constexpr int64_t kHigh = (kRows - 2) * 12;
@@ -7118,6 +7129,7 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
   enum class Case : std::uint8_t {
     kBoth,
     kTwoBitmaps,
+    kSmallList,
     kPushed,
     kSmallProbe,
     kRetry,
@@ -7127,8 +7139,8 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
     kDirect
   };
   using enum Case;
-  for (const Case which : {kBoth, kTwoBitmaps, kPushed, kSmallProbe, kRetry, kDisabled, kResidual,
-                           kSameKey, kDirect}) {
+  for (const Case which : {kBoth, kTwoBitmaps, kSmallList, kPushed, kSmallProbe, kRetry, kDisabled,
+                           kResidual, kSameKey, kDirect}) {
     SCOPED_TRACE(static_cast<int>(which));
     // Both parts overlap both builds. The bitmap rejects NULL and holes in the span,
     // the Bloom filter can reject ids 1 and 5, and both endpoints must survive.
@@ -7144,7 +7156,8 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
           .input = input,
           .predicates = {testing::Compare(id, plan::CompareOp::kGe, testing::BigInt(0))}});
     }
-    const auto& primary = which == kDirect ? direct : lower;
+    const auto& wide = which == kDirect ? direct : lower;
+    const auto& primary = which == kSmallList ? small : wide;
     auto inner = std::get<plan::JoinNode>(*JoinOf(
         input, ScanOf(which == kTwoBitmaps ? hashed : primary, "l"), {id}, {MixedColumn("l", 0)}));
     if (which == kDisabled) {
@@ -7182,10 +7195,14 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
     }
     EXPECT_EQ(MetricOf(*scan, "key_filter").value_or(0), which == kDisabled ? 0 : 1);
     // The override only clears the ordinary filter. Additional exact filters are independent.
-    const bool bitmap =
-        which == kBoth || which == kTwoBitmaps || which == kPushed || which == kDisabled;
-    EXPECT_EQ(hashed_used.load(), which == kTwoBitmaps);
-    EXPECT_EQ(HasChoiceIn(profile, "key_filter_build", "hashed_bitmap"), which == kTwoBitmaps);
+    const bool hashed_bitmap = which == kTwoBitmaps || which == kSmallList;
+    const bool bitmap = which == kBoth || hashed_bitmap || which == kPushed || which == kDisabled;
+    EXPECT_EQ(hashed_used.load(), hashed_bitmap);
+    EXPECT_EQ(HasChoiceIn(profile, "key_filter_build", "hashed_bitmap"), hashed_bitmap);
+    if (which == kSmallList) {
+      // Only the bits are reported, even though the key list is charged as well.
+      EXPECT_EQ(SumMetric(profile, "hashed_bitmap"), 512);
+    }
     EXPECT_EQ(MetricOf(*scan, "key_exact_filter").value_or(0), bitmap ? 1 : 0);
     const auto exact = MetricOf(*scan, "key_exact_dropped").value_or(0);
     const auto bloom = MetricOf(*scan, "key_dropped").value_or(0);
@@ -9379,14 +9396,6 @@ void CheckGroupedLeftJoinChain(arrow::internal::ThreadPool* pool) {
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_TRUE((*result)->Equals(**expected));
   EXPECT_EQ(MetricOf(left_build_profile, "parallel_probe_batches").value_or(0), 0);
-}
-
-int64_t SumMetric(const ProfileNode& node, const std::string& name) {
-  int64_t found = MetricOf(node, name).value_or(0);
-  for (const auto* child : node.children()) {
-    found += SumMetric(*child, name);
-  }
-  return found;
 }
 
 // Pre-gather qualification keeps the payload of the other join, including a matching negative

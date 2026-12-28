@@ -2440,11 +2440,14 @@ with none of them beside it is a filter the run declined.
     `hashed_bitmap_bytes` in JSON reports the size of an exact bitmap used in place of Bloom
     bits for the innermost hashed inner join. The scan tests membership by integer offset and
     still uses the build's bounds for part pruning. This requires an ordinary `INTEGER` or
-    `BIGINT` equality, at least 16,777,216 probe rows after part pruning and a build above
-    65,536 keys that passes the usual Bloom gates. The inclusive key span must exceed 32 and
-    be at most 64 slots per build row. The bitmap uses at most 96 MiB and must leave at least
-    half the query budget free. Wider spans and unsafe predicates keep the ordinary Bloom
-    path. If a run using this bitmap runs out of memory, the session first retries with
+    `BIGINT` equality, at least 16,777,216 probe rows after part pruning and a build that
+    passes the usual Bloom gates. The inclusive key span must exceed 32 slots per build
+    row. Bitmaps up to 4 MiB allow at most 1,024 slots per row. Larger bitmaps allow at
+    most 64 slots per row and use at most 96 MiB. Builds with up to 65,536 keys also keep
+    their sorted list for part pruning. The bitmap, any list and the estimated size of
+    the finished hash table must leave at least half the query budget free so the probe
+    can run in parallel. Wider spans, tight budgets and unsafe predicates keep the ordinary
+    Bloom path. If a run using this bitmap runs out of memory, the session first retries with
     Bloom in its place (`disable_hashed_bitmap`), keeping other choices such as range-only
     filters. A further memory failure can still trigger `disable_speculation`.
     `range_only_filter` counts builds that reused their key bounds for part pruning and skipped

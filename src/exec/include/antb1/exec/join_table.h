@@ -585,6 +585,9 @@ class JoinTableBuilder {
   JoinTableBuilder(std::shared_ptr<const JoinBuildSpec> spec, int64_t num_parts,
                    arrow::internal::Executor* executor, MemoryBudget* budget);
 
+  // Optional exact replacement for Bloom on a complete ordinary integer build.
+  [[nodiscard]] std::shared_ptr<KeyFilter> TryMakeJoinBitmap(int64_t rows) const;
+
   // Hands part `part` (the next in order) to the partitions.
   arrow::Status Release(int64_t part);
   // Lane `partition`: the part's rows there, its chunks numbered from `first_chunk`.

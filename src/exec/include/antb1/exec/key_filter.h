@@ -171,6 +171,8 @@ class KeyFilter {
 
   // A bounded integer span with every key represented in the bitmap.
   [[nodiscard]] bool has_exact_bitmap() const { return !exact_bits_.empty(); }
+  // Exclude the storage of the sorted keys when reporting a standalone bitmap.
+  [[nodiscard]] int64_t bits_bytes() const { return bits_bytes_; }
   [[nodiscard]] bool ContainsExact(int64_t key) const {
     const auto index = static_cast<std::uint64_t>(key) - exact_base_;
     return index / 64 < exact_bits_.size() &&
@@ -187,10 +189,6 @@ class KeyFilter {
   friend class JoinTableBuilder;
   KeyFilter();
   static int64_t BloomBytes(int64_t num_keys, const MemoryBudget* budget);
-  // An ordinary hashed build can replace its Bloom bits with exact bits over the
-  // merged integer bounds. The builder inserts every kept key before publication.
-  static std::shared_ptr<KeyFilter> TryMakeJoinBitmap(int64_t rows, int64_t low, int64_t high,
-                                                      MemoryBudget* budget);
   void AddExact(int64_t key) {
     const auto index = static_cast<std::uint64_t>(key) - exact_base_;
     exact_bits_[index / 64] |= std::uint64_t{1} << (index % 64);
