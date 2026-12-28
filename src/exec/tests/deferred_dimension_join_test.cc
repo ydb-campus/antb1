@@ -181,6 +181,24 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
     return Drain(*op, {.pool = arrow::default_memory_pool(), .batch_size = batch_size});
   }
 
+  static constexpr std::string_view kSignedReading =
+      "CASE WHEN CAST(f.reading AS BIGINT)=l.band-7 THEN -f.reading ELSE f.reading END";
+
+  static std::string BandSumQuery(std::string_view left, std::string_view right,
+                                  std::string_view argument = "f.reading*l.weight") {
+    const auto stream = [argument](std::string_view dimension, int band) {
+      return std::format(
+          "SELECT d.code,d.site,l.band,SUM({}) AS total FROM packets f "
+          "JOIN bands l ON f.channel=l.channel JOIN {} d ON f.slot=d.slot "
+          "WHERE l.band={} GROUP BY d.code,d.site,l.band",
+          argument, dimension, band);
+    };
+    return std::format(
+        "WITH a AS ({}), b AS ({}) SELECT a.code,a.total,b.total FROM a JOIN b "
+        "ON a.code=b.code ORDER BY a.code,a.total,b.total LIMIT 20",
+        stream(left, 7), stream(right, 9));
+  }
+
   static std::string TaggedQuery(std::string_view second_table) {
     return std::format(
         "WITH tagged AS (SELECT 'setup' AS phase, d.code, d.site, SUM(f.reading) AS total "
@@ -419,22 +437,9 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
        testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), {1., 2.})});
   const auto weights = std::make_shared<MemoryTable>(lookup, arrow::RecordBatchVector{bands}, true);
   ASSERT_TRUE(catalog_.Register("bands", weights).ok());
-  const auto query = [](std::string_view left, std::string_view right,
-                        std::string_view argument = "f.reading*l.weight") {
-    const auto stream = [argument](std::string_view dimension, int band) {
-      return std::format(
-          "SELECT d.code,d.site,l.band,SUM({}) AS total FROM packets f "
-          "JOIN bands l ON f.channel=l.channel JOIN {} d ON f.slot=d.slot "
-          "WHERE l.band={} GROUP BY d.code,d.site,l.band",
-          argument, dimension, band);
-    };
-    return std::format(
-        "WITH a AS ({}), b AS ({}) SELECT a.code,a.total,b.total FROM a JOIN b "
-        "ON a.code=b.code ORDER BY a.code,a.total,b.total LIMIT 20",
-        stream(left, 7), stream(right, 9));
-  };
   ProfileNode control;
-  const auto expected = Execute(query("sensors", "sensor_copy"), control, 2, {.disabled = true});
+  const auto expected =
+      Execute(BandSumQuery("sensors", "sensor_copy"), control, 2, {.disabled = true});
   ASSERT_TRUE(expected.ok()) << expected.status();
   ASSERT_EQ((*expected)->num_rows(), 3);
   EXPECT_EQ((*expected)->column(1)->null_count(), 1);
@@ -442,7 +447,7 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
   EXPECT_EQ(packets->scanned_parts().size(), 6U);
   auto before = packets->scanned_parts().size();
   ProfileNode candidate;
-  const auto actual = Execute(query("sensors", "sensors"), candidate);
+  const auto actual = Execute(BandSumQuery("sensors", "sensors"), candidate);
   ASSERT_TRUE(actual.ok()) << actual.status();
   ASSERT_TRUE((*actual)->Equals(**expected));
   const auto& totals = *(*actual)->column(1);
@@ -468,7 +473,7 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
   // Fit each part in one batch. Both readers select noncontiguous rows from
   // the same arrays, including a NULL input and terms that must cancel in order.
   ProfileNode mixed(true);
-  const auto wide = Execute(query("sensors", "sensors"), mixed, /*batch_size=*/32);
+  const auto wide = Execute(BandSumQuery("sensors", "sensors"), mixed, /*batch_size=*/32);
   ASSERT_TRUE(wide.ok()) << wide.status();
   EXPECT_TRUE((*wide)->Equals(**expected));
   EXPECT_EQ(MetricOf(mixed, "dimension_verified"), 1);
@@ -482,18 +487,20 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
   EXPECT_EQ(MetricSum(*selected, "grouped_lookup_rows"), 0);  // Also needs l.weight.
 
   // Only the grouping key is needed from the lookup. Evaluate the cast on matched rows.
-  constexpr std::string_view kSignedReading =
-      "CASE WHEN CAST(f.reading AS BIGINT)=l.band-7 THEN -f.reading ELSE f.reading END";
   ProfileNode independent;
-  const auto baseline =
-      Execute(query("sensors", "sensor_copy", kSignedReading), independent, 32, {.disabled = true});
+  const auto baseline = Execute(BandSumQuery("sensors", "sensor_copy", kSignedReading), independent,
+                                32, {.disabled = true});
   ASSERT_TRUE(baseline.ok()) << baseline.status();
   ASSERT_EQ((*baseline)->num_rows(), 3);
+  before = packets->scanned_parts().size();
   ProfileNode lookup_profile;
-  const auto computed = Execute(query("sensors", "sensors", kSignedReading), lookup_profile, 32);
+  const auto computed =
+      Execute(BandSumQuery("sensors", "sensors", kSignedReading), lookup_profile, 32);
   ASSERT_TRUE(computed.ok()) << computed.status();
   EXPECT_TRUE((*computed)->Equals(**baseline));
   EXPECT_EQ(MetricOf(lookup_profile, "dimension_verified"), 1);
+  EXPECT_EQ(MetricSum(lookup_profile, "shared_fallbacks"), 0);
+  EXPECT_EQ(packets->scanned_parts().size() - before, 3U);
   const auto* direct = FindSharedProducer(lookup_profile);
   ASSERT_NE(direct, nullptr);
   EXPECT_EQ(MetricSum(*direct, "grouped_lookup_rows"), 18);
@@ -501,7 +508,7 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
 
   before = packets->scanned_parts().size();
   ProfileNode ordinary;
-  const auto reference = Execute(query("duplicates", "duplicate_copy"), ordinary);
+  const auto reference = Execute(BandSumQuery("duplicates", "duplicate_copy"), ordinary);
   ASSERT_TRUE(reference.ok()) << reference.status();
   ASSERT_EQ((*reference)->num_rows(), 5);
   EXPECT_EQ(ordinary.name(), "SharedGroupPartitions");
@@ -513,7 +520,7 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
 
   before = packets->scanned_parts().size();
   ProfileNode fallback;
-  const auto retried = Execute(query("duplicates", "duplicates"), fallback);
+  const auto retried = Execute(BandSumQuery("duplicates", "duplicates"), fallback);
   ASSERT_TRUE(retried.ok()) << retried.status();
   EXPECT_TRUE((*retried)->Equals(**reference));
   EXPECT_EQ(fallback.name(), "DeferredDimensionJoin");
@@ -525,13 +532,52 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
 
   before = packets->scanned_parts().size();
   ProfileNode disabled;
-  const auto separate = Execute(query("duplicates", "duplicates"), disabled, 2, {.disabled = true});
+  const auto separate =
+      Execute(BandSumQuery("duplicates", "duplicates"), disabled, 2, {.disabled = true});
   ASSERT_TRUE(separate.ok()) << separate.status();
   EXPECT_TRUE((*separate)->Equals(**reference));
   EXPECT_EQ(MetricOf(disabled, "dimension_fallbacks"), 1);
   ASSERT_GE(disabled.children().size(), 2U);
   EXPECT_NE(disabled.children()[1]->name(), "SharedGroupPartitions");
   EXPECT_EQ(packets->scanned_parts().size() - before, 6U);
+}
+
+TEST_F(DeferredDimensionJoinTest, CompactsSparseIntegerMatchesBeforeComputingDoubleSums) {
+  const auto sensors = Sensors(2, "a", "yard");
+  sensors->set_claimed_rows(32);
+  ASSERT_TRUE(catalog_.Register("sensors", sensors).ok());
+  const auto schema =
+      arrow::schema({arrow::field("slot", arrow::int64()), arrow::field("channel", arrow::int32()),
+                     arrow::field("reading", arrow::float64())});
+  const auto batch = arrow::RecordBatch::Make(
+      schema, 8,
+      {Int64s({1, 1, 2, 4, 1, 1, 2, 4}), testing::Int32s({0, 1, 1, 1, 2, 1, 1, 1}),
+       testing::ArrayOf<arrow::DoubleBuilder, double>(
+           arrow::float64(), {3., 1e30, 1e30, 1e30, 2., 1e30, 1e30, 1e30})});
+  const auto packets = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true);
+  packets->set_claimed_rows(20'000'000);
+  ASSERT_TRUE(catalog_.Register("packets", packets).ok());
+  const auto lookup = arrow::schema(
+      {arrow::field("channel", arrow::int32()), arrow::field("band", arrow::int64())});
+  const auto bands = arrow::RecordBatch::Make(lookup, 2, {testing::Int32s({0, 2}), Int64s({7, 9})});
+  const auto lookup_table =
+      std::make_shared<MemoryTable>(lookup, arrow::RecordBatchVector{bands}, true);
+  ASSERT_TRUE(catalog_.Register("bands", lookup_table).ok());
+
+  // The six misses would overflow the cast. INTEGER join keys need the ordinary sparse gather.
+  ProfileNode profile;
+  const auto result = Execute(BandSumQuery("sensors", "sensors", kSignedReading), profile, 32);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_EQ((*result)->num_rows(), 1);
+  EXPECT_EQ((*result)->column(1)->GetScalar(0).ValueOrDie()->ToString(), "3");
+  EXPECT_EQ((*result)->column(2)->GetScalar(0).ValueOrDie()->ToString(), "-2");
+  EXPECT_EQ(MetricOf(profile, "dimension_verified"), 1);
+  EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 0);
+  const auto* producer = FindSharedProducer(profile);
+  ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(MetricSum(*producer, "window_rows"), 8);
+  EXPECT_EQ(MetricSum(*producer, "window_matched"), 2);
+  EXPECT_EQ(MetricSum(*producer, "grouped_lookup_rows"), 0);
 }
 
 TEST_F(DeferredDimensionJoinTest, DeclinesAWidenedLookupOnlyWhenItsRetainedKeysExceedTheCap) {

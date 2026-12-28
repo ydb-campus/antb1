@@ -3208,6 +3208,11 @@ std::optional<int> GroupedLookupField(const plan::GroupAggregateNode& group, Pro
   }
 
   if (compute != nullptr) {
+    // Only BIGINT can produce the grouping key in one pass. Otherwise keep the
+    // ordinary join's compact gather for sparse windows before the compute.
+    if (join->keys.front().right.type != plan::LogicalType::kBigInt) {
+      return reject("computed_lookup_key_type");
+    }
     // The lookup leaves typed NULLs in all other build slots. LiveGroupedComputeInput
     // includes every expression input, even when the aggregate reads only its result.
     if (live_input.empty() || std::ranges::any_of(live_input, [&](int column) {

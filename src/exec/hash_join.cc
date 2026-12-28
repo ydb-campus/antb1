@@ -2276,11 +2276,11 @@ arrow::Status HashJoinOperator::Pull() {
     }
   }
   // Direct lookups can produce a selection, grouped values or dense IDs in one pass.
-  if (direct_lookup_) {
+  if (direct_lookup_ || grouped_mode_ == GroupedLookupMode::kDirect) {
     if (in.data->column(probe_keys_.front())->length() != in.data->num_rows()) {
       return arrow::Status::Invalid("join probe key length differs from its batch");
     }
-  } else if (keep_ != Keep::kAll && grouped_mode_ != GroupedLookupMode::kDirect) {
+  } else if (keep_ != Keep::kAll) {
     ARROW_RETURN_NOT_OK(FindMatches(in, keys_, matches_, memory_));
   }
   // Find gives unselected rows empty ranges. Duplicates of unprobed keys never reach this check.
@@ -3000,6 +3000,20 @@ HashJoinOperator::GroupedLookupMode HashJoinOperator::ChooseGroupedLookup() cons
              : choose("window", GroupedLookupMode::kWindow);
 }
 
+namespace {
+
+// Arrow 26's AllocateEmptyBitmap converts unique_ptr to shared_ptr inside a noexcept
+// Result constructor. Allocate the control block here so a heap failure can reach the retry.
+arrow::Result<std::shared_ptr<arrow::Buffer>> GroupedLookupMask(int64_t rows,
+                                                                arrow::MemoryPool* pool) {
+  ARROW_ASSIGN_OR_RAISE(auto mask,
+                        arrow::AllocateBuffer(arrow::bit_util::BytesForBits(rows), pool));
+  std::fill_n(mask->mutable_data(), mask->size(), std::uint8_t{0});
+  return std::shared_ptr<arrow::Buffer>(std::move(mask));
+}
+
+}  // namespace
+
 arrow::Result<std::optional<Batch>> HashJoinOperator::NextGroupedValues() {
   const auto range = NextRange(batch_size_);
   if (!range) {
@@ -3012,10 +3026,11 @@ arrow::Result<std::optional<Batch>> HashJoinOperator::NextGroupedValues() {
   }
   ANTB1_CHECK(grouped_lookup_.has_value());
   const auto field = *grouped_lookup_;
-  const auto key = batch_.data->column(probe_keys_.front())->Slice(begin, rows);
+  ARROW_ASSIGN_OR_RAISE(auto key,
+                        SliceColumn(*batch_.data->column(probe_keys_.front()), begin, rows));
   ARROW_ASSIGN_OR_RAISE(auto values,
                         arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), ctx_.pool));
-  ARROW_ASSIGN_OR_RAISE(auto mask, arrow::AllocateEmptyBitmap(rows, ctx_.pool));
+  ARROW_ASSIGN_OR_RAISE(auto mask, GroupedLookupMask(rows, ctx_.pool));
   int64_t matched = 0;
   {
     const ProfileTimer find(profile(), "grouped_lookup_find");
@@ -3042,7 +3057,7 @@ arrow::Result<Batch> HashJoinOperator::GroupedWindow(int field, int64_t begin,
   const auto rows = Narrow<int64_t>(matches.size());
   ARROW_ASSIGN_OR_RAISE(auto value_buf,
                         arrow::AllocateBuffer(rows * Narrow<int64_t>(sizeof(int64_t)), ctx_.pool));
-  ARROW_ASSIGN_OR_RAISE(auto mask, arrow::AllocateEmptyBitmap(rows, ctx_.pool));
+  ARROW_ASSIGN_OR_RAISE(auto mask, GroupedLookupMask(rows, ctx_.pool));
   auto* values = value_buf->mutable_data_as<int64_t>();
   for (std::size_t i = 0; i < matches.size(); ++i) {
     const auto& match = matches[i];
@@ -3065,7 +3080,7 @@ arrow::Result<Batch> HashJoinOperator::AssembleGroupedValues(
   if (profile() != nullptr) {
     profile()->Add("grouped_lookup_rows", MetricUnit::kCount, matched);
   }
-  const auto probe = batch_.data->Slice(begin, rows);
+  ARROW_ASSIGN_OR_RAISE(auto probe, SliceBatch(batch_.data, begin, rows));
   return Batch{
       .data = Assemble(probe->columns(), build, rows),
       .selection = matched == rows ? nullptr : std::make_shared<arrow::BooleanArray>(rows, mask)};

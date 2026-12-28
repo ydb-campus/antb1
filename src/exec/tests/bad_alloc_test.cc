@@ -1218,6 +1218,56 @@ TEST_F(JoinTableBadAllocTest, AOneRowPrepareThatRunsOutOfMemoryHoldsNothing) {
   });
 }
 
+// The first window prepares the lookup and its placeholders. The second slices both the
+// BIGINT lookup key and the original probe batch at a nonzero offset, keeping one miss.
+TEST_F(JoinTableBadAllocTest, GroupedLookupSlicesSurviveEveryHeapFailure) {
+  const auto lookup =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("band", arrow::int64())});
+  const auto spec = JoinBuildSpec::Make(lookup, {testing::Column(0, "k", LogicalType::kBigInt)});
+  ASSERT_TRUE(spec.ok()) << spec.status();
+  const auto bands = arrow::RecordBatch::Make(lookup, 2, {Int64s({0, 2}), Int64s({7, 9})});
+  auto build =
+      std::make_shared<JoinBuild>(*spec,
+                                  std::make_unique<testing::ScriptedSource>(
+                                      lookup, std::vector<Batch>{{.data = bands, .selection = {}}}),
+                                  nullptr, plan::JoinKind::kInner);
+  const auto probe = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto keys = arrow::RecordBatch::Make(probe, 4, {Int64s({0, 0, 1, 2})});
+  auto source = std::make_unique<testing::ScriptedSource>(
+      probe, std::vector<Batch>{{.data = keys, .selection = {}}});
+  MemoryBudget budget(std::nullopt);
+  ExecContext ctx{.pool = &budget, .batch_size = 2, .budget = &budget};
+  auto join = HashJoinOperator::Make(std::move(source), std::move(build), {0},
+                                     plan::BuildSide::kRight, {}, /*prepares=*/true);
+  ASSERT_TRUE(join.ok()) << join.status();
+  (*join)->UseGroupedLookup(1);
+  Sweep([&](std::int64_t skip) {
+    EXPECT_TRUE((*join)->Open(ctx).ok());
+    EXPECT_TRUE((*join)->Next().ok());
+    bool fired = false;
+    {
+      const auto window = [&] {
+        const FailAllocations fail(skip);
+        auto result = KeyTableNoBadAlloc([&] { return (*join)->Next(); });
+        fired = fail.failed() > 0;
+        return result;
+      }();
+      if (fired) {
+        EXPECT_TRUE(window.status().IsOutOfMemory()) << window.status();
+      } else if (window.ok() && !window->end()) {
+        EXPECT_TRUE(window->selection && window->selection->Equals(*testing::Bools({false, true})));
+        EXPECT_TRUE(window->data->column(0)->Equals(*Int64s({1, 2})));
+        EXPECT_TRUE(window->data->column(2)->RangeEquals(1, 2, 0, *Int64s({9})));
+      } else {
+        ADD_FAILURE() << "missing second lookup window: " << window.status();
+      }
+    }
+    EXPECT_TRUE((*join)->Close().ok());
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+    return fired;
+  });
+}
+
 // ---- a GROUP BY's key table ----
 
 class KeyTableBadAllocTest : public testing::ExecTest {};
