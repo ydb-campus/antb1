@@ -128,27 +128,6 @@ std::shared_ptr<KeyFilter> KeyFilter::AllocateBitmap(int64_t low, int64_t span,
   return filter;
 }
 
-std::shared_ptr<KeyFilter> KeyFilter::TryMakeJoinBitmap(int64_t rows, int64_t low, int64_t high,
-                                                        MemoryBudget* budget) {
-  // Keep the Bloom publication gates and bound both the absolute working set and
-  // the cost of outliers. At 64 bits per row we spend at most 4x the Bloom target.
-  constexpr int64_t kMaxSpan = int64_t{96} * 1024 * 1024 * 8;
-  const Int128 span = Int128{high} - low + 1;
-  if (span > kMaxSpan || span > Int128{64} * rows || BloomBytes(rows, budget) == 0) {
-    return nullptr;
-  }
-  try {
-    auto filter = AllocateBitmap(low, static_cast<int64_t>(span), budget);
-    if (filter) {
-      filter->keys_ = rows;
-      filter->PublishKeys({}, low, high);
-    }
-    return filter;
-  } catch (const std::bad_alloc&) {
-    return nullptr;
-  }
-}
-
 std::shared_ptr<const KeyFilter> KeyFilter::TryMakeOffsetBitmap(
     int64_t low, std::span<const std::uint32_t> offsets, MemoryBudget* budget) {
   // The last offset counts all indexed rows. Even with duplicates it bounds the number

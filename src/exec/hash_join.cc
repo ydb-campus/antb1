@@ -579,7 +579,7 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
           profile_->Add("range_only_filter", MetricUnit::kCount, 1);
         }
         if (bitmap) {
-          profile_->Add("hashed_bitmap", MetricUnit::kBytes, key_filter->bytes());
+          profile_->Add("hashed_bitmap", MetricUnit::kBytes, key_filter->bits_bytes());
         }
         const std::string_view reason = bitmap ? "hashed_bitmap" : "bloom";
         TraceChoice(profile_, "runtime", "key_filter_build", plan::TraceOutcome::kApplied,

@@ -2721,13 +2721,13 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     if (add_exact) {
       exact.push_back({.keys = filter, .column = key->column});
     }
-    // A later direct build can shrink the selection before an earlier hashed lookup.
-    // Keep the published key list and the small IN-list path independent of this bitmap.
+    // PrepareBuilds pairs this bitmap only with the innermost hashed build.
+    // Its row filter may have both a bitmap and a published key list.
     const auto& candidate = key->build->component_filter();
-    const bool add_direct =
-        candidate && candidate->bitmap && !prune_only && row_filter &&
-        row_filter->column != key->column &&
-        (!row_filter->filter->has_exact_bitmap() || !row_filter->filter->has_exact_keys());
+    const bool add_direct = candidate && candidate->bitmap && !prune_only && row_filter &&
+                            row_filter->column != key->column &&
+                            (!row_filter->filter->has_exact_bitmap() ||
+                             row_filter->filter == builds->builds.back()->key_filter());
     if (add_direct) {
       direct = &*candidate;
     }

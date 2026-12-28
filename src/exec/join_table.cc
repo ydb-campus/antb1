@@ -2004,6 +2004,58 @@ bool CanPublishKeyFilter(const std::shared_ptr<const JoinBuildSpec>& spec) {
           spec->keys().front().type == plan::LogicalType::kDate);
 }
 
+std::shared_ptr<KeyFilter> JoinTableBuilder::TryMakeJoinBitmap(int64_t rows) const {
+  // Outside even the sparse direct layout, the table is guaranteed to be hashed.
+  // A small bitmap can stay cache-resident even for a sparse key domain. Bound
+  // outliers relative to the build and retain the original limit for larger bitmaps.
+  constexpr int64_t kSmallSpan = int64_t{4} * 1024 * 1024 * 8;
+  constexpr int64_t kMaxSpan = int64_t{96} * 1024 * 1024 * 8;
+  const auto& key = spec_->keys().front();
+  const Int128 span = Int128{max_key_} - min_key_ + 1;
+  const int64_t slots_per_row = span <= kSmallSpan ? 1024 : 64;
+  if ((key.type != plan::LogicalType::kInteger && key.type != plan::LogicalType::kBigInt) ||
+      span <= Int128{kSparseDirectSlotsPerRow} * rows || span > kMaxSpan ||
+      span > Int128{slots_per_row} * rows || KeyFilter::BloomBytes(rows, budget_) == 0) {
+    return nullptr;
+  }
+  try {
+    auto bitmap = KeyFilter::AllocateBitmap(min_key_, static_cast<int64_t>(span), budget_);
+    if (!bitmap) {
+      return nullptr;
+    }
+    // Preserve the sorted list used to prune gaps between keys. Count it against
+    // the same half-budget limit as the bitmap, before reserving any vector space.
+    const bool publish_keys = rows <= KeyFilter::kMaxPublishedKeys;
+    std::vector<Int128> published;
+    if (publish_keys) {
+      if (!bitmap->ReserveKeys(rows) || (budget_ != nullptr && budget_->under_pressure())) {
+        return nullptr;
+      }
+      published.reserve(Narrow<std::size_t>(rows));
+    }
+    // Release combined the bounds over these same non-NULL pieces.
+    for (const auto& part : parts_) {
+      for (const auto& piece : part->pieces_) {
+        const auto& values = *piece.rows->column_data(key.index);
+        VisitDirectType(key.type, [&]<class T>(T /*type*/) {
+          const std::span<const T> keys(values.GetValues<T>(1), Narrow<std::size_t>(values.length));
+          for (const auto value : keys) {
+            bitmap->AddExact(value);
+          }
+          if (publish_keys) {
+            published.insert(published.end(), keys.begin(), keys.end());
+          }
+        });
+      }
+    }
+    bitmap->keys_ = rows;
+    bitmap->PublishKeys(std::move(published), min_key_, max_key_);
+    return bitmap;
+  } catch (const std::bad_alloc&) {
+    return nullptr;  // Release both reservations and let the caller try Bloom.
+  }
+}
+
 arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter(
     std::optional<int64_t> max_bloom_rows, bool allow_bitmap) const {
   if (!CanPublishKeyFilter(spec_)) {
@@ -2013,32 +2065,14 @@ arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter(
   // candidate, even if a sparse domain ultimately requires a hashed table. Below
   // the publication limit the exact key list can prune gaps within that range.
   const auto& key = spec_->keys().front();
-  if (max_bloom_rows && next_part_ == num_parts_ && failed_.ok() &&
-      std::cmp_greater(num_rows_, KeyFilter::kMaxPublishedKeys) && spec_->direct_candidate() &&
-      !spec_->any_null_equal()) {
+  if (max_bloom_rows && next_part_ == num_parts_ && failed_.ok() && num_rows_ > 0 &&
+      spec_->direct_candidate() && !spec_->any_null_equal()) {
     const auto rows = Narrow<int64_t>(num_rows_);
-    if (rows > *max_bloom_rows) {
+    if (rows > KeyFilter::kMaxPublishedKeys && rows > *max_bloom_rows) {
       return KeyFilter::Make(rows, budget_, std::pair{min_key_, max_key_});
     }
-    // Outside even the sparse direct layout, the table is guaranteed to be hashed.
-    // Release combined the bounds over these same non-NULL pieces, so one walk fills
-    // the bitmap. A refused reservation leaves the ordinary Bloom path untouched.
-    if (allow_bitmap &&
-        (key.type == plan::LogicalType::kInteger || key.type == plan::LogicalType::kBigInt) &&
-        Int128{max_key_} - min_key_ >= Int128{kSparseDirectSlotsPerRow} * num_rows_) {
-      if (auto bitmap = KeyFilter::TryMakeJoinBitmap(rows, min_key_, max_key_, budget_)) {
-        for (const auto& part : parts_) {
-          for (const auto& piece : part->pieces_) {
-            const auto& values = *piece.rows->column_data(key.index);
-            VisitDirectType(key.type, [&]<class T>(T /*type*/) {
-              const std::span<const T> keys(values.GetValues<T>(1),
-                                            Narrow<std::size_t>(values.length));
-              for (const auto value : keys) {
-                bitmap->AddExact(value);
-              }
-            });
-          }
-        }
+    if (allow_bitmap && rows <= *max_bloom_rows) {
+      if (auto bitmap = TryMakeJoinBitmap(rows)) {
         return bitmap;
       }
     }
