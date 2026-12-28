@@ -814,6 +814,19 @@ TEST_F(HashJoinTest, ALeftBuildReusesOnlyOrdinaryIntegerEqualityKeys) {
   }
 }
 
+TEST_F(HashJoinTest, GroupedLookupRejectsAShortProbeKeyBeforeSlicing) {
+  auto probe = SourceOf(Int64Schema({"id", "key"}), {Int64s({0, 1}), Int64s({1})});
+  auto build =
+      DrainedBuild(SourceOf(Int64Schema({"key", "band"}), {Int64s({1, 2}), Int64s({7, 9})}), {0});
+  auto join = MakeJoin(std::move(probe), std::move(build), {1}, /*prepares=*/true);
+  ASSERT_NE(join, nullptr);
+  join->UseGroupedLookup(1);
+  auto ctx = ContextOf(nullptr);
+  ASSERT_TRUE(join->Open(ctx).ok());
+  EXPECT_TRUE(join->Next().status().IsInvalid());
+  EXPECT_TRUE(join->Close().ok());
+}
+
 TEST_F(HashJoinTest, AProbeMaskCountsIncomingHolesAndCompactsSparseWindows) {
   // Skip the first key. Four-row windows then have four, two, one and zero matches
   // before the short final window. The selection alone makes the third window sparse.
