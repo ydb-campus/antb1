@@ -7014,7 +7014,7 @@ TEST_F(HashJoinTest, HashedBitmapRetryMustKeepTheOtherBuildsRangeOnlyFilter) {
     const auto result = RunUnion(chain, 1, {later, primary}, ContextOf(nullptr, 4096, &baseline));
     ASSERT_TRUE(result.ok()) << result.status();
   }
-  const int64_t limit = baseline.max_memory() + (128 * 1024);
+  const int64_t limit = baseline.max_memory() + (int64_t{128} * 1024);
   enum class Attempt : std::uint8_t { kInitial, kWithoutBitmap, kConservative };
   for (const auto attempt : {Attempt::kInitial, Attempt::kWithoutBitmap, Attempt::kConservative}) {
     SCOPED_TRACE(static_cast<int>(attempt));
