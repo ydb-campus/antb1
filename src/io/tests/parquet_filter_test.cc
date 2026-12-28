@@ -70,16 +70,12 @@ class TestFilter final : public plan::ScanFilter {
       return arrow::Status::Invalid("the filter failed");
     }
     if (values.array == nullptr) {
-      // A string column: did the scan offer the chunk's dictionary (ADR 0020)? Recorded so a case
-      // can say which path it exercised, and checked here against the views, which are filled
-      // either way -- a dictionary whose indices disagreed with them would answer differently in
-      // the engine and identically in this double.
+      // Record which shape the scan offered (ADR 0020). When the piece has both views and
+      // dictionary indices, check that they agree.
       const bool views = std::cmp_equal(values.strings.size(), values.rows);
       if (!views) {
-        // The second shape plan::ScanValues allows: a dictionary and one index a row, and no views
-        // at all, which is how a column no batch carries is read. Admissible only where a
-        // dictionary can answer the predicate, so this double holds the engine's filter to the
-        // same bargain rather than quietly coping.
+        // A nonempty dictionary no larger than the piece can answer the predicate. Even when
+        // the batch returns this column, the scan can look up just the surviving values.
         saw_dictionary_only_ = true;
         EXPECT_FALSE(values.dictionary.empty()) << "no views and no dictionary is no values";
         EXPECT_LE(values.dictionary.size(), static_cast<std::size_t>(values.rows))
@@ -120,8 +116,7 @@ class TestFilter final : public plan::ScanFilter {
   void Fail() { fail_ = true; }
   [[nodiscard]] bool saw_dictionary() const { return saw_dictionary_; }
   [[nodiscard]] bool saw_views() const { return saw_views_; }
-  // A piece that arrived with a dictionary and no views at all: what a column read only so that a
-  // predicate can be applied to it looks like.
+  // At least one piece arrived with a dictionary and indices alone.
   [[nodiscard]] bool saw_dictionary_only() const { return saw_dictionary_only_; }
 
   static Value ValueOf(const arrow::Array& array, int64_t i) {
@@ -585,7 +580,7 @@ TEST_P(ParquetFilterTest, TracesDictionaryAndPredicateFirstBatches) {
 TEST_P(ParquetFilterTest, AStringColumnTakesTheDictionaryReadWhenArrowGrantsIt) {
   const auto table = Open(Write(GetParam()));
   const std::vector<int> fields = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-  // Column 4 of the scan is the VARCHAR one the string cases read.
+  // Column 6 of the scan is the VARCHAR one the string cases read.
   const std::vector<Case> cases = Cases();  // held: find_if over a temporary dangles
   const auto found =
       std::ranges::find_if(cases, [](const Case& c) { return c.name == "string_contains"; });
@@ -601,6 +596,7 @@ TEST_P(ParquetFilterTest, AStringColumnTakesTheDictionaryReadWhenArrowGrantsIt) 
     EXPECT_TRUE(filter->saw_dictionary())
         << "a fully dictionary-encoded chunk was read as values, so the predicate is being asked "
            "once a row rather than once a distinct value";
+    EXPECT_TRUE(filter->saw_dictionary_only());
     EXPECT_FALSE(filter->saw_views());
   } else {
     EXPECT_FALSE(filter->saw_dictionary())
@@ -631,7 +627,31 @@ INSTANTIATE_TEST_SUITE_P(Encodings, ParquetFilterTest,
                          ::testing::Values(Encoding::kDictionary, Encoding::kPlain,
                                            Encoding::kDictionaryFallback));
 
-class DictionaryPayloadTest : public ParquetFilterTest {};
+TEST(FilteredScanSelectionTest, CopiesContiguousMatchesAsOneRun) {
+  const std::vector<int64_t> contiguous{23, 24, 25, 26};
+  const std::vector<int64_t> scattered{23, 24, 26, 27};
+  EXPECT_FALSE(ShouldGatherRows(contiguous, 4));
+  EXPECT_TRUE(ShouldGatherRows(scattered, 4));
+  EXPECT_FALSE(ShouldGatherRows(scattered, 3));  // a later filter rejected a row
+  EXPECT_TRUE(ShouldGatherRows(std::vector<int64_t>{23}, 1));
+  EXPECT_FALSE(ShouldGatherRows({}, 0));
+}
+
+class DictionaryPayloadTest : public ParquetFilterTest {
+ protected:
+  static void WriteSmallPages(const arrow::Table& source, const std::string& path) {
+    auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    const auto props = parquet::WriterProperties::Builder()
+                           .version(parquet::ParquetVersion::PARQUET_1_0)
+                           ->data_pagesize(64)
+                           ->write_batch_size(37)
+                           ->build();
+    ASSERT_TRUE(parquet::arrow::WriteTable(source, arrow::default_memory_pool(), out,
+                                           source.num_rows(), props)
+                    .ok());
+    ASSERT_TRUE(out->Close().ok());
+  }
+};
 
 TEST_F(DictionaryPayloadTest, SelectsSingleBytesAcrossPagesAndFallsBackForNullsAndOtherWidths) {
   arrow::Int32Builder key;
@@ -656,15 +676,7 @@ TEST_F(DictionaryPayloadTest, SelectsSingleBytesAcrossPagesAndFallsBackForNullsA
                          {key.Finish().ValueOrDie(), bytes.Finish().ValueOrDie(),
                           nullable.Finish().ValueOrDie(), mixed.Finish().ValueOrDie()});
   const auto path = (dir_ / "bytes.parquet").string();
-  auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
-  const auto props = parquet::WriterProperties::Builder()
-                         .version(parquet::ParquetVersion::PARQUET_1_0)
-                         ->data_pagesize(64)
-                         ->write_batch_size(37)
-                         ->build();
-  ASSERT_TRUE(
-      parquet::arrow::WriteTable(*source, arrow::default_memory_pool(), out, kRows, props).ok());
-  ASSERT_TRUE(out->Close().ok());
+  ASSERT_NO_FATAL_FAILURE(WriteSmallPages(*source, path));
   const auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
   for (const int leaf : {1, 2, 3}) {
     ASSERT_TRUE(EveryDataPageIsDictionary(*metadata->RowGroup(0)->ColumnChunk(leaf)));
@@ -683,6 +695,84 @@ TEST_F(DictionaryPayloadTest, SelectsSingleBytesAcrossPagesAndFallsBackForNullsA
     const auto got = Drain(*reader, batch);
     ASSERT_TRUE(got->ValidateFull().ok());
     EXPECT_TRUE(got->Equals(*expected)) << "batch " << batch;
+  }
+}
+
+TEST_F(DictionaryPayloadTest, RejectsInvalidDictionaryIndexBeforeFiltering) {
+  arrow::BinaryBuilder tag;
+  ASSERT_TRUE(tag.AppendValues({"a", "b", "c", "a", "a", "b", "c", "a"}).ok());
+  const auto source =
+      arrow::Table::Make(arrow::schema({arrow::field("tag", arrow::binary(), /*nullable=*/false)}),
+                         {tag.Finish().ValueOrDie()});
+  const auto path = (dir_ / "bad_index.parquet").string();
+  ASSERT_NO_FATAL_FAILURE(WriteSmallPages(*source, path));
+  {
+    // Eight values in one bit-packed group. The last byte contains four two-bit indices.
+    // Set them to 3, just past the three dictionary entries, leaving the page header intact.
+    const auto metadata = parquet::ParquetFileReader::OpenFile(path)->metadata();
+    const auto group = metadata->RowGroup(0);
+    const auto chunk = group->ColumnChunk(0);
+    ASSERT_TRUE(EveryDataPageIsDictionary(*chunk));
+    ASSERT_EQ(chunk->compression(), parquet::Compression::UNCOMPRESSED);
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(chunk->dictionary_page_offset() + chunk->total_compressed_size() - 1);
+    file.put('\xFF');
+    file.close();
+    ASSERT_TRUE(file.good());
+  }
+  const auto table = ParquetTable::Open({path}).ValueOrDie();
+  auto filter = std::make_shared<TestFilter>(
+      std::vector<int>{0}, std::vector<Predicate>{[](const Value&) { return true; }});
+  filter->Fail();  // If the invalid index reaches the predicate, it returns Invalid instead.
+  auto reader = table->ScanPart(0, {0}, 8, arrow::default_memory_pool(), filter).ValueOrDie();
+  std::shared_ptr<arrow::RecordBatch> batch;
+  const auto status = reader->ReadNext(&batch);
+  EXPECT_TRUE(status.IsIOError()) << status;
+}
+
+TEST_F(DictionaryPayloadTest, ReturnsSparseDictionaryMatchesAcrossPagesAndLaterPredicates) {
+  arrow::Date32Builder day;
+  arrow::BinaryBuilder tag;
+  arrow::Int64Builder id;
+  for (int32_t row = 0; row < kRows; ++row) {
+    ASSERT_TRUE(day.Append(19000 + row).ok());  // optional, all present
+    ASSERT_TRUE(id.Append(10000000000LL + row).ok());
+    const std::string text = row % 67 == 0 ? "" : "tag-" + std::to_string(row % 29);
+    ASSERT_TRUE((row == 1501 ? tag.AppendNull() : tag.Append(text)).ok());
+  }
+  const auto source = arrow::Table::Make(
+      arrow::schema({arrow::field("day", arrow::date32()), arrow::field("tag", arrow::binary()),
+                     arrow::field("id", arrow::int64(), /*nullable=*/false)}),
+      {day.Finish().ValueOrDie(), tag.Finish().ValueOrDie(), id.Finish().ValueOrDie()});
+  const auto path = (dir_ / "tags.parquet").string();
+  ASSERT_NO_FATAL_FAILURE(WriteSmallPages(*source, path));
+  const auto table = ParquetTable::Open({path}).ValueOrDie();
+  const auto numbered = WithPositions(*source);
+  const auto odd = [](const Value& v) { return v.integer % 2 == 1; };
+  const auto match = [](const Value& v) { return v.null || v.text.empty() || v.text == "tag-3"; };
+  const auto range = [](const Value& v) { return v.integer >= 19400 && v.integer < 19520; };
+  // With the string predicate last, its survivors also select the fixed-width columns.
+  // With it first, the later predicate removes some of those rows, including on later pages.
+  const std::vector<Case> cases = {
+      {.name = "contiguous",
+       .columns = {0, 1},
+       .predicates = {range, [](const Value&) { return true; }}},
+      {.name = "day_then_tag", .columns = {0, 1}, .predicates = {odd, match}},
+      {.name = "id_then_tag", .columns = {2, 1}, .predicates = {odd, match}},
+      {.name = "tag_then_day", .columns = {1, 0}, .predicates = {match, odd}}};
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto expected = Expected(*numbered, c.columns, c.predicates);
+    for (const int64_t batch : {int64_t{1009}, kRows}) {
+      auto filter = std::make_shared<TestFilter>(c.columns, c.predicates);
+      auto reader = table->ScanPart(0, {0, 1, 2}, batch, arrow::default_memory_pool(), filter,
+                                    /*positions=*/true);
+      ASSERT_TRUE(reader.ok()) << reader.status();
+      const auto got = Drain(**reader, batch);
+      EXPECT_TRUE(filter->saw_dictionary_only());
+      ASSERT_TRUE(got->ValidateFull().ok());
+      EXPECT_TRUE(got->Equals(*expected)) << "batch " << batch;
+    }
   }
 }
 

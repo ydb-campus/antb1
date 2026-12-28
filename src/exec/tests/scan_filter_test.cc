@@ -714,10 +714,50 @@ TEST_F(ScanFilterTest, RejectsMalformedPredicatesAndValues) {
   EXPECT_EQ(selected, 0xff) << "a failed call clears nothing";
 }
 
+TEST_F(ScanFilterTest, DictionaryPreservesNeighborsForEmptySparseAndDenseSelections) {
+  const auto filter = MakeScanFilter({In(S(), {Text("red"), Text("blue")}, false)},
+                                     *Batch()->schema(), arrow::default_memory_pool());
+  ASSERT_TRUE(filter.ok()) << filter.status();
+  const std::array<std::string_view, 5> dictionary = {"red", "green", "blue", "", "pink"};
+  for (const int64_t rows : {7, 64, 67, 269}) {
+    for (const int64_t offset : {0, 5, 11}) {
+      for (const bool nullable : {false, true}) {
+        std::vector<std::int32_t> indices(Narrow<std::size_t>(rows));
+        std::vector<std::uint8_t> validity(Narrow<std::size_t>(arrow::bit_util::BytesForBits(rows)),
+                                           0);
+        const plan::ScanValues values{.array = nullptr,
+                                      .strings = {},
+                                      .validity = nullable ? validity.data() : nullptr,
+                                      .rows = rows,
+                                      .dictionary = dictionary,
+                                      .indices = indices};
+        for (const int stride : {0, 1, 7}) {
+          // All bits surrounding the piece must survive, even within a shared byte.
+          const auto bytes = Narrow<std::size_t>(arrow::bit_util::BytesForBits(offset + rows));
+          std::vector<std::uint8_t> selected(bytes, 0xff);
+          auto expected = selected;
+          for (int64_t row = 0; row < rows; ++row) {
+            const bool present = stride != 0 && (row % stride == 0 || row == rows - 1);
+            const bool valid = !nullable || row % 9 != 0;
+            const auto index = Narrow<std::int32_t>(row % 5);
+            // A NULL row has no readable index, even if its selection bit is set.
+            indices[Narrow<std::size_t>(row)] = valid ? index : -1;
+            arrow::bit_util::SetBitTo(validity.data(), row, valid);
+            arrow::bit_util::SetBitTo(selected.data(), offset + row, present);
+            arrow::bit_util::SetBitTo(expected.data(), offset + row,
+                                      present && valid && (index == 0 || index == 2));
+          }
+          ASSERT_TRUE((*filter)->Apply(0, values, offset, selected.data()).ok());
+          EXPECT_EQ(selected, expected) << "rows=" << rows << " offset=" << offset
+                                        << " nullable=" << nullable << " stride=" << stride;
+        }
+      }
+    }
+  }
+}
+
 // The second shape plan::ScanValues allows for a VARCHAR column: a dictionary and one index a row,
-// with **no views at all**. That is what a column no batch carries is read as -- its views would
-// exist only to be compared -- and it is admissible only where the dictionary is certain to answer
-// the predicate, because the per-row path would otherwise read values nobody wrote.
+// with no views at all. It is admissible only where the dictionary can answer the predicate.
 TEST_F(ScanFilterTest, AVarcharColumnMayArriveAsADictionaryWithNoViews) {
   const auto filter = MakeScanFilter({testing::Compare(S(), CompareOp::kEq, Text("a"))},
                                      *Batch()->schema(), arrow::default_memory_pool());

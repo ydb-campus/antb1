@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -48,6 +49,10 @@ std::optional<FilteredColumn> FilteredColumnOf(const parquet::FileMetaData& meta
 // Here rather than in the .cc so that the proof itself can be tested over a file's metadata,
 // which is the only way to reach the shapes a writer produces.
 bool EveryDataPageIsDictionary(const parquet::ColumnChunkMetaData& chunk);
+
+// Whether a sparse batch should gather fixed-width values using the sorted, unique row
+// numbers kept by a string predicate, given the final number of selected rows.
+bool ShouldGatherRows(std::span<const int64_t> candidates, int64_t count);
 
 // Reads row group `segment.row_groups[0]` of `columns` (the scan's fields, in order) in batches
 // of at most `batch_size` rows and returns only the rows that pass `filter`: for every batch, the

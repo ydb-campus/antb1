@@ -33,6 +33,16 @@
 #include "antb1/plan/storage_trace.h"
 
 namespace antb1::io {
+
+bool ShouldGatherRows(std::span<const int64_t> candidates, int64_t count) {
+  // Later predicates only clear bits, so an unchanged count proves these are the final rows.
+  if (count == 0 || !std::cmp_equal(candidates.size(), count)) {
+    return false;
+  }
+  // A single run is cheaper to copy in bulk. For one row, gathering avoids a bitmap scan.
+  return count == 1 || candidates.back() - candidates.front() != count - 1;
+}
+
 namespace {
 
 using Physical = FilteredColumn::Physical;
@@ -113,21 +123,33 @@ bool SameRepresentation(arrow::Type::type id) {
   }
 }
 
+// A null selection pointer requests every row. Sparse batches may already have the exact
+// row numbers in a returned string column. Borrow them only for the life of this batch.
+struct Selection {
+  const std::uint8_t* bits = nullptr;
+  int64_t count = 0;
+  std::span<const int64_t> rows;
+};
+
 // Stores the rows of `decoded` (all, or with `selected` only those whose bit is set) as `Out`
 // values from `out` on; `valid` (nullptr: the column has no NULLs) gets their validity. Returns the
 // number of NULLs stored.
 template <class Out, class Value>
-int64_t StoreRows(const Decoded<Value>& decoded, int16_t max_def, const std::uint8_t* selected,
+int64_t StoreRows(const Decoded<Value>& decoded, int16_t max_def, const Selection& selected,
                   Out* out, std::uint8_t* valid) {
   const auto* values = decoded.values->template data_as<Value>();
   if (max_def == 0 || decoded.values_read == decoded.rows) {  // no NULL: value i is row i
-    if (selected == nullptr) {
+    if (selected.bits == nullptr) {
       for (int64_t row = 0; row < decoded.rows; ++row) {
         out[row] = static_cast<Out>(values[row]);
       }
+    } else if (!selected.rows.empty()) {
+      for (const int64_t row : selected.rows) {
+        *out++ = static_cast<Out>(values[row]);
+      }
     } else {
       int64_t at = 0;
-      arrow::internal::VisitSetBitRunsVoid(selected, 0, decoded.rows,
+      arrow::internal::VisitSetBitRunsVoid(selected.bits, 0, decoded.rows,
                                            [&](int64_t position, int64_t length) {
                                              for (int64_t i = 0; i < length; ++i) {
                                                out[at + i] = static_cast<Out>(values[position + i]);
@@ -142,7 +164,7 @@ int64_t StoreRows(const Decoded<Value>& decoded, int16_t max_def, const std::uin
   int64_t nulls = 0;
   for (int64_t row = 0; row < decoded.rows; ++row) {
     const bool present = decoded.levels[static_cast<std::size_t>(row)] == max_def;
-    if (selected == nullptr || BitAt(selected, row)) {
+    if (selected.bits == nullptr || BitAt(selected.bits, row)) {
       if (present) {
         out[at] = static_cast<Out>(values[next_value]);
         SetBitAt(valid, at);
@@ -162,10 +184,10 @@ int64_t StoreRows(const Decoded<Value>& decoded, int16_t max_def, const std::uin
 template <class Value>
 arrow::Result<std::shared_ptr<arrow::Array>> FixedArray(
     const Decoded<Value>& decoded, int16_t max_def, const std::shared_ptr<arrow::DataType>& type,
-    const std::uint8_t* selected, int64_t count, arrow::MemoryPool* pool) {
-  const int64_t length = selected == nullptr ? decoded.rows : count;
+    const Selection& selected, arrow::MemoryPool* pool) {
+  const int64_t length = selected.bits == nullptr ? decoded.rows : selected.count;
   const int width = WidthOf(*type);
-  if (selected == nullptr && (max_def == 0 || decoded.values_read == decoded.rows) &&
+  if (selected.bits == nullptr && (max_def == 0 || decoded.values_read == decoded.rows) &&
       SameRepresentation<Value>(type->id())) {
     // Every row, none NULL, stored as the engine stores it: the decoded values are the array.
     return arrow::MakeArray(arrow::ArrayData::Make(type, length, {nullptr, decoded.values}, 0));
@@ -439,7 +461,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
         ARROW_RETURN_NOT_OK(candidates[p]->Reserve(rows));
         ARROW_RETURN_NOT_OK(FilterStrings(state, index, rows, selected, *candidates[p]));
       } else {
-        ARROW_ASSIGN_OR_RAISE(whole[p], ReadFixed(state, rows, nullptr, 0));
+        ARROW_ASSIGN_OR_RAISE(whole[p], ReadFixed(state, rows, {}));
         const plan::ScanValues values{.array = whole[p], .rows = rows};
         if (schema_->num_fields() > returned_ && !positions_) {
           ARROW_ASSIGN_OR_RAISE(mapped, filter_->Map(values, selected, pool_));
@@ -457,6 +479,16 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     if (segment_.trace && segment_.trace->WantsDecision("read_strategy")) {
       TraceReadStrategy(filtered, count == 0, mapped != nullptr);
     }
+    Selection fixed{.bits = selected, .count = count, .rows = {}};
+    // Dense batches use the bitmap to copy runs of adjacent rows.
+    if (count > 0 && count <= rows / 8) {
+      for (const auto& kept : candidates) {
+        if (kept && ShouldGatherRows(kept->rows, count)) {
+          fixed.rows = kept->rows;
+          break;
+        }
+      }
+    }
     for (std::size_t p = 0; p < columns_.size(); ++p) {
       ColumnState& state = columns_[p];
       if (!state.returned) {
@@ -469,7 +501,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
         if (state.column.physical == Physical::kByteArray) {
           ARROW_ASSIGN_OR_RAISE(arrays[p], candidates[p]->Finish(selected, count, pool_));
         } else {
-          ARROW_ASSIGN_OR_RAISE(arrays[p], Compact(*whole[p], state, selected, count));
+          ARROW_ASSIGN_OR_RAISE(arrays[p], Compact(*whole[p], state, fixed));
         }
         continue;
       }
@@ -480,7 +512,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
       if (state.column.physical == Physical::kByteArray) {
         ARROW_ASSIGN_OR_RAISE(arrays[p], ReadStrings(state, rows, selected, count));
       } else {
-        ARROW_ASSIGN_OR_RAISE(arrays[p], ReadFixed(state, rows, selected, count));
+        ARROW_ASSIGN_OR_RAISE(arrays[p], ReadFixed(state, rows, fixed));
       }
     }
     if (count == 0) {
@@ -535,6 +567,41 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     // the greater part of what the scan does with it.
     bool keep_values = true;
 
+    // Collect the batch-relative row numbers once. Until the next read, both the dictionary
+    // and the per-row views (if present) can supply the bytes for just these rows.
+    arrow::Status Append(const plan::ScanValues& piece, const std::uint8_t* selected,
+                         int64_t first) {
+      const auto present = [&](int64_t row) {
+        return piece.validity == nullptr || BitAt(piece.validity, row);
+      };
+      const auto value = [&](int64_t row) {
+        const auto i = static_cast<std::size_t>(row);
+        return piece.strings.empty() ? piece.dictionary[static_cast<std::size_t>(piece.indices[i])]
+                                     : piece.strings[i];
+      };
+      const auto start = rows.size();
+      int64_t bytes = 0;
+      arrow::internal::VisitSetBitRunsVoid(
+          selected, first, piece.rows, [&](int64_t position, int64_t length) {
+            for (int64_t row = position; row < position + length; ++row) {
+              rows.push_back(first + row);
+              if (present(row)) {
+                bytes += static_cast<int64_t>(value(row).size());
+              }
+            }
+          });
+      ARROW_RETURN_NOT_OK(values.ReserveData(bytes));
+      for (std::size_t i = start; i < rows.size(); ++i) {
+        const int64_t row = rows[i] - first;
+        if (present(row)) {
+          values.UnsafeAppend(value(row));
+        } else {
+          values.UnsafeAppendNull();
+        }
+      }
+      return arrow::Status::OK();
+    }
+
     // The values of the rows selected in the end.
     arrow::Result<std::shared_ptr<arrow::Array>> Finish(const std::uint8_t* selected, int64_t count,
                                                         arrow::MemoryPool* pool) {
@@ -567,46 +634,24 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
       if (state.dictionary) {
         ARROW_ASSIGN_OR_RAISE(const auto read,
                               ReadDictionaryIndices(reader, state.max_def, rows - done));
-        ExpandDictionaryPiece(state, read);
+        ExpandDictionaryPiece(state.max_def, read, /*require_views=*/false);
       } else {
         ARROW_RETURN_NOT_OK(ReadStringPiece(reader, state.max_def, rows - done));
       }
-      // Not views_.size(): a piece whose views nothing will read leaves that empty, which is the
-      // whole point of the second shape, so the row count has to come from the read itself.
-      const int64_t piece = piece_rows_;
-      ARROW_RETURN_NOT_OK(filter_->Apply(
-          index,
-          plan::ScanValues{.array = nullptr,
-                           .strings = std::span<const std::string_view>(views_),
-                           .validity = piece_nulls_ ? piece_valid_.data() : nullptr,
-                           .rows = piece,
-                           .dictionary = state.dictionary
-                                             ? std::span<const std::string_view>(dict_views_)
-                                             : std::span<const std::string_view>(),
-                           .indices = state.dictionary ? std::span<const std::int32_t>(indices_)
-                                                       : std::span<const std::int32_t>()},
-          done, selected));
-      if (!kept.keep_values) {
-        // Nothing reads this column's rows either: ReadBatch finishes no array for it, so the row
-        // list would be written and never looked at -- which is the same per-row work this item
-        // exists to remove. (An earlier version filled it, with positions relative to the piece
-        // where the other path uses absolute ones, so whoever read it next would have been wrong
-        // by `done` as well.)
-        done += piece;
-        continue;
+      const plan::ScanValues piece{
+          .array = nullptr,
+          .strings = views_,
+          .validity = piece_nulls_ ? piece_valid_.data() : nullptr,
+          .rows = piece_rows_,
+          .dictionary = state.dictionary ? std::span<const std::string_view>(dict_views_)
+                                         : std::span<const std::string_view>(),
+          .indices = state.dictionary ? std::span<const std::int32_t>(indices_)
+                                      : std::span<const std::int32_t>()};
+      ARROW_RETURN_NOT_OK(filter_->Apply(index, piece, done, selected));
+      if (kept.keep_values) {
+        ARROW_RETURN_NOT_OK(kept.Append(piece, selected, done));
       }
-      ARROW_RETURN_NOT_OK(kept.values.ReserveData(SelectedBytes(selected, done)));
-      for (int64_t i = 0; i < piece; ++i) {
-        if (BitAt(selected, done + i)) {
-          kept.rows.push_back(done + i);
-          if (piece_nulls_ && !BitAt(piece_valid_.data(), i)) {
-            kept.values.UnsafeAppendNull();
-          } else {
-            kept.values.UnsafeAppend(views_[static_cast<std::size_t>(i)]);
-          }
-        }
-      }
-      done += piece;
+      done += piece.rows;
     }
     return arrow::Status::OK();
   }
@@ -631,18 +676,14 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     std::ranges::iota(offsets->mutable_span_as<int32_t>(), 0);
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> data, arrow::AllocateBuffer(count, pool_));
     auto* out = data->mutable_data_as<char>();
-    ARROW_RETURN_NOT_OK(arrow::internal::VisitSetBitRuns(
+    arrow::internal::VisitSetBitRunsVoid(
         selected, 0, piece_rows_, [&](int64_t first, int64_t length) {
           for (int64_t i = 0; i < length; ++i) {
             const auto index =
                 static_cast<std::size_t>(indices_[static_cast<std::size_t>(first + i)]);
-            if (index >= dict_views_.size()) {
-              return arrow::Status::IOError("invalid Parquet dictionary index");
-            }
             *out++ = bytes[index];
           }
-          return arrow::Status::OK();
-        }));
+        });
     return std::make_shared<arrow::BinaryArray>(count, offsets, data, nullptr, 0);
   }
 
@@ -665,7 +706,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
             return array;
           }
         }
-        ExpandDictionaryPiece(state, read);
+        ExpandDictionaryPiece(state.max_def, read, /*require_views=*/true);
       } else {
         ARROW_RETURN_NOT_OK(ReadStringPiece(reader, state.max_def, rows - done));
       }
@@ -715,6 +756,16 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     if (levels <= 0) {
       return arrow::Status::IOError("a column chunk holds fewer rows than its row group");
     }
+    // Validate the packed indices before either the filter or the gather uses them.
+    // The unsigned maximum also catches negative indices.
+    std::uint32_t largest = 0;
+    for (int64_t i = 0; i < indices_read; ++i) {
+      largest =
+          std::max(largest, static_cast<std::uint32_t>(indices_[static_cast<std::size_t>(i)]));
+    }
+    if (indices_read > 0 && std::cmp_greater_equal(largest, dict_len)) {
+      return arrow::Status::IOError("invalid Parquet dictionary index");
+    }
     // Rebuilt every piece, and there is nothing here to cache. The pointer the reader hands back
     // is NOT stable across the pieces of one column chunk, which an ANTB1_CHECK of the opposite
     // established in one run -- so "the pointer is unchanged, keep the views" was never skipping
@@ -732,35 +783,22 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     return indices_read;
   }
 
-  void ExpandDictionaryPiece(const ColumnState& state, int64_t indices_read) {
+  void ExpandDictionaryPiece(int16_t max_def, int64_t indices_read, bool require_views) {
     const int64_t levels = piece_rows_;
-    // **Whether to spend a view a row at all.** A column no batch carries is read to be compared
-    // and for nothing else, and where the predicate can be answered from the dictionary the views
-    // have no reader -- so they are not written, and views_ is left EMPTY rather than merely
-    // unfilled. Empty is what plan::ScanValues' second shape is: a reader can tell it from a piece
-    // whose views are there, where a vector of the right size holding nothing would look exactly
-    // like one holding values and would be read as such.
-    //
-    // The condition is the consumer's, not a guess: exec's filter takes the dictionary only when it
-    // holds no more distinct values than the piece has rows (the dictionary belongs to the whole
-    // column chunk, a piece to one page of it), and falls back to one compare a row otherwise. The
-    // two are complementary by construction, so that fallback can never meet a piece without views.
-    //
-    // **An empty dictionary is one of the cases that needs them**, and it is reachable: a chunk
-    // whose every value is NULL still gets a dictionary page, of no entries, and both doors grant
-    // it -- so the filter would decline a dictionary it cannot test and find no views either. It
-    // has to be named rather than left to the size comparison, which `0 > levels` fails. (It would
-    // not have changed an answer today: an empty dictionary means every row is NULL, and a NULL row
-    // is rejected on its validity before any predicate reads its value. That is a coincidence of
-    // the predicate kinds a scan can apply, not a property anything states.)
+    // A predicate can read indices alone exactly when it will use the dictionary. Even if
+    // this column is returned, Candidates::Append can look up just the survivors afterwards.
     const bool views =
-        state.returned || dict_views_.empty() || std::cmp_greater(dict_views_.size(), levels);
+        require_views || dict_views_.empty() || std::cmp_greater(dict_views_.size(), levels);
+    piece_nulls_ = indices_read < levels;
+    indices_.resize(static_cast<std::size_t>(levels));
     if (views) {
       views_.resize(static_cast<std::size_t>(levels));
     } else {
       views_.clear();
+      if (!piece_nulls_) {
+        return;  // already one index per row
+      }
     }
-    piece_nulls_ = indices_read < levels;
     if (piece_nulls_) {
       piece_valid_.assign(static_cast<std::size_t>(arrow::bit_util::BytesForBits(levels)), 0);
     }
@@ -770,7 +808,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     int64_t next = indices_read;
     for (int64_t i = levels - 1; i >= 0; --i) {
       const auto row = static_cast<std::size_t>(i);
-      if (!piece_nulls_ || levels_[row] == state.max_def) {
+      if (!piece_nulls_ || levels_[row] == max_def) {
         const std::int32_t index = indices_[static_cast<std::size_t>(--next)];
         indices_[row] = index;
         if (views) {
@@ -786,7 +824,6 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
         }
       }
     }
-    indices_.resize(static_cast<std::size_t>(levels));
   }
 
   // Reads the next piece (at most `rows` rows, within one page) of a string column into views_,
@@ -824,29 +861,28 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
 
   // Reads `rows` rows of a fixed-width column as its engine array (with `selected`: only those).
   arrow::Result<std::shared_ptr<arrow::Array>> ReadFixed(ColumnState& state, int64_t rows,
-                                                         const std::uint8_t* selected,
-                                                         int64_t count) {
+                                                         const Selection& selected) {
     const auto& type = state.column.engine;
     switch (state.column.physical) {
       case Physical::kInt32: {
         ARROW_RETURN_NOT_OK(ReadRows(static_cast<parquet::Int32Reader&>(*state.reader),
                                      state.max_def, rows, state.int32s, pool_));
-        return FixedArray(state.int32s, state.max_def, type, selected, count, pool_);
+        return FixedArray(state.int32s, state.max_def, type, selected, pool_);
       }
       case Physical::kInt64: {
         ARROW_RETURN_NOT_OK(ReadRows(static_cast<parquet::Int64Reader&>(*state.reader),
                                      state.max_def, rows, state.int64s, pool_));
-        return FixedArray(state.int64s, state.max_def, type, selected, count, pool_);
+        return FixedArray(state.int64s, state.max_def, type, selected, pool_);
       }
       case Physical::kFloat: {
         ARROW_RETURN_NOT_OK(ReadRows(static_cast<parquet::FloatReader&>(*state.reader),
                                      state.max_def, rows, state.floats, pool_));
-        return FixedArray(state.floats, state.max_def, type, selected, count, pool_);
+        return FixedArray(state.floats, state.max_def, type, selected, pool_);
       }
       case Physical::kDouble: {
         ARROW_RETURN_NOT_OK(ReadRows(static_cast<parquet::DoubleReader&>(*state.reader),
                                      state.max_def, rows, state.doubles, pool_));
-        return FixedArray(state.doubles, state.max_def, type, selected, count, pool_);
+        return FixedArray(state.doubles, state.max_def, type, selected, pool_);
       }
       case Physical::kByteArray:
         break;
@@ -857,8 +893,8 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
   // The selected rows of a fixed-width engine array.
   arrow::Result<std::shared_ptr<arrow::Array>> Compact(const arrow::Array& array,
                                                        const ColumnState& state,
-                                                       const std::uint8_t* selected,
-                                                       int64_t count) const {
+                                                       const Selection& selected) const {
+    const int64_t count = selected.count;
     const int width = WidthOf(*state.column.engine);
     ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> values,
                           arrow::AllocateBuffer(count * width, pool_));
@@ -869,10 +905,19 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     const arrow::ArrayData& data = *array.data();
     const std::uint8_t* in = data.buffers[1]->data() + (data.offset * width);
     const std::uint8_t* in_valid = data.buffers[0] == nullptr ? nullptr : data.buffers[0]->data();
+    if (validity == nullptr && !selected.rows.empty()) {
+      auto* out = values->mutable_data();
+      for (const int64_t row : selected.rows) {
+        std::memcpy(out, in + (row * width), static_cast<std::size_t>(width));
+        out += width;
+      }
+      return arrow::MakeArray(
+          arrow::ArrayData::Make(state.column.engine, count, {nullptr, values}, 0));
+    }
     int64_t at = 0;
     // Runs of selected rows: one copy each, of the values and of their validity.
     arrow::internal::VisitSetBitRunsVoid(
-        selected, 0, array.length(), [&](int64_t row, int64_t length) {
+        selected.bits, 0, array.length(), [&](int64_t row, int64_t length) {
           std::memcpy(values->mutable_data() + (at * width), in + (row * width),
                       static_cast<std::size_t>(length * width));
           if (validity != nullptr) {

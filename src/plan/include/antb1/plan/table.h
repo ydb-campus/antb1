@@ -86,9 +86,8 @@ struct ScanValues {
   //
   // **A VARCHAR column arrives in one of two shapes, and a reader has to accept both.** Either
   // `strings` holds one view per row, with these two filled as well where the encoding allows it;
-  // or `strings` is **empty** and these two are the only values there are. The second shape is
-  // what a column nothing above the scan reads looks like: its views exist only to be compared, so
-  // where the dictionary can answer the predicate the table does not spend a write a row on them.
+  // or `strings` is **empty** and these two are the only values there are. In the second shape
+  // the table can look up any returned strings after filtering, just for the selected rows.
   // A table produces that shape only when `dictionary` is no larger than `rows`, which is the
   // condition under which a predicate is known to take the dictionary; a reader that would fall
   // back to the per-row path for any other reason must not be given it.
