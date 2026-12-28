@@ -142,10 +142,14 @@ arrow::Result<bool> VerifyDimension(const JoinTable& table, int business_field,
       !table.spec().retains(business_field)) {
     return false;
   }
-  MemoryBudget scratch(plan::kMaxSharedResultBytes, ctx.pool);
   const auto& type = table.spec().schema()->field(business_field)->type();
   if (type->id() == arrow::Type::BINARY || type->id() == arrow::Type::STRING) {
-    const auto result = TryUniqueBinaryKeys(table, business_field, &scratch, profile);
+    // A buffer wrapper can throw even when the pool has room. Keep both the failure
+    // and the index's scratch accounting local so the general check can reuse the build.
+    const auto result = KeyTableNoBadAlloc([&] {
+      MemoryBudget scratch(plan::kMaxSharedResultBytes, ctx.pool);
+      return TryUniqueBinaryKeys(table, business_field, &scratch, profile);
+    });
     if (result.ok()) {
       const auto& unique = *result;
       if (unique.has_value()) {
@@ -155,6 +159,7 @@ arrow::Result<bool> VerifyDimension(const JoinTable& table, int business_field,
       return result.status();
     }
   }
+  MemoryBudget scratch(plan::kMaxSharedResultBytes, ctx.pool);
   arrow::compute::ExecContext kernels(&scratch);
   ARROW_ASSIGN_OR_RAISE(auto business_keys,
                         MakeKeyTable({type}, &kernels, {}, ctx.budget, profile));
