@@ -1027,6 +1027,73 @@ TEST_F(HashJoinTest, AnInnerJoinChainCarriesDenseProbeSelections) {
   EXPECT_EQ(RowsOf(second->output_schema(), *batches), expected);
 }
 
+TEST_F(HashJoinTest, DimensionIndexAllocationFailureRetriesOnlyTheUniquenessCheck) {
+  // In this serial build verification runs between finishing the table and gathering its
+  // columns. Refuse either the column pointers or the slots, then allow the general check.
+  class RefuseIndex final : public arrow::ProxyMemoryPool {
+   public:
+    RefuseIndex(MemoryBudget& budget, const JoinBuild& build, int fail_at, bool throws)
+        : arrow::ProxyMemoryPool(&budget), build_(build), fail_at_(fail_at), throws_(throws) {}
+
+    arrow::Status Allocate(int64_t bytes, int64_t alignment, std::uint8_t** out) override {
+      ARROW_RETURN_NOT_OK(Check(bytes));
+      return ProxyMemoryPool::Allocate(bytes, alignment, out);
+    }
+
+    arrow::Status Reallocate(int64_t old_size, int64_t new_size, int64_t alignment,
+                             std::uint8_t** ptr) override {
+      ARROW_RETURN_NOT_OK(Check(new_size));
+      return ProxyMemoryPool::Reallocate(old_size, new_size, alignment, ptr);
+    }
+
+    [[nodiscard]] bool refused() const { return attempts_ >= fail_at_; }
+
+   private:
+    arrow::Status Check(int64_t bytes) {
+      if (bytes > 0 && build_.table() && !build_.columns() && ++attempts_ == fail_at_) {
+        if (throws_) {
+          throw std::bad_alloc();
+        }
+        return arrow::Status::OutOfMemory("dimension index allocation");
+      }
+      return arrow::Status::OK();
+    }
+
+    const JoinBuild& build_;
+    int fail_at_;
+    bool throws_;
+    int attempts_ = 0;
+  };
+
+  const auto schema =
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("code", arrow::binary())});
+  const auto spec = SpecOf(plan::JoinKind::kInner, schema, {0});
+  for (const int fail_at : {1, 2}) {
+    for (const bool throws : {false, true}) {
+      for (const bool duplicate : {false, true}) {
+        SCOPED_TRACE(
+            std::format("allocation {}, throws {}, duplicate {}", fail_at, throws, duplicate));
+        MemoryBudget budget(std::nullopt);
+        ProfileNode profile(true);
+        auto source = SourceOf(schema, {Int64s({1, 2}), Strings({"a", duplicate ? "a" : "b"})});
+        JoinBuild build(spec, std::move(source), &profile, plan::JoinKind::kInner,
+                        /*verify_dimension_business_field=*/1);
+        RefuseIndex pool(budget, build, fail_at, throws);
+        ExecContext ctx{.pool = &pool, .budget = &budget};
+        const auto status = build.Prepare(ctx);
+        EXPECT_TRUE(pool.refused());
+        EXPECT_TRUE(HasChoice(profile, "key_table"));
+        EXPECT_FALSE(MetricOf(profile, "dimension_key_index").has_value());
+        EXPECT_TRUE(duplicate ? status.IsInvalid() : status.ok()) << status;
+        EXPECT_EQ(build.table() != nullptr, !duplicate);
+        build.Release();
+        EXPECT_EQ(pool.bytes_allocated(), 0);
+        EXPECT_EQ(budget.bytes_allocated(), 0);
+      }
+    }
+  }
+}
+
 // A build of unique keys: each window of at most batch_size rows of a probe batch comes out as long
 // as its matches and without a selection, the build's column never NULL (a row the probe batch does
 // not select matches nothing, and a window without a match is skipped). A window every row of which
