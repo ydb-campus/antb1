@@ -23,6 +23,8 @@
 #include <arrow/util/bit_util.h>
 #include <arrow/util/bitmap_ops.h>
 #include <arrow/util/bitmap_reader.h>
+#include <arrow/util/endian.h>
+#include <arrow/util/ubsan.h>
 
 #include "antb1/common/narrow.h"
 #include "antb1/exec/filter.h"
@@ -58,8 +60,60 @@ void KeepStrings(const plan::ScanValues& values, int64_t offset, std::uint8_t* s
   }
 }
 
-// The same, evaluating `test` once per distinct value of the chunk's dictionary and then reading
-// one index a row. Every predicate kind gets this and none of them knows about it: a dictionary
+// Intersect a selection with dictionary matches, one word at a time. A previous predicate can
+// leave very few rows to test. Mask out NULLs first: their indices need not be valid.
+void KeepMatchingIndices(const plan::ScanValues& values, int64_t offset, std::uint8_t* selected,
+                         std::span<const std::uint8_t> matches) {
+  const auto match = [&](int64_t row) {
+    const auto index = values.indices[static_cast<std::size_t>(row)];
+    return matches[static_cast<std::size_t>(index)];
+  };
+  const auto apply_one = [&](int64_t row) {
+    if (BitAt(selected, offset + row) &&
+        ((values.validity != nullptr && !BitAt(values.validity, row)) || match(row) == 0)) {
+      arrow::bit_util::ClearBit(selected, offset + row);
+    }
+  };
+
+  // Align stores to whole bytes of the selection. Validity starts at the piece's row zero,
+  // so its reader may still need a bit offset.
+  int64_t first = 0;
+  while (first < values.rows && (offset + first) % 8 != 0) {
+    apply_one(first++);
+  }
+  std::optional<arrow::internal::BitmapUInt64Reader> validity;
+  if (values.validity != nullptr) {
+    validity.emplace(values.validity, first, values.rows - first);
+  }
+  for (; first <= values.rows - 64; first += 64) {
+    auto* bytes = selected + ((offset + first) / 8);
+    auto word = arrow::bit_util::FromLittleEndian(arrow::util::SafeLoadAs<std::uint64_t>(bytes));
+    if (validity) {
+      word &= validity->NextWord();
+    }
+    std::uint64_t kept = 0;
+    if (word == std::numeric_limits<std::uint64_t>::max()) {
+      // The first predicate on a non-nullable column can read consecutive indices.
+      for (unsigned bit = 0; bit < 64; ++bit) {
+        kept |= static_cast<std::uint64_t>(match(first + bit)) << bit;
+      }
+    } else {
+      // Each match is 0 or 1. Retain its bit without branching on the predicate outcome.
+      while (word != 0) {
+        const auto lowest = word & (~word + 1);
+        kept |= lowest * match(first + std::bit_width(lowest) - 1);
+        word ^= lowest;
+      }
+    }
+    arrow::util::SafeStore(bytes, arrow::bit_util::ToLittleEndian(kept));
+  }
+  for (; first < values.rows; ++first) {
+    apply_one(first);
+  }
+}
+
+// Evaluate `test` once per distinct value of the chunk's dictionary and then read one index per
+// selected row. Every predicate kind gets this and none of them knows about it: a dictionary
 // says nothing about what is being asked of a value, only that the same value recurs (ADR 0020).
 //
 // Taken only when there are no more distinct values than rows in the piece. The dictionary belongs
@@ -73,23 +127,12 @@ bool KeepByDictionary(const plan::ScanValues& values, int64_t offset, std::uint8
       std::cmp_greater(values.dictionary.size(), values.rows)) {
     return false;
   }
-  // A byte a value, not std::vector<bool>: this is read once a row, and a bit-packed read costs a
-  // shift and a mask where a byte costs a load. The allocation is one per piece per predicate,
-  // against a piece of up to a page of rows.
+  // A byte per distinct value keeps the lookup on each selected row to a single load.
   std::vector<std::uint8_t> matches(values.dictionary.size());
   for (std::size_t d = 0; d < values.dictionary.size(); ++d) {
     matches[d] = static_cast<std::uint8_t>(test(values.dictionary[d]) ? 1 : 0);
   }
-  for (int64_t i = 0; i < values.rows; ++i) {
-    if (!BitAt(selected, offset + i)) {
-      continue;
-    }
-    const auto row = static_cast<std::size_t>(i);
-    if ((values.validity != nullptr && !BitAt(values.validity, i)) ||
-        matches[static_cast<std::size_t>(values.indices[row])] == 0) {
-      arrow::bit_util::ClearBit(selected, offset + i);
-    }
-  }
+  KeepMatchingIndices(values, offset, selected, matches);
   return true;
 }
 
@@ -300,11 +343,9 @@ class PredicateScanFilter final : public plan::ScanFilter {
     const ColumnPredicates& c = predicates_[static_cast<std::size_t>(column)];
     if (c.strings) {
       // Either shape plan::ScanValues documents: one view per row, or a dictionary and one index
-      // per row with no views at all -- which is what a column no batch carries is read as, since
-      // its views would exist only to be compared. The second shape is admissible only when
-      // KeepByDictionary will certainly take it, because the per-row fallback would otherwise read
-      // views nobody wrote; the table produces it under that same condition and this re-checks it
-      // rather than trusting it.
+      // per row with no views at all. Even a returned column can defer gathering strings until
+      // after filtering. The second shape requires KeepByDictionary to take it, since the per-row
+      // fallback would otherwise read missing views. Check the same condition as the table.
       if (values.array != nullptr) {
         return arrow::Status::Invalid("scan filter: a VARCHAR column is not an array");
       }
