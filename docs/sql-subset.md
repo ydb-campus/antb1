@@ -2280,8 +2280,10 @@ with none of them beside it is a filter the run declined.
     of the rows remain selected in a batch of at least 64 rows, Bloom and exact bitmap
     filters check only the selected rows. For a NULL-free `INTEGER` or `BIGINT` batch with at least
     1,024 rows and at least half the rows selected, Bloom samples adjacent keys. If at least half
-    the sampled pairs are equal, it hashes and checks each run of equal keys once. A possible
-    match preserves the existing selection for the entire run. A definite miss clears it.
+    the sampled pairs are equal, it counts runs in the first 2,048 rows (or the whole batch
+    if shorter). When those rows average at least two per run, it hashes and checks each run
+    of equal keys once. A possible match preserves the existing selection for the entire run.
+    A definite miss clears it.
   - of a scan with pushed predicates ([ADR 0020](adr/0020-filter-pushdown.md)): `cols_filter_only`, the columns
     read so that a predicate can be applied to them and that no batch carries, because nothing above the scan
     reads them; and `dict_pieces`, how many (column, piece) pairs had a VARCHAR predicate asked once per distinct

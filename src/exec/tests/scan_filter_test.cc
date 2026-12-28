@@ -27,6 +27,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/table.h"
 
+#include "../bloom_runs.h"
 #include "../group_table.h"
 #include "exec_test_util.h"
 #include "runtime_choice.h"
@@ -331,6 +332,29 @@ TEST_F(ScanFilterTest, SparseBloomMatchesFullHashesAcrossTilesAndSlices) {
       EXPECT_EQ(dropped->load(), expected_drops);
     }
   }
+}
+
+TEST_F(ScanFilterTest, BloomRunsVerifyTheFirstTileWhenRepeatsAlignWithSamples) {
+  // Every sampled pair is equal at shift zero, but most keys occur only once.
+  std::vector<int32_t> keys(16384);
+  for (const int32_t shift : {0, 512}) {
+    for (std::size_t row = 0; row < keys.size(); ++row) {
+      const auto i = Narrow<int32_t>(row);
+      keys[row] = (i % 4096) >= shift && (i % 4096) < shift + 128 ? -1 : i;
+    }
+    EXPECT_FALSE(UseBloomRuns(std::span<const int32_t>(keys)));
+  }
+  // Pairs fit exactly. Splitting one pair outside the samples adds one run.
+  for (std::size_t row = 0; row < keys.size(); ++row) {
+    keys[row] = Narrow<int32_t>(row / 2);
+  }
+  const std::span<const int32_t> pairs(keys);
+  EXPECT_TRUE(UseBloomRuns(pairs));
+  EXPECT_TRUE(UseBloomRuns(pairs.first(1024)));
+  EXPECT_FALSE(UseBloomRuns(pairs.first(1023)));
+  keys[511] = -1;
+  EXPECT_FALSE(UseBloomRuns(pairs));
+  EXPECT_FALSE(UseBloomRuns(pairs.first(1024)));
 }
 
 TEST_F(ScanFilterTest, RepeatedBloomKeysMatchFullHashesAcrossRunsAndSlices) {

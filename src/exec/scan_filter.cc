@@ -34,6 +34,7 @@
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/table.h"
 
+#include "bloom_runs.h"
 #include "group_table.h"
 
 namespace antb1::exec {
@@ -492,16 +493,16 @@ class KeyScanFilter final : public plan::ScanFilter {
     }
     // With fewer than half the rows selected, probing even fully masked runs
     // can cost more than looking up just the survivors.
-    if (count && *count * 2 >= values.rows && values.rows >= 1024 &&
-        values.array->null_count() == 0) {
+    if (count && *count * 2 >= values.rows && values.array->null_count() == 0) {
+      const auto rows = Narrow<std::size_t>(values.rows);
       if (values.array->type_id() == arrow::Type::INT32) {
         const auto* data = static_cast<const arrow::Int32Array&>(*values.array).raw_values();
-        if (RepeatedKeys(data, values.rows)) {
+        if (UseBloomRuns(std::span(data, rows))) {
           return ApplyRuns(keys, data, offset, selected, *count);
         }
       } else if (values.array->type_id() == arrow::Type::INT64) {
         const auto* data = static_cast<const arrow::Int64Array&>(*values.array).raw_values();
-        if (RepeatedKeys(data, values.rows)) {
+        if (UseBloomRuns(std::span(data, rows))) {
           return ApplyRuns(keys, data, offset, selected, *count);
         }
       }
@@ -571,31 +572,14 @@ class KeyScanFilter final : public plan::ScanFilter {
     }
   }
 
-  // Sample 64 adjacent pairs in each quarter of a batch of at least 1024 rows.
-  // Require enough repetition to at least halve the expected lookup count.
-  template <typename T>
-  static bool RepeatedKeys(const T* data, int64_t rows) {
-    constexpr int64_t kSamples = 4;
-    constexpr int64_t kPairs = 64;
-    int64_t equal = 0;
-    for (int64_t sample = 0; sample < kSamples; ++sample) {
-      const auto* start = data + (sample * (rows / kSamples));
-      for (int64_t i = 0; i < kPairs; ++i) {
-        equal += start[i] == start[i + 1] ? 1 : 0;
-      }
-    }
-    return equal * 2 >= kSamples * kPairs;
-  }
-
   // Hash and probe once per run, even if an earlier predicate cleared its first row.
   // A hit leaves the selection unchanged. Clear successive misses as one range.
   template <typename T>
   arrow::Status ApplyRuns(const arrow::compute::ExecBatch& keys, const T* data, int64_t offset,
                           std::uint8_t* selected, int64_t before) const {
-    constexpr std::size_t kTile = 1024;
     constexpr std::size_t kPrefetch = 64;
-    std::array<std::uint32_t, kTile + 1> starts;
-    std::array<std::uint64_t, kTile> hashes;
+    std::array<std::uint32_t, kBloomRunsPerTile + 1> starts;
+    std::array<std::uint64_t, kBloomRunsPerTile> hashes;
     const auto rows = Narrow<std::uint32_t>(keys.length);
     std::uint32_t first = 0;
     std::uint32_t pending = 0;  // First row after the last hit, even across tiles.
@@ -607,8 +591,8 @@ class KeyScanFilter final : public plan::ScanFilter {
       for (; end < rows; ++end) {
         starts[count] = end;
         count += data[end] != data[end - 1] ? 1U : 0U;
-        if (count > kTile) {
-          count = kTile;
+        if (count > kBloomRunsPerTile) {
+          count = kBloomRunsPerTile;
           break;
         }
       }
