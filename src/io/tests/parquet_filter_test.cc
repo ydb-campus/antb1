@@ -627,6 +627,16 @@ INSTANTIATE_TEST_SUITE_P(Encodings, ParquetFilterTest,
                          ::testing::Values(Encoding::kDictionary, Encoding::kPlain,
                                            Encoding::kDictionaryFallback));
 
+TEST(FilteredScanSelectionTest, CopiesContiguousMatchesAsOneRun) {
+  const std::vector<int64_t> contiguous{23, 24, 25, 26};
+  const std::vector<int64_t> scattered{23, 24, 26, 27};
+  EXPECT_FALSE(ShouldGatherRows(contiguous, 4));
+  EXPECT_TRUE(ShouldGatherRows(scattered, 4));
+  EXPECT_FALSE(ShouldGatherRows(scattered, 3));  // a later filter rejected a row
+  EXPECT_TRUE(ShouldGatherRows(std::vector<int64_t>{23}, 1));
+  EXPECT_FALSE(ShouldGatherRows({}, 0));
+}
+
 class DictionaryPayloadTest : public ParquetFilterTest {
  protected:
   static void WriteSmallPages(const arrow::Table& source, const std::string& path) {
@@ -740,9 +750,13 @@ TEST_F(DictionaryPayloadTest, ReturnsSparseDictionaryMatchesAcrossPagesAndLaterP
   const auto numbered = WithPositions(*source);
   const auto odd = [](const Value& v) { return v.integer % 2 == 1; };
   const auto match = [](const Value& v) { return v.null || v.text.empty() || v.text == "tag-3"; };
+  const auto range = [](const Value& v) { return v.integer >= 19400 && v.integer < 19520; };
   // With the string predicate last, its survivors also select the fixed-width columns.
   // With it first, the later predicate removes some of those rows, including on later pages.
   const std::vector<Case> cases = {
+      {.name = "contiguous",
+       .columns = {0, 1},
+       .predicates = {range, [](const Value&) { return true; }}},
       {.name = "day_then_tag", .columns = {0, 1}, .predicates = {odd, match}},
       {.name = "id_then_tag", .columns = {2, 1}, .predicates = {odd, match}},
       {.name = "tag_then_day", .columns = {1, 0}, .predicates = {match, odd}}};

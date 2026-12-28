@@ -33,6 +33,16 @@
 #include "antb1/plan/storage_trace.h"
 
 namespace antb1::io {
+
+bool ShouldGatherRows(std::span<const int64_t> candidates, int64_t count) {
+  // Later predicates only clear bits, so an unchanged count proves these are the final rows.
+  if (count == 0 || !std::cmp_equal(candidates.size(), count)) {
+    return false;
+  }
+  // A single run is cheaper to copy in bulk. For one row, gathering avoids a bitmap scan.
+  return count == 1 || candidates.back() - candidates.front() != count - 1;
+}
+
 namespace {
 
 using Physical = FilteredColumn::Physical;
@@ -470,11 +480,10 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
       TraceReadStrategy(filtered, count == 0, mapped != nullptr);
     }
     Selection fixed{.bits = selected, .count = count, .rows = {}};
-    // Predicates only clear bits, so an unchanged count proves that the candidate rows
-    // are the final selection. For dense batches keep the contiguous run copies.
+    // Dense batches use the bitmap to copy runs of adjacent rows.
     if (count > 0 && count <= rows / 8) {
       for (const auto& kept : candidates) {
-        if (kept && std::cmp_equal(kept->rows.size(), count)) {
+        if (kept && ShouldGatherRows(kept->rows, count)) {
           fixed.rows = kept->rows;
           break;
         }
