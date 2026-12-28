@@ -187,6 +187,8 @@ class JoinBuild {
   // Only for a build used by a single scan pipeline. Larger builds cannot supply
   // a Bloom row filter to that scan but may still prune whole parts.
   void SetMaxBloomRows(int64_t rows) { max_bloom_rows_ = rows; }
+  // Only for the innermost build when the scan can reject exact nonmatches.
+  void EnableHashedBitmap() { allow_bitmap_ = true; }
   // The limit on a later INNER build applies to every Bloom probe on this scan, even
   // when the innermost build (e.g. SEMI) could not omit its Bloom allocation.
   [[nodiscard]] bool CanPairWithBloom(const JoinTable& innermost) const {
@@ -238,6 +240,7 @@ class JoinBuild {
   std::unique_ptr<JoinMarks> active_marks_;
   std::shared_ptr<const KeyFilter> key_filter_;
   std::optional<int64_t> max_bloom_rows_;
+  bool allow_bitmap_ = false;
   std::shared_ptr<const PeriodRoutes> period_routes_;
   std::optional<CompositePruning> composite_pruning_;
   std::optional<ComponentFilter> component_filter_;

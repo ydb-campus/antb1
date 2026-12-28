@@ -162,7 +162,9 @@ class KeyFilter {
 
   // Whether any part can be ruled out at all: whether PublishKeys was called with anything.
   [[nodiscard]] bool prunes_parts() const { return key_range_.has_value(); }
-  [[nodiscard]] bool range_only() const { return prunes_parts() && words_.empty(); }
+  [[nodiscard]] bool range_only() const {
+    return prunes_parts() && words_.empty() && !has_exact_bitmap();
+  }
   [[nodiscard]] bool has_exact_keys() const { return !key_values_.empty(); }
   // Called before publishing a completed direct join build to its probes.
   void TryBuildExactBitmap();
@@ -182,7 +184,17 @@ class KeyFilter {
 
  private:
   friend class JoinTable;
+  friend class JoinTableBuilder;
   KeyFilter();
+  static int64_t BloomBytes(int64_t num_keys, const MemoryBudget* budget);
+  // An ordinary hashed build can replace its Bloom bits with exact bits over the
+  // merged integer bounds. The builder inserts every kept key before publication.
+  static std::shared_ptr<KeyFilter> TryMakeJoinBitmap(int64_t rows, int64_t low, int64_t high,
+                                                      MemoryBudget* budget);
+  void AddExact(int64_t key) {
+    const auto index = static_cast<std::uint64_t>(key) - exact_base_;
+    exact_bits_[index / 64] |= std::uint64_t{1} << (index % 64);
+  }
   // A standalone exact bitmap has no hash or part filter. Its caller handles std::bad_alloc.
   static std::shared_ptr<KeyFilter> AllocateBitmap(int64_t low, int64_t span, MemoryBudget* budget);
   static std::shared_ptr<const KeyFilter> TryMakeOffsetBitmap(

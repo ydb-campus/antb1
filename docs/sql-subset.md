@@ -2273,7 +2273,7 @@ with none of them beside it is a filter the run declined.
     before it is touched, whichever of the two reaches a row first. `key_exact_filter` is 1 when the scan
     applies a later join's exact membership filter. `key_exact_dropped` counts rows it clears from the current
     selection. On large scans with the same probe and memory limits as the two-key fallback,
-    a later inner join can supply an exact bitmap alongside a Bloom filter on a different column.
+    a later inner join can supply an exact bitmap alongside the primary join filter on a different column.
     The build must use a direct index on an ordinary `INTEGER` or `BIGINT` equality, with more
     than 65,536 indexed rows and at least eight slots per row. The bitmap uses at most 512 KiB.
     It leaves part pruning and existing small key lists unchanged. When fewer than one eighth
@@ -2437,6 +2437,14 @@ with none of them beside it is a filter the run declined.
     filter, including attempts to build an exact bitmap for a single key or a component of a
     composite key. `table_build` measures construction of the join table from its parts.
     The JSON durations have the suffix `_ns`.
+    `hashed_bitmap_bytes` in JSON reports the size of an exact bitmap used in place of Bloom
+    bits for the innermost hashed inner join. The scan tests membership by integer offset and
+    still uses the build's bounds for part pruning. This requires an ordinary `INTEGER` or
+    `BIGINT` equality, at least 16,777,216 probe rows after part pruning and a build above
+    65,536 keys that passes the usual Bloom gates. The inclusive key span must exceed 32 and
+    be at most 64 slots per build row. The bitmap uses at most 96 MiB and must leave at least
+    half the query budget free. Wider spans, unsafe predicates and memory retries keep the
+    ordinary Bloom path.
     `range_only_filter` counts builds that reused their key bounds for part pruning and skipped
     Bloom filter construction. An ordinary inner join with one integer or date key can do this
     when it has a single probe scan, the build exceeds the 65,536-key publication limit and its

@@ -6984,6 +6984,61 @@ TEST_F(HashJoinTest, SparseBitmapRequiresAnEligiblePrimaryBloom) {
   }
 }
 
+TEST_F(HashJoinPlanTest, HashedBitmapReplacesBloomOnlyForAnEligibleProbe) {
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
+  constexpr int64_t kMinProbe = int64_t{16} * 1024 * 1024;
+  const auto build = KeyTable("b", 1, kRows, [](int64_t i) { return 40 * i; });
+  const auto schema =
+      arrow::schema({arrow::field("pk", arrow::int64()), arrow::field("pid", arrow::int32())});
+  enum class Case : std::uint8_t { kEligible, kRetry, kSmall, kBarrier };
+  for (const auto which : {Case::kEligible, Case::kRetry, Case::kSmall, Case::kBarrier}) {
+    SCOPED_TRACE(static_cast<int>(which));
+    const auto probe = std::make_shared<MemoryTable>(
+        schema,
+        arrow::RecordBatchVector{
+            BatchOf(schema, {Int64s({-2, -1}), Int32s({-2, -1})}),
+            BatchOf(schema, {Int64s({0, 1, std::nullopt, 40}), Int32s({0, 1, 2, 40})})},
+        /*split=*/true);
+    probe->set_claimed_rows(which == Case::kSmall ? kMinProbe - 1 : kMinProbe);
+    const auto key = MixedColumn("p", 0);
+    auto input = ScanOf(probe, "p");
+    if (which == Case::kBarrier) {
+      // The mixed-type predicate cannot be skipped on a Bloom false positive.
+      input =
+          Node(plan::FilterNode{.input = input,
+                                .predicates = {{.kind = plan::Predicate::Kind::kCompareColumns,
+                                                .column = key,
+                                                .other = Column(1, "pid", LogicalType::kInteger),
+                                                .op = plan::CompareOp::kEq}}});
+    }
+    const auto join = JoinOf(input, ScanOf(build, "b"), {key}, {MixedColumn("b", 0)});
+    std::atomic<bool> used = false;
+    auto ctx = ContextOf(nullptr, 4096);
+    ctx.composite_filter_used = which == Case::kRetry ? nullptr : &used;
+    ProfileNode profile(true);
+    const auto result = RunPlan(PlanOf(join, 4), ctx, &profile);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_EQ(profile.children().size(), 2U);
+    const bool bitmap = which == Case::kEligible;
+    const auto& upper = *profile.children()[1];
+    EXPECT_EQ(used.load(), bitmap);
+    EXPECT_EQ(MetricOf(upper, "hashed_bitmap").has_value(), bitmap);
+    testing::ExpectRuntimeChoice(upper, "key_filter_build", bitmap ? "hashed_bitmap" : "bloom",
+                                 plan::TraceOutcome::kApplied, {{"rows", kRows}});
+    EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{1}));
+    EXPECT_EQ(probe->filtered_scans(), 1);
+    EXPECT_EQ(RowsOf(**result), (Rows{{"0", "0", "0", "0"}, {"40", "40", "40", "1"}}));
+    if (bitmap) {
+      const ProfileNode* scan = &profile;
+      while (scan->name() != "Scan") {
+        ASSERT_FALSE(scan->children().empty());
+        scan = scan->children().front();
+      }
+      EXPECT_EQ(MetricOf(*scan, "key_dropped"), 2);
+    }
+  }
+}
+
 TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
   // The outlier keeps the first build hashed and its span too wide for a bitmap.
   // The later build is direct, but too large to publish its individual keys.
@@ -6993,12 +7048,14 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
   constexpr int64_t kHigh = (kRows - 2) * 12;
   constexpr std::array<std::optional<int64_t>, 8> kKeys{-12, 0, std::nullopt, 1, kHigh, 0, 1, 1};
   const auto build = KeyTable("b", 1, kRows, [](int64_t i) { return (i - 1) * 12; });
+  const auto hashed = KeyTable("l", 1, kRows, [](int64_t i) { return i < 4 ? i * 2 : i * 40; });
   const auto id = Column(1, "pid", LogicalType::kBigInt);
   const auto high = std::to_string(kHigh);
   const Rows expected{{"-12", "0", "0", "0", "-12", "0"},
                       {high, "4", "4", "2", high, std::to_string(kRows - 1)}};
   enum class Case : std::uint8_t {
     kBoth,
+    kTwoBitmaps,
     kPushed,
     kSmallProbe,
     kRetry,
@@ -7008,8 +7065,8 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
     kDirect
   };
   using enum Case;
-  for (const Case which :
-       {kBoth, kPushed, kSmallProbe, kRetry, kDisabled, kResidual, kSameKey, kDirect}) {
+  for (const Case which : {kBoth, kTwoBitmaps, kPushed, kSmallProbe, kRetry, kDisabled, kResidual,
+                           kSameKey, kDirect}) {
     SCOPED_TRACE(static_cast<int>(which));
     // Both parts overlap both builds. The bitmap rejects NULL and holes in the span,
     // the Bloom filter can reject ids 1 and 5, and both endpoints must survive.
@@ -7025,8 +7082,9 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
           .input = input,
           .predicates = {testing::Compare(id, plan::CompareOp::kGe, testing::BigInt(0))}});
     }
+    const auto& primary = which == kDirect ? direct : lower;
     auto inner = std::get<plan::JoinNode>(*JoinOf(
-        input, ScanOf(which == kDirect ? direct : lower, "l"), {id}, {MixedColumn("l", 0)}));
+        input, ScanOf(which == kTwoBitmaps ? hashed : primary, "l"), {id}, {MixedColumn("l", 0)}));
     if (which == kDisabled) {
       inner.probe_row_filter = std::make_shared<const plan::ProbeRowFilterBinding>(
           plan::ProbeRowFilterBinding{.disabled = true, .local = true});
@@ -7060,7 +7118,9 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
     }
     EXPECT_EQ(MetricOf(*scan, "key_filter").value_or(0), which == kDisabled ? 0 : 1);
     // The override only clears the ordinary filter. Additional exact filters are independent.
-    const bool bitmap = which == kBoth || which == kPushed || which == kDisabled;
+    const bool bitmap =
+        which == kBoth || which == kTwoBitmaps || which == kPushed || which == kDisabled;
+    EXPECT_EQ(HasChoiceIn(profile, "key_filter_build", "hashed_bitmap"), which == kTwoBitmaps);
     EXPECT_EQ(MetricOf(*scan, "key_exact_filter").value_or(0), bitmap ? 1 : 0);
     const auto exact = MetricOf(*scan, "key_exact_dropped").value_or(0);
     const auto bloom = MetricOf(*scan, "key_dropped").value_or(0);

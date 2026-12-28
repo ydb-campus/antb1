@@ -564,7 +564,7 @@ class JoinTableBuilder {
   arrow::Result<std::shared_ptr<const JoinTable>> Finish(
       std::atomic<bool>* speculative_memory_used = nullptr, ProfileNode* profile = nullptr);
 
-  // A Bloom filter over the key hash of every row the parts kept, for the scan of a probe side to
+  // A filter over every key the parts kept, for the scan of a probe side to
   // reject rows that can match nothing (docs/adr/0029-dynamic-join-filters.md, D1). Null -- not an
   // error -- when the spec's keys are not the one integer or DATE column a scan can hash the same
   // way, or when the filter does not fit the budget.
@@ -576,8 +576,10 @@ class JoinTableBuilder {
   // of NULLs, or one outside the values, may hold a match.
   // When the only probe scan cannot use a Bloom filter above max_bloom_rows, a large
   // single-key build can publish its existing interval without collecting hashes again.
+  // Opt in to exact bits only for a scan that can safely reject Bloom false positives
+  // and a caller that can retry without the extra memory.
   arrow::Result<std::shared_ptr<KeyFilter>> MakeKeyFilter(
-      std::optional<int64_t> max_bloom_rows = std::nullopt) const;
+      std::optional<int64_t> max_bloom_rows = std::nullopt, bool allow_bitmap = false) const;
 
  private:
   JoinTableBuilder(std::shared_ptr<const JoinBuildSpec> spec, int64_t num_parts,
