@@ -612,11 +612,15 @@ arrow::Result<std::unique_ptr<GroupTable>> MakePartTable(
 
 // The scheduler may discard finished parts and replay them after an earlier allocation fails.
 // Count rows, groups and layouts when Next() hands the accepted result to its consumer.
-void RecordGroupCounts(ProfileNode& profile, const PartGroups& part, LocalGroupLayout layout,
-                       int64_t routed_parts = 1) {
+void RecordLocalCounts(ProfileNode& profile, const PartGroups& part) {
   profile.Add("local_rows", MetricUnit::kCount, part.local_rows);
   const auto groups = part.partitioned ? part.partitioned->num_groups() : part.table->num_groups();
   profile.Add("local_groups", MetricUnit::kCount, Narrow<int64_t>(groups));
+}
+
+void RecordGroupCounts(ProfileNode& profile, const PartGroups& part, LocalGroupLayout layout,
+                       int64_t routed_parts = 1) {
+  RecordLocalCounts(profile, part);
   if (part.raw_rows > 0) {
     profile.Add("raw_parts", MetricUnit::kCount, routed_parts);
     profile.Add("raw_rows", MetricUnit::kCount, part.raw_rows);
@@ -1154,11 +1158,12 @@ arrow::Status PartGroupAggregateOperator::OpenHash(const ExecContext& ctx) {
     } else {
       ANTB1_CHECK(end - begin == 1);
       const bool separate_states =
-          predicates.size() == 2 && !routing_key && layout == LocalGroupLayout::kAdaptive;
+          predicates.size() == 2 && !routing_key &&
+          (layout == LocalGroupLayout::kAdaptive || layout == LocalGroupLayout::kSingle);
       ANTB1_CHECK(separate_states);
-      ARROW_ASSIGN_OR_RAISE(auto second,
-                            PartGrouper::Make(keys, aggregates, width, part_ctx,
-                                              LocalGroupLayout::kAdaptive, nullptr, profile));
+      // Both readers use the layout admitted by Open and keep independent part subtotals.
+      ARROW_ASSIGN_OR_RAISE(auto second, PartGrouper::Make(keys, aggregates, width, part_ctx,
+                                                           layout, nullptr, profile));
       ARROW_RETURN_NOT_OK(RunPart(
           *pipeline, begin, part_ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
             ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, part_ctx.pool));
@@ -1304,7 +1309,8 @@ arrow::Status PartGroupAggregateOperator::Merge() {
     if (profile() != nullptr) {
       RecordGroupCounts(*profile(), *part->first, layout_, part->routed_parts);
       if (part->second) {
-        RecordGroupCounts(*profile(), *part->second, layout_);
+        // The second state contributes rows and groups, but shares the same physical part.
+        RecordLocalCounts(*profile(), *part->second);
       }
     }
     const std::size_t per_domain =

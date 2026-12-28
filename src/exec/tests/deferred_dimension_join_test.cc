@@ -450,9 +450,25 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
   EXPECT_EQ(MetricOf(split, "split_rows_1"), 9);
   const auto* producer = FindSharedProducer(fast);
   ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(MetricOf(*producer, "single_local_parts"), 3);
   EXPECT_EQ(MetricOf(*producer, "local_rows"), 18);
   EXPECT_EQ(MetricOf(*producer, "local_groups"), 14);
   EXPECT_EQ(packets->scanned_parts().size() - before, 3U);
+
+  // Fit each part in one batch. Both readers select noncontiguous rows from
+  // the same arrays, including a NULL input and terms that must cancel in order.
+  ProfileNode mixed(true);
+  const auto wide = Execute(query("sensors", "sensors"), mixed, /*batch_size=*/32);
+  ASSERT_TRUE(wide.ok()) << wide.status();
+  EXPECT_TRUE((*wide)->Equals(**expected));
+  EXPECT_EQ(MetricOf(mixed, "dimension_verified"), 1);
+  const auto* selected = FindSharedProducer(mixed);
+  ASSERT_NE(selected, nullptr);
+  ASSERT_NE(selected->choices(), nullptr);
+  EXPECT_EQ(selected->choices()->group_layout, "single_split");
+  EXPECT_EQ(MetricOf(*selected, "single_local_parts"), 3);
+  EXPECT_EQ(MetricOf(*selected, "local_rows"), 18);
+  EXPECT_EQ(MetricOf(*selected, "local_groups"), 14);
 
   before = packets->scanned_parts().size();
   ProfileNode ordinary;
@@ -460,6 +476,10 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
   ASSERT_TRUE(reference.ok()) << reference.status();
   ASSERT_EQ((*reference)->num_rows(), 5);
   EXPECT_EQ(ordinary.name(), "SharedGroupPartitions");
+  // A downstream SUM can observe the group order of a standalone split.
+  const auto* original = FindSharedProducer(ordinary);
+  ASSERT_NE(original, nullptr);
+  EXPECT_FALSE(MetricOf(*original, "single_local_parts").has_value());
   EXPECT_EQ(packets->scanned_parts().size() - before, 3U);
 
   before = packets->scanned_parts().size();

@@ -809,10 +809,14 @@ When estimating the combined result against the 256 MiB cap, it counts one value
 other grouping key fixed by a common equality.
 
 Two branches summing the same DOUBLE expression for different lookup values can still
-share the fact scan under this guard. They use the separate states described below so
-each sum keeps its own input and merge order. If dimension verification fails, the
-original plan can still qualify for a shared scan under its own ordering and size
-checks. It reads the facts again and discards all results from the failed attempt.
+share the fact scan under this guard. Each reader can apply a selection mask to the
+same batch and update its own fixed-key table in row order. Each part contributes one
+subtotal per group, and the executor merges those subtotals in part order. A table that
+cannot consume selected rows uses the original grouping path. The guarded dimension
+plan consumes each partial directly, so a change in group emission order cannot affect
+a later sum. If dimension verification fails, the original plan can still qualify for
+a shared scan under its own ordering and size checks. It reads the facts again and
+discards all results from the failed attempt.
 
 If widening a lookup build could make its key range span extra probe parts, the producer must
 retain the exact lookup keys. An unchanged build that exceeds the exact-key limit can use the

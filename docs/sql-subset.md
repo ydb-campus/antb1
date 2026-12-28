@@ -2332,7 +2332,9 @@ with none of them beside it is a filter the run declined.
     grouped branches that differ only by an integer or DATE equality on a retained key can share
     one aggregate. Each reader filters the materialized groups for its own value. For a DOUBLE
     SUM over a single partial SUM, two readers can share a fact scan while keeping separate
-    accumulation states, as in `SharedGroupPartitions` below. The guarded
+    accumulation states, as in `SharedGroupPartitions` below. The `single_split` layout
+    requests fixed-key tables that read each selection directly from the shared batch.
+    `single_local_parts` counts parts processed this way once across both readers. The guarded
     input reports `shared_rows` for a completed shared build. Its `shared_fallbacks` counter
     includes retries that keep the deferred lookup and run the per-value aggregates independently.
   - `SharedGroupPartitions` shows grouped readers sharing a fact scan and lookup join.
