@@ -2005,18 +2005,43 @@ bool CanPublishKeyFilter(const std::shared_ptr<const JoinBuildSpec>& spec) {
 }
 
 arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter(
-    std::optional<int64_t> max_bloom_rows) const {
+    std::optional<int64_t> max_bloom_rows, bool allow_bitmap) const {
   if (!CanPublishKeyFilter(spec_)) {
     return nullptr;
   }
   // Release has already combined the bounds of all nonempty parts for a direct
   // candidate, even if a sparse domain ultimately requires a hashed table. Below
   // the publication limit the exact key list can prune gaps within that range.
+  const auto& key = spec_->keys().front();
   if (max_bloom_rows && next_part_ == num_parts_ && failed_.ok() &&
-      std::cmp_greater(num_rows_, *max_bloom_rows) &&
       std::cmp_greater(num_rows_, KeyFilter::kMaxPublishedKeys) && spec_->direct_candidate() &&
       !spec_->any_null_equal()) {
-    return KeyFilter::Make(Narrow<int64_t>(num_rows_), budget_, std::pair{min_key_, max_key_});
+    const auto rows = Narrow<int64_t>(num_rows_);
+    if (rows > *max_bloom_rows) {
+      return KeyFilter::Make(rows, budget_, std::pair{min_key_, max_key_});
+    }
+    // Outside even the sparse direct layout, the table is guaranteed to be hashed.
+    // Release combined the bounds over these same non-NULL pieces, so one walk fills
+    // the bitmap. A refused reservation leaves the ordinary Bloom path untouched.
+    if (allow_bitmap &&
+        (key.type == plan::LogicalType::kInteger || key.type == plan::LogicalType::kBigInt) &&
+        Int128{max_key_} - min_key_ >= Int128{kSparseDirectSlotsPerRow} * num_rows_) {
+      if (auto bitmap = KeyFilter::TryMakeJoinBitmap(rows, min_key_, max_key_, budget_)) {
+        for (const auto& part : parts_) {
+          for (const auto& piece : part->pieces_) {
+            const auto& values = *piece.rows->column_data(key.index);
+            VisitDirectType(key.type, [&]<class T>(T /*type*/) {
+              const std::span<const T> keys(values.GetValues<T>(1),
+                                            Narrow<std::size_t>(values.length));
+              for (const auto value : keys) {
+                bitmap->AddExact(value);
+              }
+            });
+          }
+        }
+        return bitmap;
+      }
+    }
   }
   int64_t rows = 0;
   for (const std::shared_ptr<const JoinBuildPart>& part : parts_) {
@@ -2036,7 +2061,7 @@ arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter(
   // Only up to kMaxPublishedKeys of them are kept: past that the interval is published alone, which
   // costs one pass and no memory. The pieces are read for both because they are about to be freed
   // -- Finish keeps no hash, and the direct layout keeps no key either.
-  const int key_column = spec_->keys().front().index;
+  const int key_column = key.index;
   // The budget approves the values before they are held, not after: ReserveKeys charges them, and
   // only then are they collected. Asked in this order so that a budget too tight for them costs
   // neither the memory nor the pass -- and so that the bytes are never briefly unaccounted, which

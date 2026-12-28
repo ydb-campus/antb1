@@ -658,6 +658,118 @@ TEST_F(JoinTableTest, DirectBitmapBoundsTheSpanIndependentlyOfKeyPublication) {
   }
 }
 
+TEST_F(JoinTableTest, HashedBitmapKeepsTheRangeAndOnlyTheSelectedKeys) {
+  constexpr int64_t kFirst = KeyFilter::kMaxPublishedKeys + 1;
+  constexpr int64_t kRows = kFirst + 4;  // The second part contributes four rows, one a duplicate.
+  constexpr int64_t kLow = -64;
+  constexpr int64_t kHigh = kLow + (64 * kRows) - 1;
+  std::vector<std::optional<int64_t>> keys;
+  keys.reserve(kFirst);
+  for (int64_t row = 0; row < kFirst; ++row) {
+    keys.emplace_back(40 * row);
+  }
+  for (const LogicalType type : {LogicalType::kInteger, LogicalType::kBigInt}) {
+    SCOPED_TRACE(plan::ToString(type));
+    BuildData data({type});
+    data.Add(0, {IntegersOf(type, keys)})
+        .Add(1, {IntegersOf(type, {kLow, -1, 0, kHigh, 7, std::nullopt})},
+             Bools({true, true, true, true, false, true}));
+    MemoryBudget budget(kGiB);
+    const auto spec = JoinBuildSpec::Make(data.schema(), data.keys()).ValueOrDie();
+    const auto parts = MakeParts(data, spec).ValueOrDie();
+    auto builder = JoinTableBuilder::Make(spec, 2, nullptr, 1, &budget).ValueOrDie();
+    ASSERT_TRUE(builder->Add(0, parts[0]).ok());
+    // Part 0 alone would pass the span test, but its bounds can still change.
+    const auto partial = builder->MakeKeyFilter(kRows, true).ValueOrDie();
+    ASSERT_NE(partial, nullptr);
+    EXPECT_FALSE(partial->has_exact_bitmap());
+    ASSERT_TRUE(builder->Add(1, parts[1]).ok());
+    ASSERT_TRUE(builder->Merged().ok());
+
+    const auto range = builder->MakeKeyFilter(0, true).ValueOrDie();
+    ASSERT_NE(range, nullptr);
+    EXPECT_TRUE(range->range_only());
+    const auto before = budget.bytes_allocated();
+    {
+      const auto filter = builder->MakeKeyFilter(kRows, true).ValueOrDie();
+      ASSERT_NE(filter, nullptr);
+      ASSERT_TRUE(filter->has_exact_bitmap());
+      EXPECT_FALSE(filter->range_only());
+      EXPECT_FALSE(filter->has_exact_keys());
+      EXPECT_EQ(filter->keys(), kRows);
+      EXPECT_EQ(filter->bytes(), (kHigh - kLow + 1) / 8);
+      EXPECT_EQ(budget.bytes_allocated(), before + filter->bytes());
+      EXPECT_TRUE(filter->MayContain(0));  // Hash-only readers must pass through.
+      EXPECT_FALSE(filter->MayHoldAKeyIn(kLow - 1, kLow - 1));
+      EXPECT_TRUE(filter->MayHoldAKeyIn(kHigh, kHigh));
+      EXPECT_FALSE(filter->MayHoldAKeyIn(kHigh + 1, kHigh + 1));
+      for (const auto key : std::array<int64_t, 5>{kLow, -1, 0, 40 * (kFirst - 1), kHigh}) {
+        EXPECT_TRUE(filter->ContainsExact(key)) << key;
+      }
+      for (const auto key : std::array<int64_t, 4>{kLow - 1, 7, kHigh - 1, kHigh + 1}) {
+        EXPECT_FALSE(filter->ContainsExact(key)) << key;
+      }
+    }
+    EXPECT_EQ(budget.bytes_allocated(), before);
+    // The opt-out and an allocation that would cross the pressure threshold both keep Bloom.
+    for (const bool allow : {false, true}) {
+      MemoryReservation held;
+      held.Reset(&budget);
+      if (allow) {
+        ASSERT_TRUE(held.Resize((kGiB / 2) - before).ok());
+      }
+      const auto bloom = builder->MakeKeyFilter(kRows, allow).ValueOrDie();
+      ASSERT_NE(bloom, nullptr);
+      EXPECT_FALSE(bloom->has_exact_bitmap());
+      EXPECT_FALSE(bloom->range_only());
+      EXPECT_GT(bloom->bytes(), 0);
+      const auto probe = IntegersOf(type, {kLow, kHigh});
+      const auto hashes = KeyHashes(arrow::compute::ExecBatch({probe}, 2)).ValueOrDie();
+      for (const auto hash : hashes) {
+        EXPECT_TRUE(bloom->MayContain(hash));
+      }
+    }
+    EXPECT_EQ(budget.bytes_allocated(), before);
+    EXPECT_EQ(builder->Finish().ValueOrDie()->layout(), JoinTable::Layout::kHashed);
+  }
+}
+
+TEST_F(JoinTableTest, HashedBitmapRequiresOrdinaryEqualityAndABoundedSparseSpan) {
+  constexpr int64_t kLow = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
+  const auto check = [](int64_t rows, int64_t high, bool null_equal, bool expect_bitmap,
+                        LogicalType type = LogicalType::kBigInt) {
+    SCOPED_TRACE(high);
+    const int64_t low = type == LogicalType::kDate ? 0 : kLow;
+    std::vector<std::optional<int64_t>> keys(Narrow<std::size_t>(rows), low);
+    keys.back() = high;
+    BuildData data({type});
+    data.Add(0, {IntegersOf(type, keys)});
+    const auto spec =
+        JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {null_equal}).ValueOrDie();
+    const auto parts = MakeParts(data, spec).ValueOrDie();
+    auto builder = JoinTableBuilder::Make(spec, 1, nullptr, 1, nullptr).ValueOrDie();
+    ASSERT_TRUE(builder->Add(0, parts.front()).ok());
+    ASSERT_TRUE(builder->Merged().ok());
+    const auto filter = builder->MakeKeyFilter(rows, true).ValueOrDie();
+    ASSERT_NE(filter, nullptr);
+    ASSERT_EQ(filter->has_exact_bitmap(), expect_bitmap);
+    EXPECT_EQ(filter->has_exact_keys(), rows <= KeyFilter::kMaxPublishedKeys);
+    if (expect_bitmap) {
+      EXPECT_TRUE(filter->ContainsExact(low));
+      EXPECT_TRUE(filter->ContainsExact(high));
+      EXPECT_FALSE(filter->ContainsExact(std::numeric_limits<int64_t>::max()));
+    }
+  };
+  check(kRows, kLow + (32 * kRows) - 1, false, false);  // Can use a direct index.
+  check(kRows, kLow + (32 * kRows), false, true);
+  check(kRows, kLow + (64 * kRows), false, false);  // One bit too wide.
+  check(kRows, std::numeric_limits<int64_t>::max(), false, false);
+  check(kRows, kLow + (40 * kRows), true, false);
+  check(kRows, 40 * kRows, false, false, LogicalType::kDate);
+  check(kRows - 1, kLow + (40 * kRows), false, false);  // Still publishes the keys.
+}
+
 // Only the sparse half of the rule asks the budget (ADR 0026's C5a): an index of more than an
 // eighth of the limit, or one that does not fit in what is still free, is not taken, because a
 // build that would fail its budget on an index is better hashed than failed. A key dense enough for

@@ -101,7 +101,8 @@ TEST(MemoryFallbackTest, TraceSeparatesSpeculationAndLogicalRetries) {
   plan::LogicalPlan saved;
   saved.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
   const auto run = [&](const plan::LogicalPlan& chosen,
-                       std::atomic<bool>* used) -> arrow::Result<int> {
+                       MemoryRetryFlags flags) -> arrow::Result<int> {
+    auto* const used = flags.speculative;
     if (&chosen == &saved) {
       return 1;
     }
@@ -139,6 +140,59 @@ TEST(MemoryFallbackTest, TraceSeparatesSpeculationAndLogicalRetries) {
   EXPECT_EQ(TraceValue(sink.events.back(), "attempts"), 2);
 }
 
+TEST(MemoryFallbackTest, DropsHashedBitmapBeforeOtherSpeculation) {
+  for (const bool needs_conservative : {false, true}) {
+    SessionTrace sink;
+    plan::PlannerTrace trace(sink);
+    trace.Start();
+    trace.BeginAttempt();
+    plan::LogicalPlan logical;
+    logical.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
+    int runs = 0;
+    const auto run = [&](const plan::LogicalPlan& chosen,
+                         MemoryRetryFlags flags) -> arrow::Result<int> {
+      EXPECT_EQ(&chosen, &logical);
+      ++runs;
+      EXPECT_EQ(flags.hashed_bitmap != nullptr, runs == 1);
+      EXPECT_EQ(flags.speculative != nullptr, runs <= 2);
+      if (flags.speculative != nullptr) {
+        EXPECT_FALSE(flags.speculative->load());
+        flags.speculative->store(true);
+      }
+      if (flags.hashed_bitmap != nullptr) {
+        flags.hashed_bitmap->store(true);
+        return arrow::Status::OutOfMemory("bitmap retained");
+      }
+      if (needs_conservative && flags.speculative != nullptr) {
+        return arrow::Status::OutOfMemory("other speculation retained");
+      }
+      return runs;
+    };
+    const auto result = RunWithMemoryFallback(logical, {}, run, nullptr, &trace);
+    trace.Finish(result.ok());
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(*result, needs_conservative ? 3 : 2);
+    EXPECT_TRUE(sink.Has("execution", "retry", "disable_hashed_bitmap"));
+    EXPECT_EQ(sink.Has("execution", "retry", "disable_speculation"), needs_conservative);
+  }
+}
+
+TEST(MemoryFallbackTest, BitmapRetryDoesNotReuseSpeculationFromTheFailedRun) {
+  const plan::LogicalPlan logical;
+  int runs = 0;
+  const auto run = [&](const plan::LogicalPlan&, MemoryRetryFlags flags) -> arrow::Result<int> {
+    ++runs;
+    if (flags.hashed_bitmap != nullptr && flags.speculative != nullptr) {
+      flags.hashed_bitmap->store(true);
+      flags.speculative->store(true);
+    }
+    return arrow::Status::OutOfMemory("unrelated allocation");
+  };
+  const auto result = RunWithMemoryFallback(logical, {}, run);
+  EXPECT_TRUE(result.status().IsOutOfMemory());
+  EXPECT_EQ(runs, 2);
+}
+
 TEST(MemoryFallbackTest, ReleasesPendingProbeOutputBeforeRetryingAParentAllocation) {
   constexpr int64_t kLimit = 128;
   exec::MemoryBudget backend(kLimit);
@@ -148,7 +202,8 @@ TEST(MemoryFallbackTest, ReleasesPendingProbeOutputBeforeRetryingAParentAllocati
   fallback.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
   std::vector<bool> lookahead;
   auto run = [&](const plan::LogicalPlan& chosen,
-                 std::atomic<bool>* used) -> arrow::Result<std::unique_ptr<arrow::Buffer>> {
+                 MemoryRetryFlags flags) -> arrow::Result<std::unique_ptr<arrow::Buffer>> {
+    auto* const used = flags.speculative;
     EXPECT_EQ(&chosen, &logical);
     EXPECT_EQ(budget.bytes_allocated(), 0);
     lookahead.push_back(used != nullptr);
@@ -174,7 +229,8 @@ TEST(MemoryFallbackTest, OnlyRetriesUsedProbeLookaheadOnAnAllocationFailure) {
     int attempts = 0;
     const auto error = used_wave ? arrow::Status::Invalid("bad input")
                                  : arrow::Status::OutOfMemory("input does not fit");
-    auto run = [&](const plan::LogicalPlan&, std::atomic<bool>* used) -> arrow::Result<int> {
+    auto run = [&](const plan::LogicalPlan&, MemoryRetryFlags flags) -> arrow::Result<int> {
+      auto* const used = flags.speculative;
       ++attempts;
       if (used != nullptr) {
         used->store(used_wave);
@@ -193,7 +249,8 @@ TEST(MemoryFallbackTest, RunsThePlanFallbackWhenTheSerialProbeAlsoExceedsTheBudg
   fallback.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
   std::vector<bool> primary_attempts;
   std::vector<bool> fallback_attempts;
-  auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* used) -> arrow::Result<int> {
+  auto run = [&](const plan::LogicalPlan& chosen, MemoryRetryFlags flags) -> arrow::Result<int> {
+    auto* const used = flags.speculative;
     const bool primary = &chosen == &logical;
     (primary ? primary_attempts : fallback_attempts).push_back(used != nullptr);
     if (used != nullptr) {
@@ -223,8 +280,7 @@ TEST(MemoryFallbackTest, FailedReplanPreservesTheSavedRetryOrOriginalFailure) {
       fallback.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
     }
     int attempts = 0;
-    const auto run = [&](const plan::LogicalPlan& chosen,
-                         std::atomic<bool>*) -> arrow::Result<int> {
+    const auto run = [&](const plan::LogicalPlan& chosen, MemoryRetryFlags) -> arrow::Result<int> {
       ++attempts;
       if (&chosen == &fallback) {
         return 1;
@@ -914,7 +970,7 @@ TEST_F(ProbeRowFilterTest, KnobsKeepOnlyTheAttemptSupplyingTheSuccessfulRetry) {
       }
       return retry;
     };
-    const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) {
+    const auto run = [&](const plan::LogicalPlan& chosen, MemoryRetryFlags) {
       return RunWithKnobs(chosen, *settings, knobs.attempt, report, nullptr,
                           [&](const plan::LogicalPlan&) -> arrow::Result<int> {
                             if (&chosen == &logical) {
@@ -962,7 +1018,7 @@ TEST_F(ProbeRowFilterTest, KnobAliasCollisionOnReplanCannotFallBackToTheSavedTre
   const auto logical =
       plan::BindAndOptimize(*sql::Parse(kOne), session->catalog(), {.knobs = &knobs}).ValueOrDie();
   const plan::LogicalPlan saved{.root = logical.root};
-  const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) -> arrow::Result<int> {
+  const auto run = [&](const plan::LogicalPlan& chosen, MemoryRetryFlags) -> arrow::Result<int> {
     EXPECT_EQ(&chosen, &logical);
     return arrow::Status::OutOfMemory("retry");
   };
@@ -1092,7 +1148,8 @@ TEST_F(ProbeRowFilterTest, EachRetryResolvesAgainAndOnlyTheRetainedReadCounts) {
   for (const bool first_reads : {true, false}) {
     KnobReport report;
     std::shared_ptr<std::atomic<bool>> discarded;
-    const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* used) {
+    const auto run = [&](const plan::LogicalPlan& chosen, MemoryRetryFlags flags) {
+      auto* const used = flags.speculative;
       return RunWithKnobs(chosen, *settings, 1, report, nullptr,
                           [&](const plan::LogicalPlan& bound) -> arrow::Result<int> {
                             const auto& binding = join_of(bound).probe_row_filter;
@@ -1129,7 +1186,7 @@ TEST_F(ProbeRowFilterTest, EachRetryResolvesAgainAndOnlyTheRetainedReadCounts) {
 
   // A fresh bind can remove a target entirely. The original decision stays in the history.
   KnobReport report;
-  const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) {
+  const auto run = [&](const plan::LogicalPlan& chosen, MemoryRetryFlags) {
     return RunWithKnobs(chosen, *settings, &chosen == &logical ? 1U : 2U, report, nullptr,
                         [&](const plan::LogicalPlan& bound) -> arrow::Result<int> {
                           if (&chosen == &logical) {
@@ -1204,7 +1261,7 @@ TEST_F(SessionTest, TraceDefinesPrivateAddressesOnTheSelectedSavedPlan) {
       std::make_shared<const plan::LogicalNode>(plan::LimitNode{.input = primary, .limit = 1});
   const plan::LogicalPlan logical{.root = primary};
   const plan::LogicalPlan saved{.root = backup};
-  const auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>*) -> arrow::Result<int> {
+  const auto run = [&](const plan::LogicalPlan& chosen, MemoryRetryFlags) -> arrow::Result<int> {
     if (&chosen == &saved) {
       return 1;
     }
@@ -2072,7 +2129,8 @@ TEST_F(SessionTest, SharedCandidateJoinReleasesItsBuildBeforeMemoryRetry) {
   exec::MemoryBudget budget(kLimit, &backend);
   std::vector<bool> attempts;
   const auto run = [&](const plan::LogicalPlan& chosen,
-                       std::atomic<bool>* used) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                       MemoryRetryFlags flags) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    auto* const used = flags.speculative;
     EXPECT_EQ(budget.bytes_allocated(), 0);
     attempts.push_back(used != nullptr);
     exec::ProfileNode profile;
@@ -2152,7 +2210,8 @@ TEST_F(SessionTest, MultiPartGroupingRetriesPerPartUnderMemoryPressure) {
   exec::MemoryBudget budget(kLimit);
   std::vector<bool> attempts;
   const auto run = [&](const plan::LogicalPlan& chosen,
-                       std::atomic<bool>* used) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                       MemoryRetryFlags flags) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    auto* const used = flags.speculative;
     EXPECT_EQ(budget.bytes_allocated(), 0);
     attempts.push_back(used != nullptr);
     ARROW_ASSIGN_OR_RAISE(auto op, exec::BuildPhysicalPlan(chosen));
@@ -3889,7 +3948,7 @@ TEST_F(SessionTest, RetriesLookupWithoutPrecomputationBeforeTheOriginalBuild) {
     exec::MemoryBudget budget(kLimit);
     int runs = 0;
     const auto run = [&](const plan::LogicalPlan& chosen,
-                         std::atomic<bool>*) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                         MemoryRetryFlags) -> arrow::Result<std::shared_ptr<arrow::Table>> {
       ++runs;
       EXPECT_EQ(&chosen == &*optimized, runs == 1);
       EXPECT_EQ(&chosen == &saved, runs == 3);
@@ -4332,7 +4391,8 @@ TEST_F(SessionTest, RetriesTheOriginalJoinWhenTheAggregateWindowExceedsTheBudget
   exec::MemoryBudget budget(kLimit);
   std::vector<bool> attempts;
   const auto run = [&](const plan::LogicalPlan& chosen,
-                       std::atomic<bool>* ready) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+                       MemoryRetryFlags flags) -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    auto* const ready = flags.speculative;
     EXPECT_EQ(budget.bytes_allocated(), 0);
     const bool first = &chosen == &*optimized;
     attempts.push_back(first);

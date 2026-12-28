@@ -23,7 +23,7 @@ namespace antb1::exec {
 namespace {
 
 constexpr int64_t kSpanPerKey = 8;
-// Cap both kinds of single-key bitmap at 512 KiB.
+// Cap both kinds of direct-index bitmap at 512 KiB.
 constexpr int64_t kMaxBitmapSpan = int64_t{4} * 1024 * 1024;
 
 // Visit one component a chunk at a time. Both passes can decline the filter early.
@@ -59,10 +59,9 @@ KeyFilter::KeyFilter() {
   blocks_ = kPassThrough.data();
 }
 
-arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(
-    int64_t num_keys, MemoryBudget* budget, std::optional<std::pair<int64_t, int64_t>> range_only) {
-  if (num_keys <= 0) {
-    return nullptr;
+int64_t KeyFilter::BloomBytes(int64_t num_keys, const MemoryBudget* budget) {
+  if (num_keys <= 0 || num_keys > kMaxBytes * 8 / kBitsPerKey) {
+    return 0;
   }
   // Whole blocks, rounded up to a power of two so the block index is a mask and not a division.
   const int64_t bits = num_keys * kBitsPerKey;
@@ -72,16 +71,22 @@ arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(
   const std::uint64_t blocks = std::bit_ceil(blocks_wanted);
   const int64_t bytes = Narrow<int64_t>(blocks) * Narrow<int64_t>(kWordsPerBlock) *
                         Narrow<int64_t>(sizeof(std::uint32_t));
-  if (bytes > kMaxBytes) {
-    return nullptr;  // past the cache, a filter costs more than it saves (kMaxBytes)
-  }
   // A filter the budget cannot hold is one the probe does without, which is what it does today.
   // Checked before reserving so that a build is never failed by a filter it did not need.
   if (budget != nullptr) {
     const std::optional<int64_t> limit = budget->limit();
-    if (limit.has_value() && (bytes > *limit / 8 || budget->bytes_allocated() + bytes > *limit)) {
-      return nullptr;
+    if (limit.has_value() && (bytes > *limit / 8 || budget->bytes_allocated() > *limit - bytes)) {
+      return 0;
     }
+  }
+  return bytes;
+}
+
+arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(
+    int64_t num_keys, MemoryBudget* budget, std::optional<std::pair<int64_t, int64_t>> range_only) {
+  const int64_t bytes = BloomBytes(num_keys, budget);
+  if (bytes == 0) {
+    return nullptr;
   }
   auto filter = std::shared_ptr<KeyFilter>(new KeyFilter());
   filter->memory_.Reset(budget);
@@ -93,9 +98,9 @@ arrow::Result<std::shared_ptr<KeyFilter>> KeyFilter::Make(
     return filter;
   }
   ARROW_RETURN_NOT_OK(filter->memory_.Resize(bytes));
-  filter->words_.assign(blocks * kWordsPerBlock, 0);
+  filter->words_.assign(Narrow<std::size_t>(bytes) / sizeof(std::uint32_t), 0);
   filter->blocks_ = filter->words_.data();
-  filter->block_mask_ = blocks - 1;
+  filter->block_mask_ = (filter->words_.size() / kWordsPerBlock) - 1;
   filter->bits_bytes_ = bytes;
   return filter;
 }
@@ -119,7 +124,29 @@ std::shared_ptr<KeyFilter> KeyFilter::AllocateBitmap(int64_t low, int64_t span,
   }
   filter->exact_bits_.resize(Narrow<std::size_t>(words));
   filter->exact_base_ = static_cast<std::uint64_t>(low);
+  filter->bits_bytes_ = bytes;
   return filter;
+}
+
+std::shared_ptr<KeyFilter> KeyFilter::TryMakeJoinBitmap(int64_t rows, int64_t low, int64_t high,
+                                                        MemoryBudget* budget) {
+  // Keep the Bloom publication gates and bound both the absolute working set and
+  // the cost of outliers. At 64 bits per row we spend at most 4x the Bloom target.
+  constexpr int64_t kMaxSpan = int64_t{96} * 1024 * 1024 * 8;
+  const Int128 span = Int128{high} - low + 1;
+  if (span > kMaxSpan || span > Int128{64} * rows || BloomBytes(rows, budget) == 0) {
+    return nullptr;
+  }
+  try {
+    auto filter = AllocateBitmap(low, static_cast<int64_t>(span), budget);
+    if (filter) {
+      filter->keys_ = rows;
+      filter->PublishKeys({}, low, high);
+    }
+    return filter;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
 }
 
 std::shared_ptr<const KeyFilter> KeyFilter::TryMakeOffsetBitmap(
@@ -269,8 +296,7 @@ void KeyFilter::TryBuildExactBitmap() {
         if (!exact_bits_.empty()) {
           exact_base_ = static_cast<std::uint64_t>(*low);
           for (const Int128 key : key_values_) {
-            const auto index = static_cast<std::uint64_t>(key) - exact_base_;
-            exact_bits_[index / 64] |= std::uint64_t{1} << (index % 64);
+            AddExact(static_cast<int64_t>(key));
           }
         }
       }

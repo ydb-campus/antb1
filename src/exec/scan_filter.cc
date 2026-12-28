@@ -481,17 +481,13 @@ class KeyScanFilter final : public plan::ScanFilter {
           break;
       }
     }
-    // Both paths use the build's hash, including its treatment of NULLs. Gathering row indices
-    // pays only on sparse selections, and SelectedGroupHashes takes 32-bit batch-relative rows.
+    // Both paths use the build's hash, including its treatment of NULLs.
     const arrow::compute::ExecBatch keys({values.array}, values.rows);
-    if (values.rows >= 64 && std::in_range<std::uint32_t>(values.rows)) {
-      const auto count = arrow::internal::CountSetBits(selected, offset, values.rows);
-      if (count == 0) {
+    if (const auto count = SparseCount(selected, offset, values.rows)) {
+      if (*count == 0) {
         return SelectedGroupHashes(keys, {}, {});  // Still validate the key type.
       }
-      if (count * 8 < values.rows) {
-        return ApplySparse(keys, offset, selected);
-      }
+      return ApplySparse(keys, offset, selected);
     }
     ARROW_ASSIGN_OR_RAISE(const std::vector<std::uint64_t> hashes, KeyHashes(keys));
     // How far ahead to warm the filter's cache lines. A probe row's read has no locality, so
@@ -529,6 +525,32 @@ class KeyScanFilter final : public plan::ScanFilter {
   }
 
  private:
+  // Walk only the survivors when a preceding filter left fewer than one row in eight.
+  // SelectedGroupHashes takes 32-bit batch-relative rows.
+  static std::optional<int64_t> SparseCount(const std::uint8_t* selected, int64_t offset,
+                                            int64_t rows) {
+    if (rows >= 64 && std::in_range<std::uint32_t>(rows)) {
+      const auto count = arrow::internal::CountSetBits(selected, offset, rows);
+      if (count * 8 < rows) {
+        return count;
+      }
+    }
+    return std::nullopt;
+  }
+
+  // The reader handles unaligned offsets and masks the final word. Consume the word
+  // before visiting any row so the visitor can clear bits of the selection in place.
+  template <typename Visit>
+  static void VisitSelectedWord(arrow::internal::BitmapUInt64Reader& reader, const Visit& visit) {
+    const auto start = reader.position();
+    auto word = reader.NextWord();
+    while (word != 0) {
+      const auto lowest = word & (~word + 1);
+      visit(start + std::bit_width(lowest) - 1);
+      word ^= lowest;
+    }
+  }
+
   // Only count rows cleared by this filter, excluding prior rejections (D3).
   void RecordDrops(int64_t dropped) const {
     if (dropped_ != nullptr && dropped > 0) {
@@ -539,8 +561,7 @@ class KeyScanFilter final : public plan::ScanFilter {
   arrow::Status ApplySparse(const arrow::compute::ExecBatch& keys, int64_t offset,
                             std::uint8_t* selected) const {
     // Keep scratch bounded even when survivors cluster. Leave room for an entire bitmap word
-    // before reading it, so the inner loop only visits set bits. The reader handles unaligned
-    // offsets and masks the final word, giving us indices relative to the key array.
+    // before reading it, so the inner loop only visits set bits.
     constexpr std::size_t kTile = 1024;
     constexpr std::size_t kPrefetch = 64;
     std::array<std::uint32_t, kTile> rows;
@@ -550,13 +571,7 @@ class KeyScanFilter final : public plan::ScanFilter {
     while (reader.position() < keys.length) {
       std::size_t count = 0;
       while (count <= kTile - 64 && reader.position() < keys.length) {
-        const auto start = reader.position();
-        auto word = reader.NextWord();
-        while (word != 0) {
-          const auto lowest = word & (~word + 1);
-          rows[count++] = Narrow<std::uint32_t>(start + std::bit_width(lowest) - 1);
-          word ^= lowest;
-        }
+        VisitSelectedWord(reader, [&](int64_t row) { rows[count++] = Narrow<std::uint32_t>(row); });
       }
       ARROW_RETURN_NOT_OK(
           SelectedGroupHashes(keys, std::span(rows).first(count), std::span(hashes).first(count)));
@@ -585,11 +600,30 @@ class KeyScanFilter final : public plan::ScanFilter {
     const auto keep_row = [&](int64_t i) {
       return (validity == nullptr || BitAt(validity, array.offset() + i)) && contains(values[i]);
     };
-    const auto apply_one = [&](int64_t i) {
-      const int64_t bit = offset + i;
-      if (BitAt(selected, bit) && !keep_row(i)) {
+    const auto apply_selected = [&](int64_t i) {
+      if (!keep_row(i)) {
         ++dropped;
-        arrow::bit_util::ClearBit(selected, bit);
+        arrow::bit_util::ClearBit(selected, offset + i);
+      }
+    };
+    // A large exact bitmap can cost a random load per row. Avoid those loads for
+    // rows already rejected by a pushed predicate or a second join filter.
+    if (filter_->has_exact_bitmap()) {
+      if (const auto count = SparseCount(selected, offset, array.length())) {
+        if (*count == 0) {
+          return arrow::Status::OK();
+        }
+        arrow::internal::BitmapUInt64Reader reader(selected, offset, array.length());
+        while (reader.position() < array.length()) {
+          VisitSelectedWord(reader, apply_selected);
+        }
+        RecordDrops(dropped);
+        return arrow::Status::OK();
+      }
+    }
+    const auto apply_one = [&](int64_t i) {
+      if (BitAt(selected, offset + i)) {
+        apply_selected(i);
       }
     };
     while (row < array.length() && (offset + row) % kRowsPerByte != 0) {

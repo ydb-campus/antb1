@@ -418,6 +418,7 @@ class WithEncodedLookup final : public Operator {
     ARROW_RETURN_NOT_OK(Close());
     ctx.ready_probe_used = nullptr;
     ctx.composite_filter_used = nullptr;
+    ctx.hashed_bitmap_used = nullptr;
     ctx.range_only_filter_used = nullptr;
     ctx.shared_window_used = nullptr;
     ctx.partitioned_set_used = nullptr;
@@ -553,6 +554,7 @@ class DecodeGroupTuple final : public Operator {
     ReleaseDictionaries();
     context.ready_probe_used = nullptr;
     context.composite_filter_used = nullptr;
+    context.hashed_bitmap_used = nullptr;
     context.range_only_filter_used = nullptr;
     context.multi_part_grouping_used = nullptr;
     try {

@@ -1280,8 +1280,8 @@ arrow::Result<std::shared_ptr<const PipelineBuilds>> PipelineBuildsOf(
 // Use the full scan's cardinality both when preparing the build and in CanFilterRows.
 constexpr int64_t kFilterBuildShare = 16;
 
-void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds,
-                          std::span<const int64_t> kept);
+void PlanScanBitmaps(const plan::ScanNode& scan, const PipelineBuilds& builds,
+                     std::span<const int64_t> kept);
 
 // With a profile node of the operator that consumes the parts (`consumer`), the pipeline is
 // profiled into its first child, once per part, the builds of its joins into the next ones, and
@@ -1321,7 +1321,7 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
         }
       }
     }
-    PlanComponentFilters(scan, *builds, *kept);
+    PlanScanBitmaps(scan, *builds, *kept);
   }
   int64_t sample = 0;
   int64_t rows = 0;
@@ -2089,7 +2089,7 @@ constexpr int64_t kFilterKeySpanShare = 8;
 //     is excluded outright -- it answers from the whole set, not row by row -- and so is a one-row
 //     join, which has no key.
 //   - one key whose column maps to a field of the scan and whose type the build and scan hash the
-//     same way (CanPublishKeyFilter), or a component selected by PlanComponentFilters for exact
+//     same way (CanPublishKeyFilter), or a component selected by PlanScanBitmaps for exact
 //     integer membership.
 //   - the build must have published a filter, which the type above makes possible and nothing
 //     guarantees: its keys may not have fit the budget.
@@ -2304,22 +2304,23 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
 }
 
 // A missing integer key (or one component of a pair) proves the row cannot match.
-// Only offer this work when it saves an intervening join and the probe is large enough
-// to amortize building a bitmap.
+// The innermost build can replace Bloom with exact bits. An additional bitmap
+// must save an intervening join to pay for a second scan filter.
 // Check the mapping once per pipeline, before Prepare and before any part can read it.
-void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& builds,
-                          std::span<const int64_t> kept) {
+void PlanScanBitmaps(const plan::ScanNode& scan, const PipelineBuilds& builds,
+                     std::span<const int64_t> kept) {
   constexpr int64_t kMinProbeRows = int64_t{16} * 1024 * 1024;
   constexpr int64_t kMaxBuildRows = int64_t{8} * 1024 * 1024;
   int64_t build_limit = 0;
   const auto joins = builds.joins.size();
-  for (std::size_t i = 1; i < joins; ++i) {
+  for (std::size_t i = 0; i < joins; ++i) {
     const auto at = joins - 1 - i;
     const auto& build = builds.builds[at];
     const auto& spec = *build->spec();
     const bool single = spec.keys().size() == 1;
-    if (build->kind() != plan::JoinKind::kInner || (!single && spec.keys().size() != 2) ||
-        spec.any_null_equal() || (single && !spec.direct_candidate())) {
+    if (build->kind() != plan::JoinKind::kInner ||
+        (!single && (i == 0 || spec.keys().size() != 2)) || spec.any_null_equal() ||
+        (single && !spec.direct_candidate())) {
       continue;
     }
     if (build_limit == 0) {
@@ -2352,6 +2353,14 @@ void PlanComponentFilters(const plan::ScanNode& scan, const PipelineBuilds& buil
               (type == plan::LogicalType::kInteger ? arrow::Type::INT32 : arrow::Type::INT64)) {
         columns[k] = key->column;
       }
+    }
+    if (i == 0) {
+      // The ordinary row filter already has a build size limit. An exact rejection
+      // must also be safe across every predicate between this join and its scan.
+      if (columns[0] >= 0) {
+        build->EnableHashedBitmap();
+      }
+      continue;
     }
     if (single && columns[0] >= 0) {
       const auto inner = ProbeKeyAt(scan, &builds, std::nullopt, 0);
@@ -2712,12 +2721,13 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
     if (add_exact) {
       exact.push_back({.keys = filter, .column = key->column});
     }
-    // A later direct build can shrink the selection before an earlier Bloom lookup.
+    // A later direct build can shrink the selection before an earlier hashed lookup.
     // Keep the published key list and the small IN-list path independent of this bitmap.
     const auto& candidate = key->build->component_filter();
-    const bool add_direct = candidate && candidate->bitmap && !prune_only && row_filter &&
-                            row_filter->column != key->column &&
-                            !row_filter->filter->has_exact_bitmap();
+    const bool add_direct =
+        candidate && candidate->bitmap && !prune_only && row_filter &&
+        row_filter->column != key->column &&
+        (!row_filter->filter->has_exact_bitmap() || !row_filter->filter->has_exact_keys());
     if (add_direct) {
       direct = &*candidate;
     }
