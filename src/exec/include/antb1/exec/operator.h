@@ -98,6 +98,9 @@ struct ExecContext {
   // qualifying quantities. A null pointer disables these optimizations.
   // A caller can use the same retry flag for the filter and probe lookahead.
   std::atomic<bool>* composite_filter_used = nullptr;
+  // A hashed join's exact bitmap can be larger than its Bloom filter. Retry
+  // without this bitmap first, retaining other builds' range-only filters.
+  std::atomic<bool>* hashed_bitmap_used = nullptr;
   // Skipping a Bloom reservation can admit a larger index or another build's exact keys.
   // Under a memory limit, a null flag requests the original Bloom allocation on retry.
   std::atomic<bool>* range_only_filter_used = nullptr;

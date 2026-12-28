@@ -232,6 +232,24 @@ arrow::Result<std::unique_ptr<exec::Operator>> PreparePhysical(const plan::Logic
   return op;
 }
 
+exec::ExecContext StatementContext(const SessionOptions& options, exec::MemoryBudget* memory,
+                                   arrow::internal::Executor* executor, MemoryRetryFlags flags) {
+  return {.pool = memory,
+          .batch_size = options.batch_size,
+          .executor = executor,
+          .threads = options.threads,
+          .budget = memory,
+          .ready_probe_used = flags.speculative,
+          .composite_filter_used = flags.speculative,
+          .hashed_bitmap_used = flags.hashed_bitmap,
+          .range_only_filter_used = flags.speculative,
+          .shared_window_used = flags.speculative,
+          .partitioned_set_used = flags.speculative,
+          .encoded_lookup_used = flags.speculative,
+          .multi_part_grouping_used = flags.speculative,
+          .shared_candidates_used = flags.speculative};
+}
+
 arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::LogicalPlan& logical,
                                                              const exec::ExecContext& ctx,
                                                              exec::ProfileNode* profile,
@@ -248,8 +266,8 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
   }
   const auto retries = ctx.budget->part_retries();
   const auto start = Clock::now();
-  // All speculative allocations normally share the same retry flag. Keep the
-  // flags separate while tracing, then restore their disjunction before retry.
+  // Split the shared retry flag while tracing, then restore its disjunction.
+  // The hashed bitmap has its own flag on both traced and ordinary runs.
   std::atomic<bool> probe{};
   std::atomic<bool> composite{};
   std::atomic<bool> range_only{};
@@ -285,11 +303,14 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
     if (any) {
       ctx.ready_probe_used->store(true, std::memory_order_relaxed);
     }
+    const bool bitmap = ctx.hashed_bitmap_used != nullptr &&
+                        ctx.hashed_bitmap_used->load(std::memory_order_relaxed);
     trace->Decision("execution", "speculation",
-                    any ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+                    (any || bitmap) ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
                     result.status().IsOutOfMemory() ? "out_of_memory" : "observed",
                     {{"ready_probe", probe.load()},
                      {"composite_filter", composite.load()},
+                     {"hashed_bitmap", bitmap},
                      {"range_only_filter", range_only.load()},
                      {"shared_window", window.load()},
                      {"partitioned_set", sets.load()},
@@ -486,22 +507,10 @@ arrow::Result<QueryResult> Session::Execute(std::string_view sql,
         auto logical, ParseAndBind(sql, statement.catalog, options, &result.timings, &fallback));
     const auto t0 = plan::PlannerTrace::Now(trace);
     result.memory = memory_;
-    auto run = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* speculative_memory_used)
-        -> arrow::Result<std::shared_ptr<arrow::Table>> {
+    auto run = [&](const plan::LogicalPlan& chosen,
+                   MemoryRetryFlags flags) -> arrow::Result<std::shared_ptr<arrow::Table>> {
       result.retried = &chosen != &logical;
-      exec::ExecContext ctx{.pool = memory_.get(),
-                            .batch_size = options_.batch_size,
-                            .executor = pool_.get(),
-                            .threads = options_.threads,
-                            .budget = memory_.get(),
-                            .ready_probe_used = speculative_memory_used,
-                            .composite_filter_used = speculative_memory_used,
-                            .range_only_filter_used = speculative_memory_used,
-                            .shared_window_used = speculative_memory_used,
-                            .partitioned_set_used = speculative_memory_used,
-                            .encoded_lookup_used = speculative_memory_used,
-                            .multi_part_grouping_used = speculative_memory_used,
-                            .shared_candidates_used = speculative_memory_used};
+      const auto ctx = StatementContext(options_, memory_.get(), pool_.get(), flags);
       std::optional<exec::ProfileNode> profile;
       if (ProfileDecisions(trace)) {
         profile.emplace(true, trace->selected_rule());
@@ -653,22 +662,10 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
     profile.threads = options_.threads;
     const auto t0 = plan::PlannerTrace::Now(trace);
     auto run = [&](const plan::LogicalPlan& chosen,
-                   std::atomic<bool>* speculative_memory_used) -> arrow::Result<int64_t> {
+                   MemoryRetryFlags flags) -> arrow::Result<int64_t> {
       profile.root = std::make_shared<exec::ProfileNode>(
           ProfileDecisions(trace), trace ? trace->selected_rule() : std::string_view{});
-      exec::ExecContext ctx{.pool = memory_.get(),
-                            .batch_size = options_.batch_size,
-                            .executor = pool_.get(),
-                            .threads = options_.threads,
-                            .budget = memory_.get(),
-                            .ready_probe_used = speculative_memory_used,
-                            .composite_filter_used = speculative_memory_used,
-                            .range_only_filter_used = speculative_memory_used,
-                            .shared_window_used = speculative_memory_used,
-                            .partitioned_set_used = speculative_memory_used,
-                            .encoded_lookup_used = speculative_memory_used,
-                            .multi_part_grouping_used = speculative_memory_used,
-                            .shared_candidates_used = speculative_memory_used};
+      const auto ctx = StatementContext(options_, memory_.get(), pool_.get(), flags);
       ARROW_ASSIGN_OR_RAISE(auto table, RunWithKnobs(chosen, knobs_, knobs.attempt, knob_report_,
                                                      trace, [&](const plan::LogicalPlan& bound) {
                                                        return ExecutePhysical(

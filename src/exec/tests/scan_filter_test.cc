@@ -437,6 +437,50 @@ TEST_F(ScanFilterTest, ExactBitmapIntersectsUnalignedSelectionsOnSignedIntegers)
   }
 }
 
+TEST_F(ScanFilterTest, ExactBitmapPreservesNeighborsAcrossTheSparseThreshold) {
+  auto built = KeyFilter::Make(3, nullptr);
+  ASSERT_TRUE(built.ok()) << built.status();
+  ASSERT_NE(*built, nullptr);
+  (*built)->PublishKeys({-32, 0, 33}, -32, 33);
+  (*built)->TryBuildExactBitmap();
+  ASSERT_TRUE((*built)->has_exact_bitmap());
+
+  constexpr int64_t kRows = 136;  // Two full words and a partial word.
+  constexpr std::array<std::optional<int32_t>, 7> kKeys{-32, 0, 33, std::nullopt, -33, 34, 1};
+  std::vector<std::optional<int32_t>> cells(kRows + 1);
+  for (std::size_t i = 1; i < cells.size(); ++i) {
+    cells[i] = kKeys[(i - 1) % kKeys.size()];
+  }
+  const std::vector<std::optional<int64_t>> wide(cells.begin(), cells.end());
+  const arrow::ArrayVector arrays{testing::Int32s(cells), Int64s(wide)};
+  for (const auto& array : arrays) {
+    const plan::ScanValues values{.array = array->Slice(1, kRows), .rows = kRows};
+    auto dropped = std::make_shared<std::atomic<int64_t>>(0);
+    auto filter = MakeKeyScanFilter(*built, 0, dropped);
+    ASSERT_TRUE(filter.ok()) << filter.status();
+    int64_t expected_drops = 0;
+    for (const int64_t offset : {0, 11}) {
+      const auto bytes = Narrow<std::size_t>(arrow::bit_util::BytesForBits(offset + kRows));
+      // Strides 9 and 8 select 16 and 17 rows, just below and exactly at one eighth.
+      for (const int stride : {0, 9, 8, 1}) {
+        std::vector<std::uint8_t> selected(bytes, 0xff);
+        auto expected = selected;
+        for (int64_t row = 0; row < kRows; ++row) {
+          const bool present = stride != 0 && row % stride == 0;
+          const auto key = cells[Narrow<std::size_t>(row + 1)];
+          const bool keep = present && (key == -32 || key == 0 || key == 33);
+          arrow::bit_util::SetBitTo(selected.data(), offset + row, present);
+          arrow::bit_util::SetBitTo(expected.data(), offset + row, keep);
+          expected_drops += present && !keep ? 1 : 0;
+        }
+        ASSERT_TRUE((*filter)->Apply(0, values, offset, selected.data()).ok());
+        EXPECT_EQ(selected, expected) << offset << " stride=" << stride;
+        EXPECT_EQ(dropped->load(), expected_drops);
+      }
+    }
+  }
+}
+
 // Every pushed predicate kind, on every column type and NULL pattern, keeps exactly the rows the
 // Filter operator keeps.
 TEST_F(ScanFilterTest, KeepsTheRowsTheFilterOperatorKeeps) {

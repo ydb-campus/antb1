@@ -564,11 +564,11 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
       auto* const retry = bounded ? ctx.range_only_filter_used : nullptr;
       const bool can_skip = !bounded || retry != nullptr;
       const auto limit = ordinary && can_skip ? max_bloom_rows_ : std::nullopt;
-      const bool allow_bitmap = allow_bitmap_ && ctx.composite_filter_used != nullptr;
+      const bool allow_bitmap = allow_bitmap_ && ctx.hashed_bitmap_used != nullptr;
       ARROW_ASSIGN_OR_RAISE(key_filter, builder->MakeKeyFilter(limit, allow_bitmap));
       const bool bitmap = key_filter != nullptr && key_filter->has_exact_bitmap();
       if (bitmap) {
-        ctx.composite_filter_used->store(true, std::memory_order_relaxed);
+        ctx.hashed_bitmap_used->store(true, std::memory_order_relaxed);
       }
       const bool range = key_filter != nullptr && key_filter->range_only();
       if (range && retry != nullptr) {

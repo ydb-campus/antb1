@@ -2277,8 +2277,8 @@ with none of them beside it is a filter the run declined.
     The build must use a direct index on an ordinary `INTEGER` or `BIGINT` equality, with more
     than 65,536 indexed rows and at least eight slots per row. The bitmap uses at most 512 KiB.
     It leaves part pruning and existing small key lists unchanged. When fewer than one eighth
-    of the rows remain selected in a batch of at least 64 rows, the Bloom filter hashes only
-    the selected rows.
+    of the rows remain selected in a batch of at least 64 rows, Bloom and exact bitmap
+    filters check only the selected rows.
   - of a scan with pushed predicates ([ADR 0020](adr/0020-filter-pushdown.md)): `cols_filter_only`, the columns
     read so that a predicate can be applied to them and that no batch carries, because nothing above the scan
     reads them; and `dict_pieces`, how many (column, piece) pairs had a VARCHAR predicate asked once per distinct
@@ -2443,8 +2443,10 @@ with none of them beside it is a filter the run declined.
     `BIGINT` equality, at least 16,777,216 probe rows after part pruning and a build above
     65,536 keys that passes the usual Bloom gates. The inclusive key span must exceed 32 and
     be at most 64 slots per build row. The bitmap uses at most 96 MiB and must leave at least
-    half the query budget free. Wider spans, unsafe predicates and memory retries keep the
-    ordinary Bloom path.
+    half the query budget free. Wider spans and unsafe predicates keep the ordinary Bloom
+    path. If a run using this bitmap runs out of memory, the session first retries with
+    Bloom in its place (`disable_hashed_bitmap`), keeping other choices such as range-only
+    filters. A further memory failure can still trigger `disable_speculation`.
     `range_only_filter` counts builds that reused their key bounds for part pruning and skipped
     Bloom filter construction. An ordinary inner join with one integer or date key can do this
     when it has a single probe scan, the build exceeds the 65,536-key publication limit and its

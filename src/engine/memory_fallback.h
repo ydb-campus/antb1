@@ -13,6 +13,12 @@
 
 namespace antb1::engine {
 
+// Each non-null flag permits a choice and records whether this run used it.
+struct MemoryRetryFlags {
+  std::atomic<bool>* speculative = nullptr;
+  std::atomic<bool>* hashed_bitmap = nullptr;
+};
+
 // Drain finishes or discards the whole result before it is exposed. If the new plan runs out of
 // budget (including buffers held by earlier queries), release it before each retry.
 // A guarded join order can also reject its intermediate build size.
@@ -21,14 +27,14 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
                            Run run, Replan replan = nullptr, plan::PlannerTrace* trace = nullptr,
                            plan::KnobContext* knobs = nullptr) {
   using plan::TraceOutcome;
-  const auto execute = [&](const plan::LogicalPlan& chosen, std::atomic<bool>* used) {
+  const auto execute = [&](const plan::LogicalPlan& chosen, MemoryRetryFlags flags) {
     if (trace != nullptr) {
       trace->BeginRun();
       trace->Summary("execution", "mode", TraceOutcome::kApplied,
-                     used != nullptr ? "speculative" : "conservative",
+                     flags.speculative != nullptr ? "speculative" : "conservative",
                      {{"node_id", trace->RunRootId(chosen.root)}});
     }
-    auto result = run(chosen, used);
+    auto result = run(chosen, flags);
     if (trace != nullptr) {
       if (result.ok()) {
         trace->Summary("execution", "run", TraceOutcome::kApplied, "completed");
@@ -50,12 +56,22 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
     // The backend can refuse an allocation while an operator holds optional state, even with
     // an unlimited query budget. Drop the tree and retry without those allocations.
     std::atomic<bool> used = false;
-    auto result = execute(chosen, &used);
+    std::atomic<bool> bitmap = false;
+    auto result = execute(chosen, {.speculative = &used, .hashed_bitmap = &bitmap});
+    // Disabling all speculation also restores Bloom allocations for range-only
+    // builds. First try the original memory footprint with only the bitmap removed.
+    if (!result.ok() && result.status().IsOutOfMemory() && bitmap.load(std::memory_order_relaxed)) {
+      if (trace != nullptr) {
+        trace->Summary("execution", "retry", TraceOutcome::kApplied, "disable_hashed_bitmap");
+      }
+      used.store(false, std::memory_order_relaxed);
+      result = execute(chosen, {.speculative = &used});
+    }
     if (!result.ok() && result.status().IsOutOfMemory() && used.load(std::memory_order_relaxed)) {
       if (trace != nullptr) {
         trace->Summary("execution", "retry", TraceOutcome::kApplied, "disable_speculation");
       }
-      return execute(chosen, nullptr);
+      return execute(chosen, {});
     }
     return result;
   };

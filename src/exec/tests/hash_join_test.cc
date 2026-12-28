@@ -6984,6 +6984,68 @@ TEST_F(HashJoinTest, SparseBitmapRequiresAnEligiblePrimaryBloom) {
   }
 }
 
+TEST_F(HashJoinTest, HashedBitmapRetryMustKeepTheOtherBuildsRangeOnlyFilter) {
+  // Set the planner's row limit directly to keep both builds small. The primary build can
+  // replace a 256 KiB Bloom with a roughly 512 KiB bitmap. The later build just exceeds the limit
+  // and saves another 256 KiB by publishing its range alone.
+  constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
+  const auto primary = ScanBuild(KeyTable("s", 1, kRows, [](int64_t i) { return 64 * i; }), {0});
+  const auto later = ScanBuild(KeyTable("d", 1, kRows + 1, [](int64_t) { return 0; }), {0});
+  primary->SetMaxBloomRows(kRows);
+  primary->EnableHashedBitmap();
+  later->SetMaxBloomRows(kRows);
+
+  // Each probe row matches the whole later build. Materializing those matches puts the peak
+  // after both filters have been built, with plenty of room at the bitmap's admission check.
+  constexpr int64_t kProbeRows = 6;
+  const auto probe = KeyTable("p", 1, kProbeRows, [](int64_t) { return 0; });
+  const auto first = ProbePipeline(probe, primary, {0});
+  const PartPipeline chain = [&](int64_t part) -> arrow::Result<std::unique_ptr<Operator>> {
+    ARROW_ASSIGN_OR_RAISE(auto input, first(part));
+    ARROW_ASSIGN_OR_RAISE(
+        auto joined, HashJoinOperator::Make(std::move(input), later, {0}, BuildSide::kRight, {},
+                                            /*prepares=*/false));
+    return joined;
+  };
+  // Without a limit the range needs no retry flag. Measure the peak with the primary Bloom
+  // and leave less headroom than either the larger bitmap or the later Bloom would cost.
+  MemoryBudget baseline(std::nullopt);
+  {
+    const auto result = RunUnion(chain, 1, {later, primary}, ContextOf(nullptr, 4096, &baseline));
+    ASSERT_TRUE(result.ok()) << result.status();
+  }
+  const int64_t limit = baseline.max_memory() + (128 * 1024);
+  enum class Attempt : std::uint8_t { kInitial, kWithoutBitmap, kConservative };
+  for (const auto attempt : {Attempt::kInitial, Attempt::kWithoutBitmap, Attempt::kConservative}) {
+    SCOPED_TRACE(static_cast<int>(attempt));
+    MemoryBudget budget(limit);
+    auto ctx = ContextOf(nullptr, 4096, &budget);
+    std::atomic<bool> bitmap = false;
+    std::atomic<bool> range = false;
+    std::atomic<bool> composite = false;
+    if (attempt != Attempt::kConservative) {
+      ctx.range_only_filter_used = &range;
+      ctx.composite_filter_used = &composite;
+    }
+    if (attempt == Attempt::kInitial) {
+      ctx.hashed_bitmap_used = &bitmap;
+    }
+    {
+      auto result = RunUnion(chain, 1, {later, primary}, ctx);
+      EXPECT_EQ(bitmap.load(), attempt == Attempt::kInitial);
+      EXPECT_EQ(range.load(), attempt != Attempt::kConservative);
+      EXPECT_FALSE(composite.load());
+      if (attempt == Attempt::kWithoutBitmap) {
+        ASSERT_TRUE(result.ok()) << result.status();
+        EXPECT_EQ((*result)->num_rows(), kProbeRows * (kRows + 1));
+      } else {
+        EXPECT_TRUE(result.status().IsOutOfMemory()) << result.status();
+      }
+    }
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+  }
+}
+
 TEST_F(HashJoinPlanTest, HashedBitmapReplacesBloomOnlyForAnEligibleProbe) {
   constexpr int64_t kRows = KeyFilter::kMaxPublishedKeys + 1;
   constexpr int64_t kMinProbe = int64_t{16} * 1024 * 1024;
@@ -7014,7 +7076,7 @@ TEST_F(HashJoinPlanTest, HashedBitmapReplacesBloomOnlyForAnEligibleProbe) {
     const auto join = JoinOf(input, ScanOf(build, "b"), {key}, {MixedColumn("b", 0)});
     std::atomic<bool> used = false;
     auto ctx = ContextOf(nullptr, 4096);
-    ctx.composite_filter_used = which == Case::kRetry ? nullptr : &used;
+    ctx.hashed_bitmap_used = which == Case::kRetry ? nullptr : &used;
     ProfileNode profile(true);
     const auto result = RunPlan(PlanOf(join, 4), ctx, &profile);
     ASSERT_TRUE(result.ok()) << result.status();
@@ -7098,8 +7160,10 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
         JoinOf(Node(std::move(inner)), ScanOf(build, "b"),
                {which == kSameKey ? id : MixedColumn("p", 0)}, {MixedColumn("b", 0)});
     std::atomic<bool> used = false;
+    std::atomic<bool> hashed_used = false;
     auto ctx = ContextOf(nullptr, 4096);
     ctx.composite_filter_used = which == kRetry ? nullptr : &used;
+    ctx.hashed_bitmap_used = which == kRetry ? nullptr : &hashed_used;
     ProfileNode profile(true);
     const auto result = RunPlan(PlanOf(outer, 6), ctx, &profile);
     if (which == kResidual) {
@@ -7120,6 +7184,7 @@ TEST_F(HashJoinPlanTest, SparseDirectBitmapCombinesWithAnEarlierBloomFilter) {
     // The override only clears the ordinary filter. Additional exact filters are independent.
     const bool bitmap =
         which == kBoth || which == kTwoBitmaps || which == kPushed || which == kDisabled;
+    EXPECT_EQ(hashed_used.load(), which == kTwoBitmaps);
     EXPECT_EQ(HasChoiceIn(profile, "key_filter_build", "hashed_bitmap"), which == kTwoBitmaps);
     EXPECT_EQ(MetricOf(*scan, "key_exact_filter").value_or(0), bitmap ? 1 : 0);
     const auto exact = MetricOf(*scan, "key_exact_dropped").value_or(0);
