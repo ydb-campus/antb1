@@ -3167,15 +3167,17 @@ plan::LogicalNodePtr PreaggregateConditionalSums(const plan::LogicalNodePtr& nod
   return plan::ResolveSubtreePositions(std::make_shared<const plan::LogicalNode>(std::move(final)));
 }
 
-// A widened producer already has a guarded, exact grouped aggregate. Use its probe arrays
-// directly when the only build value consumed is the BIGINT partition key. Check positions as
-// well as IDs because the physical aggregate reads slots.
-std::optional<int> GroupedLookupField(const plan::GroupAggregateNode& group, ProfileNode* profile) {
+// A widened producer can use the probe arrays directly when the only build value
+// consumed is the BIGINT partition key. Check both positions and IDs.
+std::optional<int> GroupedLookupField(const plan::GroupAggregateNode& group, ProfileNode* profile,
+                                      const plan::ComputeNode* compute,
+                                      std::span<const int> live_input) {
   const auto reject = [&](std::string_view reason) {
     TraceChoice(profile, "physical", "grouped_lookup", plan::TraceOutcome::kRejected, reason);
     return std::nullopt;
   };
-  const auto* join = std::get_if<plan::JoinNode>(group.input.get());
+  const auto* join =
+      std::get_if<plan::JoinNode>(compute != nullptr ? compute->input.get() : group.input.get());
   if (join == nullptr || join->kind != plan::JoinKind::kInner ||
       join->build != plan::BuildSide::kRight || join->keys.size() != 1 ||
       join->keys.front().null_equal || !join->residual.empty() ||
@@ -3203,6 +3205,27 @@ std::optional<int> GroupedLookupField(const plan::GroupAggregateNode& group, Pro
   const auto field = *slot - probe.size();
   if (field >= lookup.size() || lookup[field] != build_key.id) {
     return reject("lookup_position");
+  }
+
+  if (compute != nullptr) {
+    // The lookup leaves typed NULLs in all other build slots. LiveGroupedComputeInput
+    // includes every expression input, even when the aggregate reads only its result.
+    if (live_input.empty() || std::ranges::any_of(live_input, [&](int column) {
+          return std::cmp_greater_equal(column, probe.size()) && column != build_key.index;
+        })) {
+      return reject("compute_build_input");
+    }
+    const auto& sum = group.aggregates.front();
+    if (group.aggregates.size() != 1 || sum.kind != plan::AggKind::kSum || !sum.arg ||
+        sum.type != plan::LogicalType::kDouble || sum.arg->type != sum.type ||
+        compute->exprs.size() != 1 || compute->ids.size() != 1 ||
+        compute->exprs.front()->type != sum.type || sum.arg->id != compute->ids.front() ||
+        std::cmp_not_equal(sum.arg->index, probe.size() + lookup.size())) {
+      return reject("computed_sum");
+    }
+    TraceChoice(profile, "physical", "grouped_lookup", plan::TraceOutcome::kApplied,
+                "computed_probe_arrays", {{"field", field}, {"lookup_key", build_key.index}});
+    return Narrow<int>(field);
   }
 
   for (const auto& call : group.aggregates) {
@@ -4039,14 +4062,19 @@ struct Builder {
       for (const int column : omitted) {
         keys.erase(keys.begin() + column);
       }
-      const auto grouped_lookup = check_widened_build && split == nullptr && top_n == nullptr
-                                      ? GroupedLookupField(node, slot)
-                                      : std::nullopt;
       auto live_input = compute != nullptr && compute->input != nullptr && !routed_sums &&
                                 std::holds_alternative<plan::JoinNode>(*compute->input)
                             ? LiveGroupedComputeInput(node, *compute)
                             : std::vector<int>{};
       const auto* compact_compute = live_input.empty() ? nullptr : compute;
+      std::optional<int> grouped_lookup;
+      if (check_widened_build && top_n == nullptr) {
+        if (split == nullptr) {
+          grouped_lookup = GroupedLookupField(node, slot, nullptr, {});
+        } else if (split->deferred_dimension && compact_compute != nullptr) {
+          grouped_lookup = GroupedLookupField(node, slot, compact_compute, live_input);
+        }
+      }
       // The restriction stays in the pipeline. Only its build changes: it reads the
       // already prepared outer table instead of evaluating a clone of the outer joins.
       std::shared_ptr<JoinBuild> membership;

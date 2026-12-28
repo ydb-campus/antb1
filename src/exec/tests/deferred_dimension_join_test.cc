@@ -38,6 +38,14 @@ std::optional<int64_t> MetricOf(const ProfileNode& node, std::string_view name) 
   return std::nullopt;
 }
 
+int64_t MetricSum(const ProfileNode& node, std::string_view name) {
+  auto total = MetricOf(node, name).value_or(0);
+  for (const auto* child : node.children()) {
+    total += MetricSum(*child, name);
+  }
+  return total;
+}
+
 const ProfileNode* FindSharedProducer(const ProfileNode& node) {
   if (node.shared_producer() != nullptr) {
     return node.shared_producer();
@@ -388,16 +396,17 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
     // Slot 1 loses a unit in each part before the two subtotals cancel. Slot 4 is all NULL.
     parts.push_back(arrow::RecordBatch::Make(
         schema, 7,
-        {Int64s({1, 1, 1, 2, 2, 4, 4}), Int64s({0, 0, 1, 0, 1, 0, 1}),
+        {Int64s({1, 1, 1, 2, 2, 4, 4}), Int64s({0, 0, 2, 0, 2, 0, 2}),
          testing::ArrayOf<arrow::DoubleBuilder, double>(
              arrow::float64(), {leading, 1., 2., -0., 3., std::nullopt, std::nullopt})}));
   }
   // Band 7 keeps this unit only if the first two parts merge first. Band 9 keeps
   // its weighted unit only if the large readings cancel first within this part.
-  parts.push_back(arrow::RecordBatch::Make(
-      schema, 4,
-      {Int64s({1, 1, 1, 1}), Int64s({0, 1, 1, 1}),
-       testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), {1., 1e16, -1e16, 1.})}));
+  // Channel 1 lies inside the lookup range but has no match. Its reading would overflow BIGINT.
+  parts.push_back(arrow::RecordBatch::Make(schema, 5,
+                                           {Int64s({1, 1, 1, 1, 1}), Int64s({0, 2, 2, 2, 1}),
+                                            testing::ArrayOf<arrow::DoubleBuilder, double>(
+                                                arrow::float64(), {1., 1e16, -1e16, 1., 1e30})}));
   const auto packets = std::make_shared<MemoryTable>(schema, std::move(parts), true);
   packets->set_claimed_rows(20'000'000);
   ASSERT_TRUE(catalog_.Register("packets", packets).ok());
@@ -406,17 +415,18 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
                      arrow::field("weight", arrow::float64())});
   const auto bands = arrow::RecordBatch::Make(
       lookup, 2,
-      {Int64s({0, 1}), Int64s({7, 9}),
+      {Int64s({0, 2}), Int64s({7, 9}),
        testing::ArrayOf<arrow::DoubleBuilder, double>(arrow::float64(), {1., 2.})});
   const auto weights = std::make_shared<MemoryTable>(lookup, arrow::RecordBatchVector{bands}, true);
   ASSERT_TRUE(catalog_.Register("bands", weights).ok());
-  const auto query = [](std::string_view left, std::string_view right) {
-    const auto stream = [](std::string_view dimension, int band) {
+  const auto query = [](std::string_view left, std::string_view right,
+                        std::string_view argument = "f.reading*l.weight") {
+    const auto stream = [argument](std::string_view dimension, int band) {
       return std::format(
-          "SELECT d.code,d.site,l.band,SUM(f.reading*l.weight) AS total FROM packets f "
+          "SELECT d.code,d.site,l.band,SUM({}) AS total FROM packets f "
           "JOIN bands l ON f.channel=l.channel JOIN {} d ON f.slot=d.slot "
           "WHERE l.band={} GROUP BY d.code,d.site,l.band",
-          dimension, band);
+          argument, dimension, band);
     };
     return std::format(
         "WITH a AS ({}), b AS ({}) SELECT a.code,a.total,b.total FROM a JOIN b "
@@ -469,6 +479,25 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
   EXPECT_EQ(MetricOf(*selected, "single_local_parts"), 3);
   EXPECT_EQ(MetricOf(*selected, "local_rows"), 18);
   EXPECT_EQ(MetricOf(*selected, "local_groups"), 14);
+  EXPECT_EQ(MetricSum(*selected, "grouped_lookup_rows"), 0);  // Also needs l.weight.
+
+  // Only the grouping key is needed from the lookup. Evaluate the cast on matched rows.
+  constexpr std::string_view kSignedReading =
+      "CASE WHEN CAST(f.reading AS BIGINT)=l.band-7 THEN -f.reading ELSE f.reading END";
+  ProfileNode independent;
+  const auto baseline =
+      Execute(query("sensors", "sensor_copy", kSignedReading), independent, 32, {.disabled = true});
+  ASSERT_TRUE(baseline.ok()) << baseline.status();
+  ASSERT_EQ((*baseline)->num_rows(), 3);
+  ProfileNode lookup_profile;
+  const auto computed = Execute(query("sensors", "sensors", kSignedReading), lookup_profile, 32);
+  ASSERT_TRUE(computed.ok()) << computed.status();
+  EXPECT_TRUE((*computed)->Equals(**baseline));
+  EXPECT_EQ(MetricOf(lookup_profile, "dimension_verified"), 1);
+  const auto* direct = FindSharedProducer(lookup_profile);
+  ASSERT_NE(direct, nullptr);
+  EXPECT_EQ(MetricSum(*direct, "grouped_lookup_rows"), 18);
+  EXPECT_EQ(MetricSum(*direct, "one_pass_lookup_rows"), 18);
 
   before = packets->scanned_parts().size();
   ProfileNode ordinary;

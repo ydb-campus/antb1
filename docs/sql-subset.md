@@ -2349,8 +2349,10 @@ with none of them beside it is a filter the run declined.
     a retry with the independent aggregates.
   - `grouped_lookup_rows` counts matches handed directly from a small, unique lookup build to a
     grouped producer. The producer uses a selection over the probe's existing columns and gathers
-    only its BIGINT grouping key from the build. For a direct BIGINT lookup, `one_pass_lookup_rows`
-    counts matches whose key and selection bit were produced during the probe.
+    only its BIGINT grouping key from the build. A deferred dimension join can use this path for
+    a computed DOUBLE `SUM` if the expression needs no other build columns. Only matched rows
+    reach the expression. For a direct BIGINT lookup, `one_pass_lookup_rows` counts matches whose
+    key and selection bit were produced during the probe.
   - `GroupedFullJoinCounts` looks up the smaller set of grouped integer keys in the other side's
     index for each partition. `group_lookup_rows` counts keys submitted for lookup, including
     misses and keys containing NULL. Each partition contributes the smaller of its two group
