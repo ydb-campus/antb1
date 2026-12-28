@@ -2444,9 +2444,10 @@ with none of them beside it is a filter the run declined.
     passes the usual Bloom gates. The inclusive key span must exceed 32 slots per build
     row. Bitmaps up to 4 MiB allow at most 1,024 slots per row. Larger bitmaps allow at
     most 64 slots per row and use at most 96 MiB. Builds with up to 65,536 keys also keep
-    their sorted list for part pruning. The bitmap and any list must leave at least half
-    the query budget free. Wider spans and unsafe predicates keep the ordinary Bloom
-    path. If a run using this bitmap runs out of memory, the session first retries with
+    their sorted list for part pruning. The bitmap, any list and the estimated size of
+    the finished hash table must leave at least half the query budget free so the probe
+    can run in parallel. Wider spans, tight budgets and unsafe predicates keep the ordinary
+    Bloom path. If a run using this bitmap runs out of memory, the session first retries with
     Bloom in its place (`disable_hashed_bitmap`), keeping other choices such as range-only
     filters. A further memory failure can still trigger `disable_speculation`.
     `range_only_filter` counts builds that reused their key bounds for part pruning and skipped

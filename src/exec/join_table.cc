@@ -2018,14 +2018,40 @@ std::shared_ptr<KeyFilter> JoinTableBuilder::TryMakeJoinBitmap(int64_t rows) con
       span > Int128{slots_per_row} * rows || KeyFilter::BloomBytes(rows, budget_) == 0) {
     return nullptr;
   }
+  const bool publish_keys = rows <= KeyFilter::kMaxPublishedKeys;
+  const auto limit = budget_ == nullptr ? std::nullopt : budget_->limit();
+  if (limit) {
+    // The filter is built before Finish. If the finished table puts the probe
+    // under pressure, the scan runs one task at a time even if the bits fit.
+    // BuildDirectory needs at most one slot per row and rounds up to fewer
+    // than two buckets per row, plus two sentinels per partition.
+    using Chunk = std::shared_ptr<arrow::RecordBatch>;
+    const auto chunks = num_chunks_ * (sizeof(Chunk) + sizeof(JoinTable::KeyView));
+    const auto entries = num_rows_ * (sizeof(JoinRowRef) + sizeof(JoinTable::KeySlot));
+    const auto buckets = 2 * (num_rows_ + kJoinPartitions) * sizeof(std::uint32_t);
+    auto extra = Narrow<int64_t>(sizeof(int) + chunks + entries + buckets);
+    for (const auto& part : parts_) {
+      extra += Narrow<int64_t>(part->null_pieces_.size() * sizeof(Chunk));
+      // Finish frees the temporary hashes when it drops the last reference.
+      if (part->budget_ == budget_ && part.use_count() == 1) {
+        extra -= part->hash_bytes_;
+      }
+    }
+    // Include the bitmap's whole words and the sorted list before allocating either.
+    extra += arrow::bit_util::BytesForBits(
+        arrow::bit_util::RoundUpToMultipleOf64(static_cast<int64_t>(span)));
+    if (publish_keys) {
+      extra += rows * Narrow<int64_t>(sizeof(Int128));
+    }
+    if (extra > (*limit / 2) - budget_->bytes_allocated()) {
+      return nullptr;
+    }
+  }
   try {
     auto bitmap = KeyFilter::AllocateBitmap(min_key_, static_cast<int64_t>(span), budget_);
     if (!bitmap) {
       return nullptr;
     }
-    // Preserve the sorted list used to prune gaps between keys. Count it against
-    // the same half-budget limit as the bitmap, before reserving any vector space.
-    const bool publish_keys = rows <= KeyFilter::kMaxPublishedKeys;
     std::vector<Int128> published;
     if (publish_keys) {
       if (!bitmap->ReserveKeys(rows) || (budget_ != nullptr && budget_->under_pressure())) {
