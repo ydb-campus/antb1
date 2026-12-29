@@ -640,7 +640,8 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     const bool bounded = ctx.budget != nullptr && ctx.budget->limit().has_value();
     if (publishable && ordinary && !key_filter_needed_ &&
         (!bounded || ctx.unused_key_filter_used != nullptr)) {
-      if (bounded) {
+      // Restoring an empty or unaffordable filter would repeat the same execution.
+      if (bounded && builder->WouldAllocateBloom()) {
         ctx.unused_key_filter_used->store(true, std::memory_order_relaxed);
       }
       TraceChoice(profile_, "runtime", "key_filter_build", plan::TraceOutcome::kSkipped,

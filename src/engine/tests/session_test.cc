@@ -460,7 +460,11 @@ class ProbeRowFilterTest : public SessionTest {
   }
 
   std::unique_ptr<Session> Open(std::vector<std::string> knobs = {}, bool strict = false) const {
-    auto session = Session::Make({.knobs = std::move(knobs), .knobs_strict = strict}).ValueOrDie();
+    return OpenWithOptions({.knobs = std::move(knobs), .knobs_strict = strict});
+  }
+
+  std::unique_ptr<Session> OpenWithOptions(SessionOptions options) const {
+    auto session = Session::Make(std::move(options)).ValueOrDie();
     for (const std::string name : {"probe", "dim"}) {
       EXPECT_TRUE(session->RegisterParquet(name, {(dir_ / (name + ".parquet")).string()}).ok());
     }
@@ -647,10 +651,7 @@ class ProbeRowFilterTest : public SessionTest {
 };
 
 TEST_F(ProbeRowFilterTest, SerialProbeReportsAnUnusedFilterSeparatelyFromRangePruning) {
-  auto session = Session::Make({.threads = 1, .memory_limit = 16 * 1024 * 1024}).ValueOrDie();
-  for (const std::string name : {"probe", "dim"}) {
-    ASSERT_TRUE(session->RegisterParquet(name, {(dir_ / (name + ".parquet")).string()}).ok());
-  }
+  const auto session = OpenWithOptions({.threads = 1, .memory_limit = 16 * 1024 * 1024});
   SessionTrace sink;
   plan::PlannerTrace trace(sink);
   const auto profile = session->ExplainAnalyze(
@@ -664,6 +665,37 @@ TEST_F(ProbeRowFilterTest, SerialProbeReportsAnUnusedFilterSeparatelyFromRangePr
     return event.rule == "speculation" && TraceValue(event, "unused_key_filter") == 1 &&
            TraceValue(event, "range_only_filter") == 0;
   }));
+  EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kJson).contains("key_filter_build_ns"));
+}
+
+TEST_F(ProbeRowFilterTest, EmptySerialBuildDoesNotArmAFilterRetry) {
+  const auto session = OpenWithOptions({.threads = 1, .memory_limit = 16 * 1024 * 1024});
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(
+      "SELECT p.k,d.k AS matched FROM (SELECT k FROM probe UNION ALL SELECT k FROM probe) p "
+      "LEFT JOIN (SELECT k FROM dim WHERE k < 0) d ON p.k = d.k",
+      &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 1024);
+  EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "no_consumer"));
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
+    return event.rule == "speculation" && TraceValue(event, "unused_key_filter") == 0;
+  }));
+}
+
+TEST_F(ProbeRowFilterTest, PushedPredicateBlocksTheGroupedProbeFilter) {
+  const auto session = Open();
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(
+      "SELECT g.k,g.n FROM (SELECT k, COUNT(*) AS n FROM probe WHERE k < 128 GROUP BY k) g "
+      "JOIN dim d ON g.k = d.k",
+      &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 1);
+  EXPECT_TRUE(sink.Has("physical", "group_filter", "pushed_predicates"));
+  EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "no_consumer"));
   EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kJson).contains("key_filter_build_ns"));
 }
 

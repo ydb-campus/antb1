@@ -353,9 +353,13 @@ TEST_F(SharedBuildsTest, DeclinesConditionalSumsOutsideTheRoutingShape) {
 
 arrow::Result<std::shared_ptr<arrow::Table>> RunPeriods(const plan::LogicalPlan& plan,
                                                         ProfileNode& profile, MemoryBudget& budget,
-                                                        int64_t batch_size = 1) {
+                                                        int64_t batch_size = 1,
+                                                        std::atomic<bool>* omitted = nullptr) {
   ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(plan, &profile));
-  ExecContext ctx{.pool = &budget, .batch_size = batch_size, .budget = &budget};
+  ExecContext ctx{.pool = &budget,
+                  .batch_size = batch_size,
+                  .budget = &budget,
+                  .unused_key_filter_used = omitted};
   return Drain(*op, ctx);
 }
 
@@ -728,27 +732,35 @@ TEST_F(SharedBuildsTest, MissingLookupPeriodAvoidsTheSharedFactScan) {
 }
 
 TEST_F(SharedBuildsTest, SeparateStatesRetryWhenOnlyIndependentGroupsFit) {
-  PeriodSums fixture;
-  int64_t original_peak = 0;
-  {
-    MemoryBudget budget(std::nullopt);
+  // Match the independent plan's filter policy on the shared plan's fallback.
+  // An unlimited run can omit the serial filter, a bounded run needs the retry flag.
+  for (const bool allow_skip : {false, true}) {
+    SCOPED_TRACE(allow_skip);
+    PeriodSums fixture;
+    int64_t original_peak = 0;
+    {
+      const auto limit = allow_skip ? std::nullopt : std::optional<int64_t>{1024 * 1024 * 1024};
+      MemoryBudget budget(limit);
+      ProfileNode profile;
+      auto original = fixture.Plan(7, false);
+      ASSERT_TRUE(original.ok()) << original.status();
+      auto rows = RunPeriods(*original, profile, budget);
+      ASSERT_TRUE(rows.ok()) << rows.status();
+      original_peak = budget.max_memory();
+    }
+    auto plan = fixture.Plan(7, true);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    MemoryBudget budget(original_peak);
     ProfileNode profile;
-    auto original = fixture.Plan(7, false);
-    ASSERT_TRUE(original.ok()) << original.status();
-    auto rows = RunPeriods(*original, profile, budget);
+    std::atomic<bool> omitted = false;
+    auto rows = RunPeriods(*plan, profile, budget, 1, allow_skip ? &omitted : nullptr);
     ASSERT_TRUE(rows.ok()) << rows.status();
-    original_peak = budget.max_memory();
+    EXPECT_EQ(omitted.load(), allow_skip);
+    EXPECT_EQ((*rows)->num_rows(), 3);
+    ASSERT_EQ(profile.children().size(), 2U);
+    EXPECT_EQ(MetricSum(*profile.children().front(), "shared_fallbacks"), 0);
+    EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 1);
   }
-  auto plan = fixture.Plan(7, true);
-  ASSERT_TRUE(plan.ok()) << plan.status();
-  MemoryBudget budget(original_peak);
-  ProfileNode profile;
-  auto rows = RunPeriods(*plan, profile, budget);
-  ASSERT_TRUE(rows.ok()) << rows.status();
-  EXPECT_EQ((*rows)->num_rows(), 3);
-  ASSERT_EQ(profile.children().size(), 2U);
-  EXPECT_EQ(MetricSum(*profile.children().front(), "shared_fallbacks"), 0);
-  EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 1);
 }
 
 arrow::Status RegisterWideBands(PeriodSums& fixture) {

@@ -2444,10 +2444,11 @@ with none of them beside it is a filter the run declined.
     any one-row join values. `key_filter_build` sums time spent preparing the probe scan's key
     filter, including attempts to build an exact bitmap for a single key or a component of a
     composite key. An ordinary serial join skips this work when its probe cannot use the
-    filter. For example, another join or a union can stop the filter before it reaches
-    a grouped scan. In that case the timer is absent and the trace records `no_consumer`.
-    If a bounded query then runs out of memory, the session first restores these filters
-    (`restore_unused_key_filter`) while keeping other optimizations available.
+    filter. For example, a join, a union or predicates pushed into a grouped scan can
+    block the filter. In that case the timer is absent and the trace records `no_consumer`.
+    If skipping a Bloom filter freed budget and the query later runs out of memory, the
+    session first restores these filters (`restore_unused_key_filter`) while keeping other
+    optimizations available. Empty builds and filters that would not fit do not trigger this retry.
     `table_build` measures construction of the join table from its parts.
     The JSON durations have the suffix `_ns`.
     `hashed_bitmap_bytes` in JSON reports the size of an exact bitmap used in place of Bloom
