@@ -1294,6 +1294,11 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                              const plan::ComputeNode* compact_compute,
                              std::vector<int> live_compute_input,
                              const std::shared_ptr<JoinBuild>& shared_top) {
+  // A grouped probe carried its outer join's filter this far. Keep publication for
+  // the scan and for any membership build borrowing the same table and filter.
+  if (above != nullptr && above->build != nullptr) {
+    above->build->SetKeyFilterNeeded(true);
+  }
   // Copied into the factory: the aggregate above outlives no part task, so the pointer must not.
   const std::optional<AggregateFilter> inherited =
       above == nullptr ? std::nullopt : std::optional<AggregateFilter>(*above);
@@ -4505,9 +4510,10 @@ struct Builder {
       // first Next, profiled under it after its input.
       ARROW_ASSIGN_OR_RAISE(build,
                             MakeJoinBuild(node, shape, slot == nullptr ? nullptr : slot->Child(1)));
-      // Start() prepares this build before opening its probe and keeps it until the probe
-      // closes. Only the probe can use its optional key filter or borrow the exact hash
-      // table for a grouped semi join. The build's own pipeline runs during Prepare.
+      // Only a grouped probe can use this serial build's optional filter. Offer it as
+      // usual and let PartsOf request publication if the offer reaches a scan. A join
+      // or union in between can discard the offer before it gets there.
+      build->SetKeyFilterNeeded(false);
       const AggregateFilter offered = ProbeAggregateFilter(node, shape, build);
       ARROW_ASSIGN_OR_RAISE(probe,
                             Build(shape.probe, std::nullopt, Input(), nullptr, nullptr, nullptr,

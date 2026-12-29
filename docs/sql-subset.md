@@ -2443,7 +2443,12 @@ with none of them beside it is a filter the run declined.
   - a `HashBuild`'s `finish` includes `key_filter_build` and `table_build`, plus column setup and
     any one-row join values. `key_filter_build` sums time spent preparing the probe scan's key
     filter, including attempts to build an exact bitmap for a single key or a component of a
-    composite key. `table_build` measures construction of the join table from its parts.
+    composite key. An ordinary serial join skips this work when its probe cannot use the
+    filter. For example, another join or a union can stop the filter before it reaches
+    a grouped scan. In that case the timer is absent and the trace records `no_consumer`.
+    If a bounded query then runs out of memory, the session first restores these filters
+    (`restore_unused_key_filter`) while keeping other optimizations available.
+    `table_build` measures construction of the join table from its parts.
     The JSON durations have the suffix `_ns`.
     `hashed_bitmap_bytes` in JSON reports the size of an exact bitmap used in place of Bloom
     bits for the innermost hashed inner join. The scan tests membership by integer offset and
@@ -2455,7 +2460,8 @@ with none of them beside it is a filter the run declined.
     their sorted list for part pruning. The bitmap, any list and the estimated size of
     the finished hash table must leave at least half the query budget free so the probe
     can run in parallel. Wider spans, tight budgets and unsafe predicates keep the ordinary
-    Bloom path. If a run using this bitmap runs out of memory, the session first retries with
+    Bloom path. If a run using this bitmap runs out of memory after any unused filters
+    have been restored, the session retries with
     Bloom in its place (`disable_hashed_bitmap`), keeping other choices such as range-only
     filters. A further memory failure can still trigger `disable_speculation`.
     `range_only_filter` counts builds that reused their key bounds for part pruning and skipped

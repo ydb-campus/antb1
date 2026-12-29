@@ -17,6 +17,7 @@ namespace antb1::engine {
 struct MemoryRetryFlags {
   std::atomic<bool>* speculative = nullptr;
   std::atomic<bool>* hashed_bitmap = nullptr;
+  std::atomic<bool>* unused_key_filter = nullptr;
 };
 
 // Drain finishes or discards the whole result before it is exposed. If the new plan runs out of
@@ -57,7 +58,20 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
     // an unlimited query budget. Drop the tree and retry without those allocations.
     std::atomic<bool> used = false;
     std::atomic<bool> bitmap = false;
-    auto result = execute(chosen, {.speculative = &used, .hashed_bitmap = &bitmap});
+    std::atomic<bool> omitted = false;
+    auto result = execute(
+        chosen, {.speculative = &used, .hashed_bitmap = &bitmap, .unused_key_filter = &omitted});
+    // Saving a serial filter can let a later build retain optional exact keys. Restore
+    // just that filter first: the previous plan may depend on range-only pruning elsewhere.
+    if (!result.ok() && result.status().IsOutOfMemory() &&
+        omitted.load(std::memory_order_relaxed)) {
+      if (trace != nullptr) {
+        trace->Summary("execution", "retry", TraceOutcome::kApplied, "restore_unused_key_filter");
+      }
+      used.store(false, std::memory_order_relaxed);
+      bitmap.store(false, std::memory_order_relaxed);
+      result = execute(chosen, {.speculative = &used, .hashed_bitmap = &bitmap});
+    }
     // Disabling all speculation also restores Bloom allocations for range-only
     // builds. First try the original memory footprint with only the bitmap removed.
     if (!result.ok() && result.status().IsOutOfMemory() && bitmap.load(std::memory_order_relaxed)) {
