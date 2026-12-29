@@ -163,14 +163,24 @@ TEST_F(PlanReportTest, NoCandidateWhereTheJoinEmitsUnmatchedProbeRows) {
   EXPECT_FALSE(facts.contains("candidate")) << facts;
 }
 
-// The filter is asked about one column, so a join of two keys offers the scan nothing.
-TEST_F(PlanReportTest, NoCandidateWithMoreThanOneKey) {
-  ProfileNode profile;
-  ASSERT_TRUE(PlanOnly("SELECT COUNT(*) FROM f, d WHERE f.k = d.dk AND f.v = d.flag", Facts(),
-                       Dimension(), &profile)
-                  .ok());
-  const std::string facts = ScanDetail(profile, "f");
-  EXPECT_FALSE(facts.contains("candidate")) << facts;
+// Only a large scan can take a component bitmap. The build decides which key is sparse enough.
+TEST_F(PlanReportTest, TwoKeyJoinOffersBothComponentsToALargeScan) {
+  for (const bool large : {false, true}) {
+    const auto facts = Facts();
+    if (large) {
+      facts->set_claimed_rows(int64_t{16} * 1024 * 1024);
+    }
+    ProfileNode profile;
+    ASSERT_TRUE(PlanOnly("SELECT COUNT(*) FROM f, d WHERE f.k = d.dk AND f.v = d.flag", facts,
+                         Dimension(), &profile)
+                    .ok());
+    const std::string detail = ScanDetail(profile, "f");
+    if (large) {
+      EXPECT_TRUE(detail.ends_with(", key filter candidate on k or v")) << detail;
+    } else {
+      EXPECT_FALSE(detail.contains("candidate")) << detail;
+    }
+  }
 }
 
 // The other source of a candidate: a join above the grouped aggregate this scan feeds, whose

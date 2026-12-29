@@ -2304,8 +2304,9 @@ std::optional<ProbeKey> ProbeKeyAt(const plan::ScanNode& scan, const PipelineBui
 }
 
 // A missing integer key (or one component of a pair) proves the row cannot match.
-// The innermost build can replace Bloom with exact bits. An additional bitmap
-// must save an intervening join to pay for a second scan filter.
+// The innermost single key can replace Bloom with exact bits. A lone two-key join
+// can reject rows before decoding the other columns and hashing both keys. In a
+// chain, reserve the component bitmap for a join that can skip an earlier probe.
 // Check the mapping once per pipeline, before Prepare and before any part can read it.
 void PlanScanBitmaps(const plan::ScanNode& scan, const PipelineBuilds& builds,
                      std::span<const int64_t> kept) {
@@ -2318,9 +2319,17 @@ void PlanScanBitmaps(const plan::ScanNode& scan, const PipelineBuilds& builds,
     const auto& build = builds.builds[at];
     const auto& spec = *build->spec();
     const bool single = spec.keys().size() == 1;
-    if (build->kind() != plan::JoinKind::kInner ||
-        (!single && (i == 0 || spec.keys().size() != 2)) || spec.any_null_equal() ||
-        (single && !spec.direct_candidate())) {
+    if (spec.any_null_equal()) {
+      continue;
+    }
+    if (i == 0 && !single) {
+      if (joins != 1 || spec.keys().size() != 2 ||
+          builds.joins[at]->build != plan::BuildSide::kRight ||
+          (build->kind() != plan::JoinKind::kInner && build->kind() != plan::JoinKind::kSemi)) {
+        continue;
+      }
+    } else if (build->kind() != plan::JoinKind::kInner ||
+               (single ? !spec.direct_candidate() : spec.keys().size() != 2)) {
       continue;
     }
     if (build_limit == 0) {
@@ -2354,7 +2363,7 @@ void PlanScanBitmaps(const plan::ScanNode& scan, const PipelineBuilds& builds,
         columns[k] = key->column;
       }
     }
-    if (i == 0) {
+    if (i == 0 && single) {
       // The ordinary row filter already has a build size limit. An exact rejection
       // must also be safe across every predicate between this join and its scan.
       if (columns[0] >= 0) {

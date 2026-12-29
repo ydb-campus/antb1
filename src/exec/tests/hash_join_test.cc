@@ -6398,6 +6398,100 @@ TEST_F(HashJoinPlanTest, SparseCompositeKeyFiltersOnlySafeSelectiveProbeParts) {
   }
 }
 
+TEST_F(HashJoinPlanTest, SingleCompositeJoinSamplesOneComponentAndChecksBothKeys) {
+  const auto schema =
+      arrow::schema({arrow::field("id", arrow::int64()), arrow::field("slot", arrow::int32())});
+  const auto id = Column(0, "id", LogicalType::kBigInt);
+  const auto slot = Column(1, "slot", LogicalType::kInteger);
+  enum class Case : std::uint8_t {
+    kSemi,
+    kPredicate,
+    kDecline,
+    kInner,
+    kDense,
+    kSmall,
+    kRetry,
+    kNullEqual,
+    kAnti,
+    kBarrier,
+    kBuildLeft
+  };
+  using enum Case;
+  for (const Case which : {kSemi, kPredicate, kDecline, kInner, kDense, kSmall, kRetry, kNullEqual,
+                           kAnti, kBarrier, kBuildLeft}) {
+    SCOPED_TRACE(static_cast<int>(which));
+    // The first component is dense. Only part 0 benefits from filtering on slot, and (2, -9)
+    // still misses the pair. The duplicate build key produces one SEMI row and two INNER rows.
+    const int32_t high = which == kDense ? -8 : 80;
+    const auto build = std::make_shared<MemoryTable>(
+        schema, arrow::RecordBatchVector{
+                    BatchOf(schema, {Int64s({1, 1, 2, 1}), Int32s({-9, -9, high, std::nullopt})})});
+    const auto probe = std::make_shared<MemoryTable>(
+        schema,
+        arrow::RecordBatchVector{
+            BatchOf(schema, {Int64s({1, 2, 1, 2, 1, 1}), Int32s({-9, -9, 0, 7, std::nullopt, 3})}),
+            BatchOf(schema, {Int64s({2, 1}), Int32s({high, high})})},
+        /*split=*/true);
+    constexpr int64_t kMinProbe = int64_t{16} * 1024 * 1024;
+    probe->set_claimed_rows(which == kSmall ? kMinProbe - 1 : kMinProbe);
+    auto input = ScanOf(probe, "p");
+    auto rows = RowsOf(*probe);
+    const bool pushed = which == kPredicate || which == kDecline;
+    if (pushed) {
+      input = Node(plan::FilterNode{
+          .input = input,
+          .predicates = {testing::Compare(id, plan::CompareOp::kEq, testing::BigInt(1))}});
+      std::erase_if(rows, [](const auto& row) { return row[0] != "1"; });
+    } else if (which == kBarrier) {
+      // This mixed-width comparison holds on every matching pair but cannot be skipped.
+      input = Node(plan::FilterNode{.input = input,
+                                    .predicates = {{.kind = plan::Predicate::Kind::kCompareColumns,
+                                                    .column = id,
+                                                    .other = slot,
+                                                    .op = plan::CompareOp::kNe}}});
+    }
+    const bool inner = which == kInner || which == kBuildLeft;
+    const auto membership = which == kAnti ? plan::JoinKind::kAnti : plan::JoinKind::kSemi;
+    const auto kind = inner ? plan::JoinKind::kInner : membership;
+    auto join =
+        std::get<plan::JoinNode>(*JoinOf(kind, input, ScanOf(build, "b"), {id, slot}, {id, slot}));
+    join.keys[1].null_equal = which == kNullEqual;
+    if (which == kBuildLeft) {
+      std::swap(join.left, join.right);
+      join.build = BuildSide::kLeft;
+    }
+    std::atomic<bool> used = false;
+    // Both parts start with two hits. A declined first batch must stay declined on later misses.
+    auto ctx = ContextOf(nullptr, /*batch_size=*/which == kDecline ? 2 : 5);
+    ctx.composite_filter_used = which == kRetry ? nullptr : &used;
+    ProfileNode profile(true);
+    const auto result = RunPlan(PlanOf(Node(std::move(join)), inner ? 4U : 2U), ctx, &profile);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(RowsOf(**result), ReferenceOf(kind, rows, RowsOf(*build), {0, 1}, {0, 1}, 2, {},
+                                            {false, which == kNullEqual}));
+    const bool bitmap = which == kSemi || pushed || which == kInner;
+    EXPECT_EQ(HasChoiceIn(profile, "composite_filter", "component_bitmap"), bitmap);
+    EXPECT_EQ(HasChoiceIn(profile, "composite_filter", "component_disabled"), which == kRetry);
+    EXPECT_EQ(KeyFiltersIn(profile), bitmap && which != kDecline ? 1 : 0);
+    if (pushed) {
+      // The pushed predicate already needs filtered decoding. Sample in that same read.
+      EXPECT_EQ(probe->scanned_parts(), (std::vector<int64_t>{0, 1}));
+      const ProfileNode* scan = &profile;
+      while (scan->name() != "Scan") {
+        ASSERT_FALSE(scan->children().empty());
+        scan = scan->children().front();
+      }
+      EXPECT_EQ(MetricOf(*scan, "key_dropped"),
+                which == kDecline ? std::nullopt : std::optional{3});
+    }
+    if (bitmap) {
+      EXPECT_TRUE(used.load());
+      EXPECT_EQ(HasChoiceIn(profile, "scan_sample", "selective"), which != kDecline);
+      EXPECT_TRUE(HasChoiceIn(profile, "scan_sample", "low_rejection"));
+    }
+  }
+}
+
 TEST_F(HashJoinPlanTest, RoutedPeriodScanOnlyUsesThePartPruningHint) {
   const auto probe = KeyTable("p", 2, 120, [](int64_t i) { return i % 80; });
   const auto build = KeyTable("b", 1, 5, [](int64_t i) { return i * 16; });
