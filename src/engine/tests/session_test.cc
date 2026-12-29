@@ -140,6 +140,44 @@ TEST(MemoryFallbackTest, TraceSeparatesSpeculationAndLogicalRetries) {
   EXPECT_EQ(TraceValue(sink.events.back(), "attempts"), 2);
 }
 
+TEST(MemoryFallbackTest, RestoresUnusedFiltersBeforeDisablingBitmapOrRangePruning) {
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  trace.Start();
+  trace.BeginAttempt();
+  plan::LogicalPlan logical;
+  logical.root = std::make_shared<const plan::LogicalNode>(plan::RowCountNode{});
+  int runs = 0;
+  const auto run = [&](const plan::LogicalPlan& chosen,
+                       MemoryRetryFlags flags) -> arrow::Result<int> {
+    EXPECT_EQ(&chosen, &logical);
+    ++runs;
+    EXPECT_EQ(flags.unused_key_filter != nullptr, runs == 1);
+    EXPECT_NE(flags.hashed_bitmap, nullptr);
+    EXPECT_NE(flags.speculative, nullptr);
+    if (flags.unused_key_filter != nullptr && flags.hashed_bitmap != nullptr &&
+        flags.speculative != nullptr) {
+      flags.unused_key_filter->store(true);
+      flags.hashed_bitmap->store(true);
+      flags.speculative->store(true);
+      return arrow::Status::OutOfMemory("retained exact keys");
+    }
+    // A failure unrelated to speculation on the second run must not inherit either flag.
+    if (flags.hashed_bitmap != nullptr && flags.speculative != nullptr) {
+      EXPECT_FALSE(flags.hashed_bitmap->load());
+      EXPECT_FALSE(flags.speculative->load());
+    }
+    return arrow::Status::OutOfMemory("unrelated allocation");
+  };
+  const auto result = RunWithMemoryFallback(logical, {}, run, nullptr, &trace);
+  trace.Finish(result.ok());
+  EXPECT_TRUE(result.status().IsOutOfMemory());
+  EXPECT_EQ(runs, 2);
+  EXPECT_TRUE(sink.Has("execution", "retry", "restore_unused_key_filter"));
+  EXPECT_FALSE(sink.Has("execution", "retry", "disable_hashed_bitmap"));
+  EXPECT_FALSE(sink.Has("execution", "retry", "disable_speculation"));
+}
+
 TEST(MemoryFallbackTest, DropsHashedBitmapBeforeOtherSpeculation) {
   for (const bool needs_conservative : {false, true}) {
     SessionTrace sink;
@@ -422,7 +460,11 @@ class ProbeRowFilterTest : public SessionTest {
   }
 
   std::unique_ptr<Session> Open(std::vector<std::string> knobs = {}, bool strict = false) const {
-    auto session = Session::Make({.knobs = std::move(knobs), .knobs_strict = strict}).ValueOrDie();
+    return OpenWithOptions({.knobs = std::move(knobs), .knobs_strict = strict});
+  }
+
+  std::unique_ptr<Session> OpenWithOptions(SessionOptions options) const {
+    auto session = Session::Make(std::move(options)).ValueOrDie();
     for (const std::string name : {"probe", "dim"}) {
       EXPECT_TRUE(session->RegisterParquet(name, {(dir_ / (name + ".parquet")).string()}).ok());
     }
@@ -607,6 +649,55 @@ class ProbeRowFilterTest : public SessionTest {
     }
   }
 };
+
+TEST_F(ProbeRowFilterTest, SerialProbeReportsAnUnusedFilterSeparatelyFromRangePruning) {
+  const auto session = OpenWithOptions({.threads = 1, .memory_limit = 16 * 1024 * 1024});
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(
+      "SELECT p.k FROM (SELECT k FROM probe UNION ALL SELECT k FROM probe) p "
+      "JOIN dim d ON p.k = d.k",
+      &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 2);
+  EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "no_consumer"));
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
+    return event.rule == "speculation" && TraceValue(event, "unused_key_filter") == 1 &&
+           TraceValue(event, "range_only_filter") == 0;
+  }));
+  EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kJson).contains("key_filter_build_ns"));
+}
+
+TEST_F(ProbeRowFilterTest, EmptySerialBuildDoesNotArmAFilterRetry) {
+  const auto session = OpenWithOptions({.threads = 1, .memory_limit = 16 * 1024 * 1024});
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(
+      "SELECT p.k,d.k AS matched FROM (SELECT k FROM probe UNION ALL SELECT k FROM probe) p "
+      "LEFT JOIN (SELECT k FROM dim WHERE k < 0) d ON p.k = d.k",
+      &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 1024);
+  EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "no_consumer"));
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
+    return event.rule == "speculation" && TraceValue(event, "unused_key_filter") == 0;
+  }));
+}
+
+TEST_F(ProbeRowFilterTest, PushedPredicateBlocksTheGroupedProbeFilter) {
+  const auto session = Open();
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  const auto profile = session->ExplainAnalyze(
+      "SELECT g.k,g.n FROM (SELECT k, COUNT(*) AS n FROM probe WHERE k < 128 GROUP BY k) g "
+      "JOIN dim d ON g.k = d.k",
+      &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 1);
+  EXPECT_TRUE(sink.Has("physical", "group_filter", "pushed_predicates"));
+  EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "no_consumer"));
+  EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kJson).contains("key_filter_build_ns"));
+}
 
 TEST_F(ProbeRowFilterTest, RollupFallbackCountAppearsOnTheRenderedPlan) {
   const auto session = Open();

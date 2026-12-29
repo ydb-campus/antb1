@@ -633,14 +633,23 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   std::shared_ptr<KeyFilter> key_filter;
   {
     const ProfileTimer finish(profile_, "finish");
-    if (CanPublishKeyFilter(spec_)) {
+    const bool publishable = CanPublishKeyFilter(spec_);
+    const bool ordinary =
+        lookup_cache_ == nullptr && ctx.join_filter == CombinedJoinFilter::kOrdinary;
+    // The freed Bloom bytes may admit optional state that leaves too little room for
+    // this table or a later build. A bounded run must be able to retry with the Bloom.
+    const bool bounded = ctx.budget != nullptr && ctx.budget->limit().has_value();
+    if (publishable && ordinary && !key_filter_needed_ &&
+        (!bounded || ctx.unused_key_filter_used != nullptr)) {
+      // Restoring an empty or unaffordable filter would repeat the same execution.
+      if (bounded && builder->WouldAllocateBloom()) {
+        ctx.unused_key_filter_used->store(true, std::memory_order_relaxed);
+      }
+      TraceChoice(profile_, "runtime", "key_filter_build", plan::TraceOutcome::kSkipped,
+                  "no_consumer");
+    } else if (publishable) {
       // Finish frees the parts containing the per-row hashes (ADR 0029's D1).
       const ProfileTimer filter(profile_, "key_filter_build");
-      const bool ordinary =
-          lookup_cache_ == nullptr && ctx.join_filter == CombinedJoinFilter::kOrdinary;
-      // The freed Bloom bytes may admit optional state that leaves too little room for
-      // this table or a later build. A bounded run must be able to retry with the Bloom.
-      const bool bounded = ctx.budget != nullptr && ctx.budget->limit().has_value();
       auto* const retry = bounded ? ctx.range_only_filter_used : nullptr;
       const bool can_skip = !bounded || retry != nullptr;
       const auto limit = ordinary && can_skip ? max_bloom_rows_ : std::nullopt;

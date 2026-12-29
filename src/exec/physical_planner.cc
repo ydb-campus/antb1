@@ -1303,11 +1303,12 @@ arrow::Result<Parts> PartsOf(const plan::LogicalNodePtr& node, const plan::ScanN
                              const plan::ComputeNode* compact_compute,
                              std::vector<int> live_compute_input,
                              const std::shared_ptr<JoinBuild>& shared_top) {
-  // Copied into the factory: the aggregate above outlives no part task, so the pointer must not.
-  const std::optional<AggregateFilter> inherited =
-      above == nullptr ? std::nullopt : std::optional<AggregateFilter>(*above);
   auto kept = std::make_shared<const std::vector<int64_t>>(
       KeptParts(*scan.table, scan.fields, FiltersOnScan(node), consumer));
+  // Copy the offer into the factory. A schema sample with no surviving parts
+  // must not request a filter that no scan will use.
+  const std::optional<AggregateFilter> inherited =
+      above == nullptr || kept->empty() ? std::nullopt : std::optional<AggregateFilter>(*above);
   const auto count = static_cast<int64_t>(kept->size());
   ProfileNode* pipeline = consumer == nullptr ? nullptr : consumer->Child(0);
   if (consumer != nullptr) {
@@ -3583,23 +3584,29 @@ struct Builder {
     // between here and the aggregate moved it: only a Filter keeps an id in place, which is the
     // same chain D1 requires. It yields to a filter of this scan's own, since a scan takes one.
     if (!key_scan.has_value() && above != nullptr && part.has_value() && !late_scan.has_value() &&
-        above->build != nullptr && above->build->key_filter() != nullptr &&
-        node.table->supports_scan_filter(ReadFields(node, nullptr))) {
+        above->build != nullptr &&
+        (above->build->table() == nullptr || above->build->key_filter() != nullptr) &&
+        node.table->supports_scan_filter(node.fields)) {
       const auto at = std::ranges::find(node.ids, above->key);
       const std::shared_ptr<const JoinTable>& table = above->build->table();
       const std::optional<int64_t> rows = node.table->exact_row_count();
+      const bool eligible = at != node.ids.end() && rows.has_value();
+      // Only the schema sample sees an unprepared build. The serial join prepares
+      // the table before opening the probe, so workers never change this decision.
+      if (eligible && table == nullptr) {
+        above->build->SetKeyFilterNeeded(true);
+      }
       // The same share the per-row filter is gated on, and for the same reason: a build holding
       // too many of the keys asked about rejects nothing and the scan pays the hash for it.
-      if (at != node.ids.end() && table != nullptr && rows.has_value() &&
+      if (eligible && table != nullptr && above->build->key_filter() != nullptr &&
           table->num_rows() <= *rows / kFilterBuildShare) {
         key_scan = TableScanOperator::KeyScan{
             .filter = above->build->key_filter(),
             .column = static_cast<int>(at - node.ids.begin()),
         };
       }
-      if (WantsChoice(slot, "group_filter")) {
-        const bool known = at != node.ids.end() && table != nullptr && rows.has_value();
-        const std::string_view rejected = known ? "build_share" : "missing_key_or_rows";
+      if (above->build->key_filter() != nullptr && WantsChoice(slot, "group_filter")) {
+        const std::string_view rejected = eligible ? "build_share" : "missing_key_or_rows";
         TraceChoice(slot, "runtime", "group_filter",
                     key_scan ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
                     key_scan ? "row_filter" : rejected,
@@ -4138,6 +4145,8 @@ struct Builder {
       std::shared_ptr<JoinBuild> membership;
       if (above != nullptr && above->reuse_membership && below != nullptr && split == nullptr &&
           !check_widened_build) {
+        // The membership join borrows the filter even though it stops the scan offer.
+        above->build->SetKeyFilterNeeded(true);
         membership = std::make_shared<JoinBuild>(above->build, slot);
       }
       // Grouped per part, the parts' groups merged in part order.
@@ -4555,9 +4564,9 @@ struct Builder {
       // first Next, profiled under it after its input.
       ARROW_ASSIGN_OR_RAISE(build,
                             MakeJoinBuild(node, shape, slot == nullptr ? nullptr : slot->Child(1)));
-      // Start() prepares this build before opening its probe and keeps it until the probe
-      // closes. Only the probe can use its optional key filter or borrow the exact hash
-      // table for a grouped semi join. The build's own pipeline runs during Prepare.
+      // Only a grouped probe can use this serial build's optional filter. Let the
+      // receiving scan or a membership join borrowing the build request publication.
+      build->SetKeyFilterNeeded(false);
       const AggregateFilter offered = ProbeAggregateFilter(node, shape, build, consumer.scalar);
       ARROW_ASSIGN_OR_RAISE(probe,
                             Build(shape.probe, std::nullopt, Input(), nullptr, nullptr, nullptr,

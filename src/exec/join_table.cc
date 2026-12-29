@@ -2082,6 +2082,11 @@ std::shared_ptr<KeyFilter> JoinTableBuilder::TryMakeJoinBitmap(int64_t rows) con
   }
 }
 
+bool JoinTableBuilder::WouldAllocateBloom() const {
+  return CanPublishKeyFilter(spec_) &&
+         KeyFilter::BloomBytes(Narrow<int64_t>(num_rows_), budget_) != 0;
+}
+
 arrow::Result<std::shared_ptr<KeyFilter>> JoinTableBuilder::MakeKeyFilter(
     std::optional<int64_t> max_bloom_rows, bool allow_bitmap) const {
   if (!CanPublishKeyFilter(spec_)) {

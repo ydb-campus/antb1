@@ -8212,6 +8212,70 @@ TEST_F(HashJoinPlanTest, AJoinOfTwoSinksDrainsTheBuildThenProbes) {
   }
 }
 
+// The upper join's filter stops at the lower join. The lower join's offer travels through
+// Project and Filter, but only a grouped scan can use it, never the branches of a union.
+TEST_F(HashJoinPlanTest, SerialJoinsBuildKeyFiltersOnlyForConsumers) {
+  const auto key = [](std::uint32_t id) {
+    auto column = Column(0, "k", LogicalType::kBigInt);
+    column.id = plan::ColumnId{id};
+    return column;
+  };
+  const auto facts = KeyTable("", 2, 32, [](int64_t i) { return i; });
+  const auto first = KeyTable("", 1, 3, [](int64_t i) { return i; });
+  const auto second = KeyTable("", 1, 3, [](int64_t i) { return i == 2 ? 3 : i; });
+  const auto groups = Node(plan::GroupAggregateNode{
+      .input = ScanOf(facts, "f", 1), .keys = {key(1)}, .key_ids = {plan::ColumnId{5}}});
+  const auto branches =
+      Node(plan::UnionAllNode{.inputs = {ScanOf(facts, "f", 1), ScanOf(facts, "g", 3)},
+                              .columns = {{key(1)}, {key(3)}},
+                              .ids = {plan::ColumnId{5}}});
+  for (const bool grouped : {false, true}) {
+    SCOPED_TRACE(grouped ? "grouped scan" : "union");
+    const auto filtered = Node(plan::FilterNode{
+        .input = grouped ? groups : branches,
+        .predicates = {testing::Compare(key(5), plan::CompareOp::kGt, testing::BigInt(0))}});
+    const auto probe =
+        Node(plan::ProjectNode{.input = filtered, .columns = {key(5)}, .ids = {plan::ColumnId{6}}});
+    const auto lower = JoinOf(probe, ScanOf(first, "a", 7), {key(6)}, {key(7)});
+    const auto plan = PlanOf(JoinOf(lower, ScanOf(second, "b", 9), {key(6)}, {key(9)}), 5);
+    enum class Mode { kOrdinary, kBounded, kRetry, kCombined };
+    using enum Mode;
+    for (const Mode mode : {kOrdinary, kBounded, kRetry, kCombined}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      MemoryBudget budget(16 * 1024 * 1024);
+      auto ctx = ContextOf(nullptr, 64, mode == kOrdinary ? nullptr : &budget);
+      std::atomic<bool> omitted{false};
+      if (mode == kBounded || mode == kCombined) {
+        ctx.unused_key_filter_used = &omitted;
+      }
+      if (mode == kCombined) {
+        ctx.join_filter = CombinedJoinFilter::kUnchangedBuild;
+      }
+      ProfileNode profile(true);
+      auto rows = RunPlan(plan, ctx, &profile);
+      ASSERT_TRUE(rows.ok()) << rows.status();
+      EXPECT_EQ(RowsOf(**rows), Rows(grouped ? 1U : 2U, {"1", "1", "1", "1", "1"}));
+      EXPECT_EQ(KeyFiltersIn(profile), grouped ? 1 : 0);
+      const auto check = [](const ProfileNode& join, bool skip) {
+        ASSERT_EQ(join.name(), "HashJoin");
+        ASSERT_EQ(join.children().size(), 2U);
+        const auto& build = *join.children()[1];
+        ASSERT_EQ(build.name(), "HashBuild");
+        EXPECT_TRUE(MetricOf(build, "table_build").has_value());
+        EXPECT_EQ(MetricOf(build, "key_filter_build").has_value(), !skip);
+        if (skip) {
+          testing::ExpectRuntimeChoice(build, "key_filter_build", "no_consumer",
+                                       plan::TraceOutcome::kSkipped);
+        }
+      };
+      const bool skip = mode == kOrdinary || mode == kBounded;
+      ASSERT_NO_FATAL_FAILURE(check(profile, skip));
+      check(*profile.children()[0], skip && !grouped);
+      EXPECT_EQ(omitted.load(), mode == kBounded);
+    }
+  }
+}
+
 // A probe over a serial input (here a GROUP BY's rows) prepares its build at its first Next, not in
 // Open, and only then opens its input: the build's parts are read first, the probe's after.
 TEST_F(HashJoinPlanTest, ProbeOverASerialInputBuildsAtItsFirstNext) {

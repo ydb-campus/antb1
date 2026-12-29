@@ -420,6 +420,7 @@ class WithEncodedLookup final : public Operator {
     ctx.composite_filter_used = nullptr;
     ctx.hashed_bitmap_used = nullptr;
     ctx.range_only_filter_used = nullptr;
+    ctx.unused_key_filter_used = nullptr;
     ctx.shared_window_used = nullptr;
     ctx.partitioned_set_used = nullptr;
     ctx.encoded_lookup_used = nullptr;
@@ -556,6 +557,7 @@ class DecodeGroupTuple final : public Operator {
     context.composite_filter_used = nullptr;
     context.hashed_bitmap_used = nullptr;
     context.range_only_filter_used = nullptr;
+    context.unused_key_filter_used = nullptr;
     context.multi_part_grouping_used = nullptr;
     try {
       if (independent_ == nullptr) {

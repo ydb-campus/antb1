@@ -104,6 +104,8 @@ struct ExecContext {
   // Skipping a Bloom reservation can admit a larger index or another build's exact keys.
   // Under a memory limit, a null flag requests the original Bloom allocation on retry.
   std::atomic<bool>* range_only_filter_used = nullptr;
+  // Omitting an unused serial join filter can likewise change later allocation choices.
+  std::atomic<bool>* unused_key_filter_used = nullptr;
   // Set once a shared window result is retained. A null pointer requests the
   // existing aggregate-only sharing path.
   std::atomic<bool>* shared_window_used = nullptr;
