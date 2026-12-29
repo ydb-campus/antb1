@@ -922,6 +922,31 @@ TEST_F(ScanFilterTest, AVarcharColumnMayArriveAsADictionaryWithNoViews) {
   EXPECT_EQ(selected, 0x01);
 }
 
+TEST_F(ScanFilterTest, DeclinedSampleKeepsThePredicateOnTheSameKey) {
+  const auto schema = arrow::schema({arrow::field("k", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(schema, 3, {Int64s({1, 65, 3})});
+  const auto table = std::make_shared<testing::MemoryTable>(schema, arrow::RecordBatchVector{batch},
+                                                            /*split=*/true);
+  auto bitmap = KeyFilter::Make(2, nullptr).ValueOrDie();
+  ASSERT_NE(bitmap, nullptr);
+  bitmap->PublishKeys({1, 65}, 1, 65);
+  bitmap->TryBuildExactBitmap();
+  ASSERT_TRUE(bitmap->has_exact_bitmap());
+
+  // Two hits make the sample decline. The predicate must still remove 1 and keep the miss 3.
+  TableScanOperator scan(
+      table, {0}, /*part=*/int64_t{0}, std::nullopt,
+      {testing::Compare(Column(0, "k", LogicalType::kBigInt), CompareOp::kGt, testing::BigInt(1))},
+      TableScanOperator::KeyScan{.filter = bitmap, .column = 0, .sample_exact = true});
+  ExecContext ctx{.pool = arrow::default_memory_pool(), .batch_size = 3};
+  ASSERT_TRUE(scan.Open(ctx).ok());
+  const auto result = scan.Next().ValueOrDie();
+  ASSERT_FALSE(result.end());
+  EXPECT_TRUE(result.data->column(0)->Equals(Int64s({65, 3})));
+  EXPECT_TRUE(scan.Next().ValueOrDie().end());
+  EXPECT_TRUE(scan.Close().ok());
+}
+
 // A scan that both pushes predicates and applies ADR 0029's key filter, over a field list that a
 // filter-only column reorders. **The key column is never dropped** -- the join above reads it --
 // but it MOVES, because the fields a table is asked for put the returned ones first, and a key

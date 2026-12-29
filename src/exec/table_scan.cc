@@ -20,6 +20,7 @@
 #include "antb1/exec/profile.h"
 #include "antb1/exec/scan_filter.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/sampled_scan_filter.h"
 #include "antb1/plan/table.h"
 
 #include "materialized_table.h"
@@ -127,26 +128,45 @@ struct KeySample {
 
 // Another predicate already requires filtered decoding. Reuse its reader's first key batch
 // instead of opening the part twice. Each part gets its own filter and one decision.
-class SampledKeyScanFilter final : public plan::ScanFilter {
+class SampledKeyScanFilter final : public plan::SampledScanFilter {
  public:
-  SampledKeyScanFilter(KeySample sample, std::shared_ptr<const plan::ScanFilter> keys)
-      : sample_(std::move(sample)), keys_(std::move(keys)) {}
+  SampledKeyScanFilter(KeySample sample, std::shared_ptr<const plan::ScanFilter> keys,
+                       std::shared_ptr<const plan::ScanFilter> predicates)
+      : sample_(std::move(sample)), keys_(std::move(keys)), predicates_(std::move(predicates)) {
+    if (predicates_) {
+      columns_ = predicates_->columns();
+    }
+    columns_.push_back(keys_->columns().front());
+  }
 
-  const std::vector<int>& columns() const override { return keys_->columns(); }
+  const std::vector<int>& columns() const override { return columns_; }
+  int64_t sample_rows() const override { return KeySample::kRows; }
+  bool UseLastColumn(const arrow::Array& sample) const override {
+    std::call_once(once_, [&] { use_ = sample_.Rejects(sample); });
+    return use_;
+  }
 
   arrow::Status Apply(int column, const plan::ScanValues& values, int64_t offset,
                       std::uint8_t* selected) const override {
+    if (column < 0 || std::cmp_greater_equal(column, columns_.size())) {
+      return arrow::Status::Invalid("no such sample filter column");
+    }
+    if (predicates_ && std::cmp_less(column, predicates_->columns().size())) {
+      return predicates_->Apply(column, values, offset, selected);
+    }
     if (!values.array || values.array->length() != values.rows) {
       return arrow::Status::Invalid(
           "a key sample needs a fixed-width column of the requested length");
     }
-    std::call_once(once_, [&] { use_ = sample_.Rejects(*values.array); });
-    return use_ ? keys_->Apply(column, values, offset, selected) : arrow::Status::OK();
+    return UseLastColumn(*values.array) ? keys_->Apply(0, values, offset, selected)
+                                        : arrow::Status::OK();
   }
 
  private:
   KeySample sample_;
   std::shared_ptr<const plan::ScanFilter> keys_;
+  std::shared_ptr<const plan::ScanFilter> predicates_;
+  std::vector<int> columns_;
   mutable std::once_flag once_;
   mutable bool use_ = false;
 };
@@ -393,7 +413,11 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
                             MakeKeyScanFilter(key_scan_->filter, ScanPositionOf(key_scan_->column),
                                               key_dropped_, key_scan_->use_dense_range));
       if (deferred) {
-        keys = std::make_shared<SampledKeyScanFilter>(std::move(*deferred), std::move(keys));
+        // A shared field must still run its original predicates when the sample declines.
+        // Only a separate trailing key can revert to a payload read.
+        const bool shared = std::ranges::contains(filter->columns(), keys->columns().front());
+        keys = std::make_shared<SampledKeyScanFilter>(std::move(*deferred), std::move(keys),
+                                                      shared ? nullptr : std::move(filter));
       }
     }
     if (filter == nullptr) {

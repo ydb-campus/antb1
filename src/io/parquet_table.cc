@@ -984,6 +984,15 @@ arrow::Result<std::shared_ptr<ParquetTable>> ParquetTable::Open(
     } else {
       fields.push_back(EngineField(f, options));
     }
+    // Equal Arrow schemas can hide different physical types, e.g. a DECIMAL stored as INT64
+    // in one file and as bytes in another. Check once here, not once per probe part, and keep
+    // the incompatible file so a later trace can explain the rejection.
+    std::size_t file = 0;
+    while (file < table->metadata_.size() &&
+           FilteredColumnOf(*table->metadata_[file], leaf, *f->type(), *fields.back()->type())) {
+      ++file;
+    }
+    table->first_unfilterable_file_.push_back(file);
   }
   table->schema_ = arrow::schema(std::move(fields));
   return table;
@@ -1199,9 +1208,14 @@ bool ParquetTable::supports_scan_filter(const std::vector<int>& fields) const {
       }
       return false;
     }
-    if (!CheckFilteredColumn(*metadata_.front(), field, leaf_of_field_[Narrow<std::size_t>(field)],
-                             *storage_schema_->field(field)->type(), *schema_->field(field)->type(),
-                             trace_.get(), -1)) {
+    const auto index = Narrow<std::size_t>(field);
+    const auto file = first_unfilterable_file_[index];
+    if (file != metadata_.size()) {
+      if (trace_) {
+        CheckFilteredColumn(*metadata_[file], field, leaf_of_field_[index],
+                            *storage_schema_->field(field)->type(), *schema_->field(field)->type(),
+                            trace_.get(), -1);
+      }
       return false;
     }
   }

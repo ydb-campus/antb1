@@ -65,7 +65,8 @@ class ParquetTable final : public plan::Table {
   // A float column of the files (widened to double on read).
   bool StoredAsFloat(int field) const override;
   // The filtered path (docs/adr/0020-filter-pushdown.md) reads flat INT16, INT32, USMALLINT,
-  // DATE, BIGINT, DOUBLE (also stored as FLOAT) and VARCHAR columns.
+  // DATE, BIGINT, DOUBLE (also stored as FLOAT), VARCHAR and integer-backed DECIMAL columns.
+  // Every requested field must be readable by the filtered decoder in every file.
   [[nodiscard]] bool supports_scan_filter(const std::vector<int>& fields) const override;
   [[nodiscard]] bool supports_mapped_scan_filter() const override { return true; }
   // The sum of the file sizes (total_bytes()).
@@ -124,6 +125,8 @@ class ParquetTable final : public plan::Table {
   std::vector<std::shared_ptr<arrow::Buffer>> footers_;           // per file, as stored
   std::vector<Part> parts_;
   std::vector<int> leaf_of_field_;  // a top-level field's Parquet leaf column; -1 if nested
+  // Per field, the first file the filtered decoder cannot read, or metadata_.size() if none.
+  std::vector<std::size_t> first_unfilterable_file_;
   std::shared_ptr<arrow::Schema> storage_schema_;  // as read from the first file
   std::shared_ptr<arrow::Schema> schema_;          // engine view
   int64_t num_rows_ = 0;
