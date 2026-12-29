@@ -34,6 +34,7 @@
 
 #include "aggregate_set.h"
 #include "group_key_dictionary.h"
+#include "hash_join.h"
 #include "heavy_hitters.h"
 #include "key_routing_hash.h"
 #include "outer_groups.h"
@@ -1050,10 +1051,10 @@ arrow::Status PartGroupAggregateOperator::Open(ExecContext& ctx) {
   threads_ = ctx.executor == nullptr ? 1 : static_cast<std::size_t>(std::max(ctx.threads, 1));
   merged_ = false;
   opened_ = true;
-  if (allow_ordered_sum_ && ctx.multi_part_grouping_used != nullptr &&
+  if ((allow_ordered_sum_ || group_build_) && ctx.multi_part_grouping_used != nullptr &&
       layout_ == LocalGroupLayout::kAdaptive && !top_n_ && !routing_key_ && !routed_sums_ &&
       domain_predicates_.empty() && handoff_ == nullptr) {
-    ordered_ctx_ = ctx;
+    speculative_ctx_ = ctx;
     return arrow::Status::OK();
   }
   return OpenHash(ctx);
@@ -1498,31 +1499,69 @@ std::size_t PartGroupAggregateOperator::ReadyBatches(std::size_t limit, int64_t 
   return ready;
 }
 
+// A single group table can consume the retained batches directly. Keep the parallel
+// scan for large builds, a lookup that multiplied rows, or a tight budget.
+arrow::Result<bool> PartGroupAggregateOperator::TryBuildRows() {
+  constexpr int64_t kMaxRows = 1'048'576;
+  const auto& build = group_build_->table();
+  if (!group_build_->input_lookup_unique() || build == nullptr || build->num_rows() > kMaxRows ||
+      (budget_ != nullptr && budget_->under_pressure())) {
+    return false;
+  }
+  auto keys = keys_;
+  auto calls = aggregates_;
+  for (auto& key : keys) {
+    key.index = build_columns_[Narrow<std::size_t>(key.index)];
+  }
+  for (auto& call : calls) {
+    if (call.arg) {
+      call.arg->index = build_columns_[Narrow<std::size_t>(call.arg->index)];
+    }
+  }
+  ARROW_ASSIGN_OR_RAISE(auto table,
+                        GroupTable::Make(std::move(keys), std::move(calls),
+                                         build->spec().schema()->num_fields(), pool_, budget_));
+  for (const auto& chunk : build->chunks()) {
+    ARROW_RETURN_NOT_OK(table->Consume(*chunk));
+  }
+  ARROW_RETURN_NOT_OK(table->CheckFinalize());
+  // Commit only after all fallible work. The normal BuildRows path emits this table.
+  tables_.reserve(1);
+  rows_.resize(1);
+  tables_.push_back(std::move(table));
+  if (profile() != nullptr) {
+    profile()->AddNoThrow("reused_build_rows", MetricUnit::kCount, build->num_rows());
+    profile()->AddNoThrow("groups", MetricUnit::kCount, tables_.front()->num_groups());
+  }
+  return true;
+}
+
 arrow::Result<Batch> PartGroupAggregateOperator::Next() {
   if (!opened_) {
     return arrow::Status::Invalid("part group aggregate: Next() before Open() or after Close()");
   }
-  if (ordered_ctx_) {
+  if (speculative_ctx_) {
     // Dropping the attempt drains outstanding scans and releases all speculative output
     // before a replay. Scan errors other than memory exhaustion remain errors.
-    const auto& ctx = *ordered_ctx_;
-    const auto ordered = KeyTableNoBadAlloc([&] { return TryOrderedSum(ctx); });
-    if (!ordered.ok() && !ordered.status().IsOutOfMemory()) {
-      return ordered.status();
+    const auto& ctx = *speculative_ctx_;
+    const auto attempt =
+        KeyTableNoBadAlloc([&] { return group_build_ ? TryBuildRows() : TryOrderedSum(ctx); });
+    if (!attempt.ok() && !attempt.status().IsOutOfMemory()) {
+      return attempt.status();
     }
-    merged_ = ordered.ok() && *ordered;
-    if (profile() != nullptr) {
+    merged_ = attempt.ok() && *attempt;
+    if (!group_build_ && profile() != nullptr) {
       profile()->AddNoThrow(merged_ ? "ordered_sum" : "ordered_sum_fallback", MetricUnit::kCount,
                             1);
     }
     if (merged_) {
-      // These batches survive until consumed. A later OOM can retry without retaining them.
+      // The batches or group table survive until consumed. A later OOM can retry per part.
       ctx.multi_part_grouping_used->store(true, std::memory_order_relaxed);
       PartsDone();
     } else {
       ARROW_RETURN_NOT_OK(OpenHash(ctx));
     }
-    ordered_ctx_.reset();
+    speculative_ctx_.reset();
   }
   if (!merged_) {
     ARROW_RETURN_NOT_OK(Merge());
@@ -1619,7 +1658,7 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> KeepFirstRows(
 
 arrow::Status PartGroupAggregateOperator::Close() {
   scheduler_.reset();
-  ordered_ctx_.reset();
+  speculative_ctx_.reset();
   knob_reads_ = nullptr;
   group_task_ = {};
   tables_.clear();

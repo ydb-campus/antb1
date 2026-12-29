@@ -483,6 +483,7 @@ arrow::Status JoinBuild::IndexActiveMarks(arrow::MemoryPool* pool) {
 }
 
 void JoinBuild::Release() {
+  input_lookup_unique_ = false;
   table_.reset();
   columns_.reset();
   values_.reset();
@@ -717,6 +718,10 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
       ARROW_ASSIGN_OR_RAISE(values_, OneRowValuesOf(*table_, ctx));
     }
   }
+  // Uniqueness of the lookup proves that the inner join did not multiply fact rows.
+  // The resulting build itself can (and usually does) contain repeated keys.
+  input_lookup_unique_ = builds_.size() == 1 && builds_.front()->table() != nullptr &&
+                         builds_.front()->table()->unique();
   ReleaseBuilds(builds_);  // the input's parts are done: the tables they probed are not needed
   if (key_filter != nullptr && table_->layout() == JoinTable::Layout::kDirect) {
     // The bitmap uses the budget left after releasing the input's builds.

@@ -27,6 +27,12 @@ class PlannerTrace;
 // enclosing join's build. A LEFT join back for COUNT also keeps unmatched rows.
 [[nodiscard]] bool CanReuseMembershipBuild(const JoinNode& parent);
 
+// Map each field of the grouped probe's input scan to the enclosing join's build output.
+// Only a scalar aggregate above filters and projections may consume the reordered join.
+// The executor must verify the inner lookup's build keys are unique and the columns retained.
+[[nodiscard]] std::optional<std::vector<int>> GroupedBuildColumns(
+    const JoinNode& parent, std::span<const AggregateCall> scalar);
+
 // A shared result and its readers. With a combined producer, each reader takes one disjoint
 // group-key partition; otherwise every member computes the same rows.
 struct SharedSubPlan {

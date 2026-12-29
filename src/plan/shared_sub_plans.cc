@@ -1634,6 +1634,43 @@ bool PlainMembershipKey(const JoinNode& join) {
          join.keys.front().left.type == join.keys.front().right.type;
 }
 
+// Groups without a matching build key disappear before the probe runs. Follow the key
+// through aliases and only skip work on those groups when it cannot raise a value error.
+const GroupAggregateNode* GroupedBuildProbe(LogicalNodePtr probe, const BoundColumn& key) {
+  ColumnId id = key.id;
+  for (;;) {
+    if (const auto* project = DirectProject(probe)) {
+      const auto at = std::ranges::find(project->ids, id);
+      if (at == project->ids.end()) {
+        return nullptr;
+      }
+      const auto& column = project->columns[Narrow<std::size_t>(at - project->ids.begin())];
+      if (column.type != key.type) {
+        return nullptr;
+      }
+      id = column.id;
+      probe = project->input;
+    } else if (const auto* compute = std::get_if<ComputeNode>(probe.get())) {
+      if (std::ranges::contains(compute->ids, id) ||
+          !std::ranges::all_of(compute->exprs, [&](const ExprPtr& expr) {
+            return expr && CheckJoinExpression(expr, compute->input, JoinExpression::kCompute,
+                                               nullptr) == ReorderProof::kTotal;
+          })) {
+        return nullptr;
+      }
+      probe = compute->input;
+    } else {
+      const auto* group = std::get_if<GroupAggregateNode>(probe.get());
+      if (group == nullptr || group->keys.size() != 1 || group->key_ids.size() != 1 ||
+          group->key_ids.front() != id || group->keys.front().type != key.type ||
+          !std::ranges::all_of(group->aggregates, CanReadSharedJoin)) {
+        return nullptr;
+      }
+      return group;
+    }
+  }
+}
+
 // Match the two builds in lockstep. Each scan occurrence gets its own representatives,
 // even in a self join. Only a direct alias or an equality proved on both paths can merge
 // representatives. A cloned scan may have been pruned to fewer columns.
@@ -3111,6 +3148,63 @@ std::vector<SharedSubPlan> FindSharedSubPlans(
 }
 
 }  // namespace
+
+std::optional<std::vector<int>> GroupedBuildColumns(const JoinNode& parent,
+                                                    std::span<const AggregateCall> scalar) {
+  // The hash build stores batches in join partition order. A consumer that sees
+  // group order could produce a different answer on a memory retry.
+  if (scalar.empty() || !std::ranges::all_of(scalar, CanReadSharedJoin)) {
+    return std::nullopt;
+  }
+  const bool left = parent.build == BuildSide::kLeft;
+  const auto* lookup = std::get_if<JoinNode>((left ? parent.left : parent.right).get());
+  const auto plain = [](const JoinNode& join) {
+    return join.kind == JoinKind::kInner && PlainMembershipKey(join) &&
+           join.outer_key_restriction == JoinNode::Restriction::kNone;
+  };
+  if (lookup == nullptr || lookup->build != BuildSide::kRight || !plain(parent) ||
+      !plain(*lookup)) {
+    return std::nullopt;
+  }
+  const auto& key = parent.keys.front();
+  const auto& build = left ? key.left : key.right;
+  const auto& restriction = lookup->keys.front();
+  const auto* fact = std::get_if<ScanNode>(lookup->left.get());
+  if (fact == nullptr || !fact->table || !IsInteger(build.type) ||
+      build.type == LogicalType::kHugeInt || build.type != restriction.left.type ||
+      (build.id != restriction.left.id && build.id != restriction.right.id)) {
+    return std::nullopt;
+  }
+  const auto* group =
+      GroupedBuildProbe(left ? parent.right : parent.left, left ? key.right : key.left);
+  const auto* scan = group == nullptr ? nullptr : std::get_if<ScanNode>(group->input.get());
+  if (scan == nullptr || scan->table != fact->table ||
+      !HasResolvedPositions(std::make_shared<const LogicalNode>(parent))) {
+    return std::nullopt;
+  }
+
+  // An ordinary inner lookup with unique build keys keeps every row of a matching group
+  // exactly once. Either equal key may survive pruning. All other fields must come from
+  // the same scan occurrence, even if the lookup itself is a self join.
+  std::vector<int> columns;
+  columns.reserve(scan->fields.size());
+  for (std::size_t i = 0; i < scan->fields.size(); ++i) {
+    const auto at = std::ranges::find(fact->fields, scan->fields[i]);
+    if (at == fact->fields.end()) {
+      return std::nullopt;
+    }
+    const int position = Narrow<int>(at - fact->fields.begin());
+    if (scan->ids[i] == group->keys.front().id) {
+      if (position != restriction.left.index) {
+        return std::nullopt;
+      }
+      columns.push_back(build.index);
+    } else {
+      columns.push_back(position);
+    }
+  }
+  return columns;
+}
 
 bool CanReuseMembershipBuild(const JoinNode& parent) {
   const bool left = parent.build == BuildSide::kLeft;

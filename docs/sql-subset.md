@@ -2300,6 +2300,13 @@ with none of them beside it is a filter the run declined.
     acquired the enclosing join's hash table for membership tests. This includes a `LEFT JOIN`
     that preserves the outer rows of a correlated `COUNT`. The profile shows
     the shared build once under the enclosing join. A skipped probe records no reuse.
+  - `reused_build_rows` on a `PartGroupAggregate` counts rows grouped directly from an enclosing
+    inner join's hash table. This skips a second scan of the same table when an inner lookup
+    retained complete groups on the same integer key. The lookup keys must be unique at run time
+    and the build must retain all the required columns. Grouping must safely skip unmatched groups,
+    and an order-independent scalar aggregate must consume the join, optionally through projections
+    and filters. The engine keeps the parallel scan for builds over
+    1,048,576 rows, under memory pressure or on a memory retry.
   - `raw_parts` counts accepted GROUP BY parts that sent rows directly to the final partitions. `raw_rows`
     counts those rows and `local_rows` counts rows grouped within the part. For an exact SUM with two integer
     or date keys, the `group_tasks` choice `route_pairs` means the sample found little reduction within or

@@ -1836,6 +1836,137 @@ TEST_F(MembershipBuildTest, RequiresMatchingTotalFiltersOnBothBuilds) {
   EXPECT_FALSE(matches({.column = x, .constant = exact}, {.column = y, .constant = rounded}));
 }
 
+class GroupedBuildTest : public ::testing::Test {
+ protected:
+  std::shared_ptr<Table> table_ = std::make_shared<testing::FakeTable>(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64()),
+                     arrow::field("x", arrow::int64())}),
+      12);
+  JoinNode lookup_{
+      .left = Node(ScanNode{.table = table_, .fields = {0, 1}, .ids = {ColumnId{1}, ColumnId{2}}}),
+      .right = Node(ScanNode{.table = table_, .fields = {0, 2}, .ids = {ColumnId{3}, ColumnId{4}}}),
+      .keys = {{.left = {.id = ColumnId{1}}, .right = {.id = ColumnId{3}}}}};
+  GroupAggregateNode group_{
+      .input = Node(ScanNode{.table = table_, .fields = {1, 0}, .ids = {ColumnId{5}, ColumnId{6}}}),
+      .keys = {{.index = 1, .id = ColumnId{6}}},
+      .key_ids = {ColumnId{7}},
+      .aggregates = {{.kind = AggKind::kAvg,
+                      .arg = BoundColumn{.id = ColumnId{5}},
+                      .type = LogicalType::kDouble,
+                      .id = ColumnId{8}}}};
+  JoinNode parent_{.keys = {{.left = {.id = ColumnId{1}}, .right = {.id = ColumnId{7}}}},
+                   .build = BuildSide::kLeft};
+  std::vector<AggregateCall> scalar_{{.kind = AggKind::kCountStar}};
+
+  std::optional<std::vector<int>> Columns(const LogicalNodePtr& probe = nullptr) const {
+    auto parent = parent_;
+    parent.left = Node(lookup_);
+    parent.right = probe ? probe : Node(group_);
+    if (parent.build == BuildSide::kRight) {
+      std::swap(parent.left, parent.right);
+      std::swap(parent.keys.front().left, parent.keys.front().right);
+    }
+    return GroupedBuildColumns(parent, scalar_);
+  }
+};
+
+TEST_F(GroupedBuildTest, OnlyReordersGroupsBelowAnOrderIndependentScalarAggregate) {
+  scalar_.push_back({.kind = AggKind::kSum, .arg = BoundColumn{.type = LogicalType::kDouble}});
+  EXPECT_FALSE(Columns());
+  scalar_.clear();
+  EXPECT_FALSE(Columns());
+}
+
+TEST_F(GroupedBuildTest, MapsTheGroupedScanByFieldAndUsesEitherRetainedKey) {
+  EXPECT_EQ(Columns(), (std::vector<int>{1, 0}));
+  parent_.build = BuildSide::kRight;
+  parent_.keys.front().left = {.index = 2, .id = ColumnId{3}};
+  EXPECT_EQ(Columns(), (std::vector<int>{1, 2}));
+  parent_.keys.front().left = {.index = 1, .id = ColumnId{2}};
+  EXPECT_FALSE(Columns());
+}
+
+TEST_F(GroupedBuildTest, FollowsAliasesAcrossOnlyTotalComputations) {
+  const auto value = std::make_shared<Expr>(
+      Expr{.node = ColumnExpr{.index = 1, .id = ColumnId{8}}, .type = LogicalType::kDouble});
+  ComputeNode compute{
+      .input = Node(group_),
+      .exprs = {std::make_shared<Expr>(
+          Expr{.node = ArithExpr{.op = ArithOp::kMultiply, .left = value, .right = value},
+               .type = LogicalType::kDouble})},
+      .ids = {ColumnId{9}}};
+  ProjectNode project{.input = Node(compute),
+                      .columns = {{.index = 2, .id = ColumnId{9}, .type = LogicalType::kDouble},
+                                  {.id = ColumnId{7}}},
+                      .ids = {ColumnId{10}, ColumnId{11}}};
+  parent_.keys.front().right = {.index = 1, .id = ColumnId{11}};
+  EXPECT_EQ(Columns(Node(project)), (std::vector<int>{1, 0}));
+  compute.exprs.front() = std::make_shared<Expr>(Expr{.node = CastExpr{.operand = value}});
+  project.input = Node(compute);
+  project.columns.front().type = LogicalType::kBigInt;
+  EXPECT_FALSE(Columns(Node(project)));
+  parent_.keys.front().right = {.index = 2, .id = ColumnId{9}};
+  compute.exprs.front() = std::make_shared<Expr>(Expr{.node = ColumnExpr{.id = ColumnId{7}}});
+  EXPECT_FALSE(Columns(Node(compute)));
+}
+
+TEST_F(GroupedBuildTest, RequiresTheSameBareScanAndTheSameGroupKey) {
+  auto scan = std::get<ScanNode>(*group_.input);
+  scan.fields.front() = 2;  // Available on the other side of the self join only.
+  group_.input = Node(scan);
+  EXPECT_FALSE(Columns());
+  scan.fields = {0, 1};
+  group_.input = Node(scan);
+  EXPECT_FALSE(Columns());
+  scan.fields = {1, 0};
+  scan.table = std::make_shared<testing::FakeTable>(table_->schema(), 12);
+  group_.input = Node(scan);
+  EXPECT_FALSE(Columns());
+  scan.table = table_;
+  group_.input = Node(FilterNode{.input = Node(scan)});
+  EXPECT_FALSE(Columns());
+  group_.input = Node(scan);
+  lookup_.left = Node(FilterNode{.input = lookup_.left});
+  EXPECT_FALSE(Columns());
+}
+
+TEST_F(GroupedBuildTest, RejectsStalePositionsAndAmbiguousIds) {
+  group_.keys.front().index = 0;
+  EXPECT_FALSE(Columns());
+  group_.keys.front().index = 1;
+  group_.aggregates.front().id = ColumnId{2};
+  EXPECT_FALSE(Columns());
+}
+
+TEST_F(GroupedBuildTest, RejectsUnsafeAggregatesAndNonLookupJoins) {
+  auto& arg = group_.aggregates.front().arg;
+  ASSERT_TRUE(arg.has_value());
+  const auto original = arg;
+  arg = BoundColumn{.id = ColumnId{5}, .type = LogicalType::kDouble};
+  EXPECT_FALSE(Columns());
+  arg = BoundColumn{.id = ColumnId{5}, .type = LogicalType::Decimal(30, 2)};
+  EXPECT_FALSE(Columns());
+  arg = original;
+  const auto lookup = lookup_;
+  lookup_.build = BuildSide::kLeft;
+  EXPECT_FALSE(Columns());
+  lookup_ = lookup;
+  lookup_.kind = JoinKind::kLeft;
+  EXPECT_FALSE(Columns());
+  lookup_ = lookup;
+  lookup_.keys.front().null_equal = true;
+  EXPECT_FALSE(Columns());
+  lookup_ = lookup;
+  lookup_.residual.push_back(std::make_shared<Expr>());
+  EXPECT_FALSE(Columns());
+  lookup_ = lookup;
+  lookup_.outer_key_restriction = JoinNode::Restriction::kGuarded;
+  EXPECT_FALSE(Columns());
+  lookup_ = lookup;
+  parent_.build_row_limit = 10;
+  EXPECT_FALSE(Columns());
+}
+
 // ---- UnionAll (ADR 0036) ----
 
 // GROUP BY field 2 of `table` with COUNT(*), its columns minted from `first`: a union's branch.

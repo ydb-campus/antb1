@@ -36,6 +36,7 @@
 namespace antb1::exec {
 
 struct GroupKeyDictionary;
+class JoinBuild;
 
 // Builds the pipeline of one part. Called concurrently from several threads.
 using PartPipeline = std::function<arrow::Result<std::unique_ptr<Operator>>(int64_t part)>;
@@ -265,6 +266,12 @@ class PartGroupAggregateOperator final : public PartSink {
   void HandOffTables(TableHandoff& output) { handoff_ = &output; }
   // Only for an exact SUM whose consumer observes membership, never group order.
   void AllowOrderedSum() { allow_ordered_sum_ = true; }
+  // The enclosing join already holds a restriction to whole groups. Retain the
+  // source, not a table from a particular run: each Open must verify the lookup.
+  void UseBuildRows(std::shared_ptr<const JoinBuild> source, std::vector<int> columns) {
+    group_build_ = std::move(source);
+    build_columns_ = std::move(columns);
+  }
   void SetEncodedStringKeys() { encoded_string_keys_ = true; }
   void SplitDomains(std::vector<PredicateEvaluator> predicates, ProfileNode* counters) {
     domain_predicates_ = std::move(predicates);
@@ -312,7 +319,9 @@ class PartGroupAggregateOperator final : public PartSink {
   LocalGroupLayout requested_layout_;
   bool encoded_string_keys_ = false;
   bool allow_ordered_sum_ = false;
-  std::optional<ExecContext> ordered_ctx_;
+  std::optional<ExecContext> speculative_ctx_;
+  std::shared_ptr<const JoinBuild> group_build_;
+  std::vector<int> build_columns_;
   std::shared_ptr<const RoutedSums> routed_sums_;
   std::vector<PredicateEvaluator> domain_predicates_;
   ProfileNode* domain_counters_ = nullptr;
@@ -344,6 +353,7 @@ class PartGroupAggregateOperator final : public PartSink {
 
   // The ordered attempt publishes rows_ only after validating the whole scan.
   arrow::Result<bool> TryOrderedSum(const ExecContext& ctx);
+  arrow::Result<bool> TryBuildRows();
   arrow::Status OpenHash(const ExecContext& ctx);
   // Runs every part and merges it into tables_, each partition in its own lane (PartitionLanes).
   arrow::Status Merge();
