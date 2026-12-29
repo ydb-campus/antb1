@@ -2185,13 +2185,16 @@ It shows what no logical plan holds, because the physical planner is what decide
 - a `Scan` a dynamic join filter could be applied to ([ADR 0029](adr/0029-dynamic-join-filters.md)):
   `, key filter candidate on <column>` where that filter could reject rows as the scan decodes them, and
   `, part skip candidate on <column>` where it could only rule out a whole part. For a single integer or DATE
-  key this depends on whether the table has a filtered decoder for the fields the scan reads. A scan can
-  combine pushed predicates with the key filter. When several joins offer filters, the scan lists their
+  key this depends on whether the table has a filtered decoder for the fields the scan reads.
+  For Parquet, every file must support filtered decoding of those fields. For example, files
+  can share a DECIMAL type but store it as integers in one file and bytes in another.
+  A scan can combine pushed predicates with the key filter. When several joins offer filters, the scan lists their
   columns as `<column> or <column>`, innermost first.
-  An INNER join with two ordinary equalities above another probe can also offer an INTEGER or BIGINT
-  component for early filtering. A missing component rules out a match. Surviving rows still undergo
-  the full two-key comparison. The filter cannot bypass a scalar cardinality check or a predicate
-  that could raise an error.
+  A join with two ordinary equalities can offer an INTEGER or BIGINT component for early filtering.
+  This applies to an INNER or SEMI join that builds its right input and is the only join in the
+  probe pipeline. In a chain, only an INNER join above another probe can offer a component.
+  A missing component rules out a match. Surviving rows still undergo the full two-key comparison.
+  The filter cannot bypass a scalar cardinality check or a predicate that could raise an error.
   A LEFT join that builds its left input and probes a scan directly can also show
   `part skip candidate on <column> or <column>` for two INTEGER or BIGINT equalities without a residual.
   Either column can rule out the part if it is all NULL or its range misses the build's range.
@@ -2263,7 +2266,10 @@ with none of them beside it is a filter the run declined.
     out and stops at the first successful bitmap. The bitmap uses at most 4 MiB, must leave at
     least half the memory budget free and requires distinct values to occupy at most one eighth
     of the range. Each part samples up to 128 probe keys and uses the bitmap only when more than
-    half miss. The scan records this work under `key_filter` and `key_dropped`;
+    half miss. When another predicate already requires filtered decoding, the scan samples
+    the first batch without reopening the part. If the sample declines and no other predicate
+    uses the key, the reader copies it only for selected rows and can skip it for empty batches.
+    The scan records bitmap use under `key_filter` and `key_dropped`;
   - of a dynamic join filter on a `Scan`, where this scan is the probe side of a hash join whose build published
     one ([ADR 0029](adr/0029-dynamic-join-filters.md)): `key_filter` (1 where the scan applies the filter row by
     row), `key_dropped` (the rows it rejected, which the scan's own `rows` no longer counts) and `key_pruned` (the

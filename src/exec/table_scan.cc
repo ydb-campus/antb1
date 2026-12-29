@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -19,6 +20,7 @@
 #include "antb1/exec/profile.h"
 #include "antb1/exec/scan_filter.h"
 #include "antb1/plan/logical_plan.h"
+#include "antb1/plan/sampled_scan_filter.h"
 #include "antb1/plan/table.h"
 
 #include "materialized_table.h"
@@ -63,12 +65,20 @@ arrow::Result<std::shared_ptr<const plan::ScanFilter>> MakeExactScanFilter(
   return MakeScanFilter({std::move(membership)}, schema, pool, nullptr, dropped);
 }
 
-// A sparse build can still cover the whole probe. Read one key-only batch before committing this
-// part to the filtered decoder. Failure to obtain a sample leaves the ordinary scan in charge.
-bool SampleRejectsKeys(const plan::Table& table, int64_t part, int field, const KeyFilter& filter,
-                       const ExecContext& ctx, ProfileNode* profile) {
-  const auto decide = [&](bool use, std::string_view reason, int64_t count = 0,
-                          int64_t misses = 0) {
+// A sparse build can still cover the whole probe. Sample the first keys of each part.
+struct KeySample {
+  static constexpr int64_t kRows = 128;
+  int64_t part;
+  int field;
+  std::shared_ptr<const KeyFilter> filter;
+  ProfileNode* profile;
+
+  bool Decide(bool use, std::string_view reason, int64_t count = 0, int64_t misses = 0) const {
+    if (use && profile != nullptr) {
+      profile->Max("key_filter", MetricUnit::kCount, 1);
+      // Only a filter that actually ran should report a zero drop count.
+      profile->Add("key_dropped", MetricUnit::kCount, 0);
+    }
     if (profile != nullptr && profile->choices() != nullptr) {
       TraceChoice(profile, "runtime", "scan_sample",
                   use ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, reason,
@@ -79,39 +89,87 @@ bool SampleRejectsKeys(const plan::Table& table, int64_t part, int field, const 
                    {"min_rejected", (count / 2) + 1}});
     }
     return use;
-  };
-  if (ctx.budget != nullptr && ctx.budget->under_pressure()) {
-    return decide(false, "pressure");
   }
-  constexpr int64_t kSampleRows = 128;
-  auto sample = table.ScanPart(part, {field}, kSampleRows, ctx.pool, ctx.scans);
-  if (!sample.ok()) {
-    return decide(false, "scan_error");
-  }
-  std::shared_ptr<arrow::RecordBatch> batch;
-  if (!(*sample)->ReadNext(&batch).ok() || batch == nullptr || batch->num_rows() == 0) {
-    return decide(false, "no_sample");
-  }
-  const auto rejected = [&]<typename Array>(const Array& keys) {
-    const int64_t count = std::min(keys.length(), kSampleRows);
-    int64_t misses = 0;
-    for (int64_t i = 0; i < count; ++i) {
-      if (keys.IsNull(i) || !filter.ContainsExact(keys.Value(i))) {
-        ++misses;
+
+  bool Rejects(const arrow::Array& keys) const {
+    const auto rejected = [&]<typename Array>(const Array& values) {
+      const int64_t count = std::min(values.length(), kRows);
+      int64_t misses = 0;
+      for (int64_t i = 0; i < count; ++i) {
+        if (values.IsNull(i) || !filter->ContainsExact(values.Value(i))) {
+          ++misses;
+        }
       }
+      const bool use = misses > count / 2;
+      return Decide(use, use ? "selective" : "low_rejection", count, misses);
+    };
+    if (keys.type_id() == arrow::Type::INT32) {
+      return rejected(static_cast<const arrow::Int32Array&>(keys));
     }
-    const bool use = misses > count / 2;
-    return decide(use, use ? "selective" : "low_rejection", count, misses);
-  };
-  const auto& keys = *batch->column(0);
-  if (keys.type_id() == arrow::Type::INT32) {
-    return rejected(static_cast<const arrow::Int32Array&>(keys));
+    if (keys.type_id() == arrow::Type::INT64) {
+      return rejected(static_cast<const arrow::Int64Array&>(keys));
+    }
+    return Decide(false, "unsupported_type");
   }
-  if (keys.type_id() == arrow::Type::INT64) {
-    return rejected(static_cast<const arrow::Int64Array&>(keys));
+
+  // Only open a separate reader when the sample decides whether to use the filtered decoder.
+  bool Read(const plan::Table& table, const ExecContext& ctx) const {
+    auto sample = table.ScanPart(part, {field}, kRows, ctx.pool, ctx.scans);
+    if (!sample.ok()) {
+      return Decide(false, "scan_error");
+    }
+    std::shared_ptr<arrow::RecordBatch> batch;
+    if (!(*sample)->ReadNext(&batch).ok() || batch == nullptr || batch->num_rows() == 0) {
+      return Decide(false, "no_sample");
+    }
+    return Rejects(*batch->column(0));
   }
-  return decide(false, "unsupported_type");
-}
+};
+
+// Another predicate already requires filtered decoding. Reuse its reader's first key batch
+// instead of opening the part twice. Each part gets its own filter and one decision.
+class SampledKeyScanFilter final : public plan::SampledScanFilter {
+ public:
+  SampledKeyScanFilter(KeySample sample, std::shared_ptr<const plan::ScanFilter> keys,
+                       std::shared_ptr<const plan::ScanFilter> predicates)
+      : sample_(std::move(sample)), keys_(std::move(keys)), predicates_(std::move(predicates)) {
+    if (predicates_) {
+      columns_ = predicates_->columns();
+    }
+    columns_.push_back(keys_->columns().front());
+  }
+
+  const std::vector<int>& columns() const override { return columns_; }
+  int64_t sample_rows() const override { return KeySample::kRows; }
+  bool UseLastColumn(const arrow::Array& sample) const override {
+    std::call_once(once_, [&] { use_ = sample_.Rejects(sample); });
+    return use_;
+  }
+
+  arrow::Status Apply(int column, const plan::ScanValues& values, int64_t offset,
+                      std::uint8_t* selected) const override {
+    if (column < 0 || std::cmp_greater_equal(column, columns_.size())) {
+      return arrow::Status::Invalid("no such sample filter column");
+    }
+    if (predicates_ && std::cmp_less(column, predicates_->columns().size())) {
+      return predicates_->Apply(column, values, offset, selected);
+    }
+    if (!values.array || values.array->length() != values.rows) {
+      return arrow::Status::Invalid(
+          "a key sample needs a fixed-width column of the requested length");
+    }
+    return UseLastColumn(*values.array) ? keys_->Apply(0, values, offset, selected)
+                                        : arrow::Status::OK();
+  }
+
+ private:
+  KeySample sample_;
+  std::shared_ptr<const plan::ScanFilter> keys_;
+  std::shared_ptr<const plan::ScanFilter> predicates_;
+  std::vector<int> columns_;
+  mutable std::once_flag once_;
+  mutable bool use_ = false;
+};
 
 class RoutedPeriodScan final : public Operator {
  public:
@@ -334,17 +392,33 @@ arrow::Status TableScanOperator::Open(ExecContext& ctx) {
         filter = std::move(exact_filter);
       }
     }
-    if (key_scan_.has_value() && key_scan_->filter != nullptr &&
-        (!key_scan_->sample_exact ||
-         SampleRejectsKeys(*table_, *part_, fields_[antb1::Narrow<std::size_t>(key_scan_->column)],
-                           *key_scan_->filter, ctx, profile()))) {
-      if (key_scan_->sample_exact && profile() != nullptr) {
-        profile()->Max("key_filter", MetricUnit::kCount, 1);
+    bool use_keys = key_scan_.has_value() && key_scan_->filter != nullptr;
+    std::optional<KeySample> deferred;
+    if (use_keys && key_scan_->sample_exact) {
+      KeySample sample{.part = *part_,
+                       .field = fields_[antb1::Narrow<std::size_t>(key_scan_->column)],
+                       .filter = key_scan_->filter,
+                       .profile = profile()};
+      if (ctx.budget != nullptr && ctx.budget->under_pressure()) {
+        use_keys = sample.Decide(false, "pressure");
+      } else if (filter != nullptr) {
+        deferred = std::move(sample);
+      } else {
+        use_keys = sample.Read(*table_, ctx);
       }
+    }
+    if (use_keys) {
       key_dropped_ = std::make_shared<std::atomic<int64_t>>(0);
       ARROW_ASSIGN_OR_RAISE(keys,
                             MakeKeyScanFilter(key_scan_->filter, ScanPositionOf(key_scan_->column),
                                               key_dropped_, key_scan_->use_dense_range));
+      if (deferred) {
+        // A shared field must still run its original predicates when the sample declines.
+        // Only a separate trailing key can revert to a payload read.
+        const bool shared = std::ranges::contains(filter->columns(), keys->columns().front());
+        keys = std::make_shared<SampledKeyScanFilter>(std::move(*deferred), std::move(keys),
+                                                      shared ? nullptr : std::move(filter));
+      }
     }
     if (filter == nullptr) {
       filter = std::move(keys);
@@ -491,9 +565,11 @@ arrow::Status TableScanOperator::Close() {
   // What the dynamic join filter did to this part, which nothing above the scan can see: the rows
   // the key filter cleared, or that the part was skipped whole (ADR 0029's D3). On Close so that it
   // is reported once a part, after every batch of it.
-  if (profile() != nullptr && key_dropped_ != nullptr) {
-    profile()->Add("key_dropped", MetricUnit::kCount,
-                   key_dropped_->load(std::memory_order_relaxed));
+  if (profile() != nullptr && key_scan_.has_value() && key_dropped_ != nullptr) {
+    const auto dropped = key_dropped_->load(std::memory_order_relaxed);
+    if (dropped > 0 || !key_scan_->sample_exact) {
+      profile()->Add("key_dropped", MetricUnit::kCount, dropped);
+    }
   }
   if (profile() != nullptr && exact_key_dropped_ != nullptr) {
     profile()->Add("key_exact_dropped", MetricUnit::kCount,

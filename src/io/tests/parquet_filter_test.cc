@@ -31,6 +31,7 @@
 #include <parquet/properties.h>
 
 #include "antb1/io/parquet_table.h"
+#include "antb1/plan/sampled_scan_filter.h"
 #include "antb1/plan/table.h"
 #include "antb1/plan/types.h"
 
@@ -447,6 +448,65 @@ TEST_P(ParquetFilterTest, ReturnsTheRowsThatPassAsAScanWithoutAFilter) {
             << got_positions->schema()->ToString();
         EXPECT_TRUE(got_positions->Equals(*expected_positions))
             << c.name << " with positions, batch " << batch_size << " part " << part;
+      }
+    }
+  }
+}
+
+TEST_P(ParquetFilterTest, DeclinedSampleReturnsTheKeyAsPayloadAcrossEmptyBatches) {
+  class SampleFilter final : public plan::SampledScanFilter {
+   public:
+    SampleFilter(std::shared_ptr<arrow::Array> prefix, bool accept,
+                 std::vector<Predicate> predicates)
+        : prefix_(std::move(prefix)), accept_(accept), filter_({2, 0}, std::move(predicates)) {}
+
+    const std::vector<int>& columns() const override { return filter_.columns(); }
+    int64_t sample_rows() const override { return prefix_->length(); }
+    bool UseLastColumn(const arrow::Array& sample) const override {
+      ++samples_;
+      EXPECT_TRUE(sample.Equals(*prefix_));
+      return accept_;
+    }
+    int samples() const { return samples_.load(); }
+    arrow::Status Apply(int column, const plan::ScanValues& values, int64_t offset,
+                        std::uint8_t* selected) const override {
+      if (column == 1 && !accept_) {
+        return arrow::Status::Invalid("a declined key must be read as payload");
+      }
+      return filter_.Apply(column, values, offset, selected);
+    }
+
+   private:
+    std::shared_ptr<arrow::Array> prefix_;
+    bool accept_;
+    TestFilter filter_;
+    mutable std::atomic<int> samples_{0};
+  };
+
+  // The date predicate selects rows on both sides of the sample boundary, skips several
+  // batches, then selects again. In part 1 the very first batch is empty, so the reader
+  // must skip just the remainder of the sampled key. Both key widths have NULLs.
+  constexpr int64_t kBatch = 64;
+  const Predicate date = [](const Value& v) { return !v.null && v.integer < 19025; };
+  const Predicate key = [](const Value& v) { return !v.null && v.integer % 2 == 0; };
+  const auto table = Open(Write(GetParam()));
+  for (const int field : {1, 3}) {
+    const std::vector<int> fields{field, 7, 8};
+    for (int64_t part = 0; part < table->num_parts(); ++part) {
+      auto plain = table->ScanPart(part, fields, kBatch).ValueOrDie();
+      const auto all = Drain(*plain, kBatch);
+      const auto prefix = all->column(0)->chunk(0)->Slice(0, 9);
+      for (const bool accept : {false, true}) {
+        SCOPED_TRACE(std::format("key field {}, part {}, accept {}", field, part, accept));
+        auto filter =
+            std::make_shared<SampleFilter>(prefix, accept, std::vector<Predicate>{date, key});
+        auto reader = table->ScanPart(part, fields, kBatch, arrow::default_memory_pool(), filter);
+        ASSERT_TRUE(reader.ok()) << reader.status();
+        const auto got = Drain(**reader, kBatch);
+        EXPECT_EQ(filter->samples(), 1);
+        const auto expected =
+            accept ? Expected(*all, {2, 0}, {date, key}) : Expected(*all, {2}, {date});
+        EXPECT_TRUE(got->Equals(*expected));
       }
     }
   }

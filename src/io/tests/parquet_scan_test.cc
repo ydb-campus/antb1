@@ -414,6 +414,43 @@ TEST_F(ParquetScanTest, NoFieldsGivesRowCountsOnly) {
   }
 }
 
+TEST_F(ParquetScanTest, FilterSupportRequiresCompatibleStorageInEveryFile) {
+  const auto decimal = arrow::decimal128(15, 2);
+  arrow::Decimal128Builder cost(decimal);
+  ASSERT_TRUE(cost.Append(arrow::Decimal128(-123)).ok());
+  const auto data = arrow::Table::Make(
+      arrow::schema({arrow::field("k", arrow::int32()), arrow::field("cost", decimal)}),
+      {Build<arrow::Int32Builder, int32_t>(std::vector<int32_t>{1}), cost.Finish().ValueOrDie()});
+  const auto integer = Write("integer.parquet", data, 1, /*store_schema=*/false,
+                             /*decimals_as_integers=*/true);
+  const auto bytes = Write("bytes.parquet", data, 1);
+  const auto supported = ParquetTable::Open({integer});
+  ASSERT_TRUE(supported.ok()) << supported.status();
+  EXPECT_TRUE((*supported)->supports_scan_filter({0, 1}));
+
+  for (const bool integer_first : {true, false}) {
+    SCOPED_TRACE(integer_first);
+    const auto table =
+        integer_first ? ParquetTable::Open({integer, bytes}) : ParquetTable::Open({bytes, integer});
+    ASSERT_TRUE(table.ok()) << table.status();
+    TraceRecorder sink;
+    plan::PlannerTrace trace(sink, {.rule = "filtered_reader"});
+    trace.Start();
+    const auto traced = (*table)->WithTrace(std::make_shared<plan::StorageTrace>(trace, 1));
+    EXPECT_TRUE(traced->supports_scan_filter({0}));
+    EXPECT_FALSE(traced->supports_scan_filter({0, 1}));
+    trace.Finish(true);
+    const auto* blocked = sink.Find("filtered_reader", "decimal_non_integer");
+    ASSERT_NE(blocked, nullptr);
+    EXPECT_EQ(Fact(*blocked, "field"), 1);
+    EXPECT_EQ(Fact(*blocked, "physical_type"), parquet::Type::FIXED_LEN_BYTE_ARRAY);
+
+    const Scanned result = ScanParts(**table, {0, 1}, 1);
+    ASSERT_NE(result.table, nullptr);
+    EXPECT_EQ(Texts(*result.table, 1), (std::vector<std::string>{"-1.23", "-1.23"}));
+  }
+}
+
 TEST_F(ParquetScanTest, TracesLeafProjectionAndFirstIncompatibleFilterField) {
   const auto x = Build<arrow::Int32Builder, int32_t>(std::vector<int32_t>{1, 2});
   const auto nested = arrow::StructArray::Make({x, x}, std::vector<std::string>{"x", "y"});

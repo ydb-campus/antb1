@@ -30,6 +30,7 @@
 #include <parquet/types.h>
 
 #include "antb1/common/narrow.h"
+#include "antb1/plan/sampled_scan_filter.h"
 #include "antb1/plan/storage_trace.h"
 
 namespace antb1::io {
@@ -66,21 +67,28 @@ struct Decoded {
   int64_t values_read = 0;
 };
 
-// Reads `rows` rows of a column (a flat leaf with max definition level `max_def`).
+// Reads `rows` rows of a column, including any prefix already decoded for a sample.
 template <class Reader, class Value>
 arrow::Status ReadRows(Reader& reader, int16_t max_def, int64_t rows, Decoded<Value>& out,
-                       arrow::MemoryPool* pool) {
+                       arrow::MemoryPool* pool, bool append = false) {
+  if (!append) {
+    out.rows = 0;
+    out.values_read = 0;
+  }
   if (max_def > 0) {
     out.levels.resize(static_cast<std::size_t>(rows));
   }
   const int64_t bytes = rows * static_cast<int64_t>(sizeof(Value));
   if (out.values == nullptr || out.values.use_count() > 1) {  // the last batch's array holds it
-    ARROW_ASSIGN_OR_RAISE(out.values, arrow::AllocateResizableBuffer(bytes, pool));
+    ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateResizableBuffer(bytes, pool));
+    if (out.values_read != 0) {
+      std::memcpy(buffer->mutable_data(), out.values->data(),
+                  Narrow<std::size_t>(out.values_read) * sizeof(Value));
+    }
+    out.values = std::move(buffer);
   } else {
     ARROW_RETURN_NOT_OK(out.values->Resize(bytes, /*shrink_to_fit=*/false));
   }
-  out.rows = 0;
-  out.values_read = 0;
   auto* values = out.values->template mutable_data_as<Value>();
   while (out.rows < rows) {
     int64_t read = 0;
@@ -295,6 +303,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     }
     filter_index_.assign(columns_.size(), -1);
     const std::vector<int>& filtered = filter_->columns();
+    filter_count_ = filtered.size();
     for (std::size_t i = 0; i < filtered.size(); ++i) {
       filter_index_[static_cast<std::size_t>(filtered[i])] = static_cast<int>(i);
     }
@@ -451,7 +460,27 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
     std::vector<std::unique_ptr<Candidates>> candidates(columns_.size());
     std::vector<std::shared_ptr<arrow::Array>> whole(columns_.size());
     std::shared_ptr<arrow::Array> mapped;
-    const auto& filtered = filter_->columns();
+    // Sample only the optional trailing key. On a miss keep its decoded prefix for
+    // the payload pass and let all later batches skip or gather the key as usual.
+    int sampled = -1;
+    int64_t prefix = 0;
+    if (first == 0 && filter_count_ > 1) {
+      const auto* sample = dynamic_cast<const plan::SampledScanFilter*>(filter_.get());
+      const int last = filter_->columns().back();
+      auto& key = columns_[Narrow<std::size_t>(last)];
+      const auto id = key.column.engine->id();
+      if (sample != nullptr && sample->sample_rows() > 0 && key.returned &&
+          (id == arrow::Type::INT32 || id == arrow::Type::INT64)) {
+        sampled = last;
+        prefix = std::min(rows, sample->sample_rows());
+        ARROW_ASSIGN_OR_RAISE(const auto values, ReadFixed(key, prefix, {}));
+        if (!sample->UseLastColumn(*values)) {
+          --filter_count_;
+          filter_index_[Narrow<std::size_t>(last)] = -1;
+        }
+      }
+    }
+    const auto filtered = std::span(filter_->columns()).first(filter_count_);
     for (const int position : filtered) {
       const auto p = static_cast<std::size_t>(position);
       ColumnState& state = columns_[p];
@@ -461,7 +490,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
         ARROW_RETURN_NOT_OK(candidates[p]->Reserve(rows));
         ARROW_RETURN_NOT_OK(FilterStrings(state, index, rows, selected, *candidates[p]));
       } else {
-        ARROW_ASSIGN_OR_RAISE(whole[p], ReadFixed(state, rows, {}));
+        ARROW_ASSIGN_OR_RAISE(whole[p], ReadFixed(state, rows, {}, position == sampled));
         const plan::ScanValues values{.array = whole[p], .rows = rows};
         if (schema_->num_fields() > returned_ && !positions_) {
           ARROW_ASSIGN_OR_RAISE(mapped, filter_->Map(values, selected, pool_));
@@ -505,14 +534,15 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
         }
         continue;
       }
+      const bool append = std::cmp_equal(p, sampled);
       if (count == 0) {
-        ARROW_RETURN_NOT_OK(Skip(state, rows));
+        ARROW_RETURN_NOT_OK(Skip(state, append ? rows - prefix : rows));
         continue;
       }
       if (state.column.physical == Physical::kByteArray) {
         ARROW_ASSIGN_OR_RAISE(arrays[p], ReadStrings(state, rows, selected, count));
       } else {
-        ARROW_ASSIGN_OR_RAISE(arrays[p], ReadFixed(state, rows, fixed));
+        ARROW_ASSIGN_OR_RAISE(arrays[p], ReadFixed(state, rows, fixed, append));
       }
     }
     if (count == 0) {
@@ -861,17 +891,18 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
 
   // Reads `rows` rows of a fixed-width column as its engine array (with `selected`: only those).
   arrow::Result<std::shared_ptr<arrow::Array>> ReadFixed(ColumnState& state, int64_t rows,
-                                                         const Selection& selected) {
+                                                         const Selection& selected,
+                                                         bool append = false) {
     const auto& type = state.column.engine;
     switch (state.column.physical) {
       case Physical::kInt32: {
         ARROW_RETURN_NOT_OK(ReadRows(static_cast<parquet::Int32Reader&>(*state.reader),
-                                     state.max_def, rows, state.int32s, pool_));
+                                     state.max_def, rows, state.int32s, pool_, append));
         return FixedArray(state.int32s, state.max_def, type, selected, pool_);
       }
       case Physical::kInt64: {
         ARROW_RETURN_NOT_OK(ReadRows(static_cast<parquet::Int64Reader&>(*state.reader),
-                                     state.max_def, rows, state.int64s, pool_));
+                                     state.max_def, rows, state.int64s, pool_, append));
         return FixedArray(state.int64s, state.max_def, type, selected, pool_);
       }
       case Physical::kFloat: {
@@ -975,6 +1006,7 @@ class FilteredScanReader final : public arrow::RecordBatchReader {
   bool positions_ = false;
   // The columns the batches carry, the first of columns_; a later one is read to be filtered on.
   int returned_ = 0;
+  std::size_t filter_count_ = 0;   // active prefix of filter_->columns() for this part
   std::vector<int> filter_index_;  // per column: its position in filter_->columns(), or -1
   // The reader of the file outlives its row group's and columns' readers (Close, the destructor).
   std::unique_ptr<parquet::ParquetFileReader> file_reader_;
