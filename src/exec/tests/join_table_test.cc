@@ -2746,6 +2746,30 @@ TEST_F(JoinTableTest, AMergeFailureOnTheExecutorFailsEveryLaterCall) {
   EXPECT_EQ(budget.bytes_allocated(), 0);
 }
 
+TEST_F(JoinTableTest, BloomAllocationCheckUsesKeptKeysAndRemainingBudget) {
+  BuildData data({LogicalType::kBigInt});
+  data.Add(0, {Int64s({std::nullopt})});
+  for (const bool null_equal : {false, true}) {
+    MemoryBudget budget(kGiB);
+    const auto spec =
+        JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {null_equal}).ValueOrDie();
+    const auto parts = MakeParts(data, spec).ValueOrDie();
+    auto builder = JoinTableBuilder::Make(spec, 1, nullptr, 1, &budget).ValueOrDie();
+    ASSERT_TRUE(builder->Add(0, parts.front()).ok());
+    ASSERT_TRUE(builder->Merged().ok());
+    const auto before = budget.bytes_allocated();
+    EXPECT_EQ(builder->WouldAllocateBloom(), null_equal);
+    EXPECT_EQ(budget.bytes_allocated(), before);
+    EXPECT_EQ(builder->MakeKeyFilter().ValueOrDie() != nullptr, null_equal);
+
+    MemoryReservation held;
+    held.Reset(&budget);
+    ASSERT_TRUE(held.Resize(kGiB - before).ok());
+    EXPECT_FALSE(builder->WouldAllocateBloom());
+    EXPECT_EQ(builder->MakeKeyFilter().ValueOrDie(), nullptr);
+  }
+}
+
 TEST_F(JoinTableTest, RangePublicationRequiresCompleteBoundsAndOrdinaryEquality) {
   std::vector<std::optional<int64_t>> keys(KeyFilter::kMaxPublishedKeys + 1, 17);
   BuildData data({LogicalType::kBigInt});

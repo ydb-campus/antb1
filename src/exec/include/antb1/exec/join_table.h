@@ -564,6 +564,10 @@ class JoinTableBuilder {
   arrow::Result<std::shared_ptr<const JoinTable>> Finish(
       std::atomic<bool>* speculative_memory_used = nullptr, ProfileNode* profile = nullptr);
 
+  // After merging all parts and before Finish, would ordinary filter publication
+  // use any budget? Check the kept row count and current headroom without reserving.
+  [[nodiscard]] bool WouldAllocateBloom() const;
+
   // A filter over every key the parts kept, for the scan of a probe side to
   // reject rows that can match nothing (docs/adr/0029-dynamic-join-filters.md, D1). Null -- not an
   // error -- when the spec's keys are not the one integer or DATE column a scan can hash the same
