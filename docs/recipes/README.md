@@ -9,6 +9,7 @@ has the details. [AGENTS.md](../../AGENTS.md) remains the source of the rules; r
 | [add-sql-feature](add-sql-feature.md) | a change to which SQL antb1 accepts or how it answers |
 | [write-slt-test](write-slt-test.md) | SQL logic tests whose expected results DuckDB writes |
 | [fix-ci-failure](fix-ci-failure.md) | a red check on a pull request |
+| [benchmark-antb1](benchmark-antb1.md) | compare antb1 with DuckDB, measure thread scaling and identify antb1 optimization candidates |
 | [clickbench-data](clickbench-data.md) | anything that touches the ClickBench dataset, its data policy or the pass ratchet |
 | [dependency-update](dependency-update.md) | a new or updated package, a `pixi.lock` refresh or conflict, an action pin |
 
