@@ -3113,6 +3113,26 @@ bool SameSummand(const LogicalNodePtr& grouped, ColumnId subtotal_arg, const Log
   });
 }
 
+// A second parallel scan can be cheaper than buffering and summing every
+// subtotal. On a simple integer scan the crossover was about eight rows per
+// group. Allow small windows outright and keep the savings of avoiding a join.
+bool PreferSeparateScalarSum(const LogicalNode& source, const LogicalNode& grouped, int64_t rows,
+                             RowEstimates& estimates) {
+  constexpr int64_t kSmallWindowGroups = 4096;
+  constexpr int64_t kRowsPerGroup = 8;
+  const auto* input = &source;
+  while (const auto* filter = std::get_if<FilterNode>(input)) {
+    input = filter->input.get();
+  }
+  if (!std::holds_alternative<ScanNode>(*input) || rows <= kSmallWindowGroups) {
+    return false;
+  }
+  // Both counts refer to the unfiltered scan. Missing key ranges give no
+  // evidence that grouping reduces the number of rows.
+  const auto groups = estimates.Rows(grouped).value_or(rows);
+  return groups > std::max(kSmallWindowGroups, rows / kRowsPerGroup);
+}
+
 // Each input row belongs to exactly one group, including the NULL key. With
 // at most INT64_MAX narrow terms, even the sum of absolute values fits both
 // HUGEINT and DECIMAL(38, s). The window ignores NULL subtotals just as the
@@ -3120,7 +3140,8 @@ bool SameSummand(const LogicalNodePtr& grouped, ColumnId subtotal_arg, const Log
 LogicalNodePtr TryScalarSumWindow(const LogicalNodePtr& node, const JoinNode& join,
                                   const LogicalNodePtr& root,
                                   std::optional<std::vector<SharedSubPlan>>& shared,
-                                  PlannerTrace* trace) {
+                                  RowEstimates& estimates) {
+  auto* trace = estimates.trace();
   const auto reject = [&](std::string_view reason) {
     TraceRewrite(trace, node, "window_proof", TraceOutcome::kRejected, reason);
     return node;
@@ -3156,8 +3177,13 @@ LogicalNodePtr TryScalarSumWindow(const LogicalNodePtr& node, const JoinNode& jo
       (compute->ids.size() != 1 || compute->ids.front() != subtotal.arg->id)) {
     return reject("summand_shape");
   }
-  if (!WindowSourceRowBound(*(compute != nullptr ? compute->input : group->input))) {
+  const auto& source = *(compute != nullptr ? compute->input : group->input);
+  const auto rows = WindowSourceRowBound(source);
+  if (!rows) {
     return reject("unknown_row_bound");
+  }
+  if (PreferSeparateScalarSum(source, *join.left, *rows, estimates)) {
+    return reject("insufficient_reduction");
   }
   if (!shared) {
     shared = SharedSubPlans({.root = root, .output = {}}, trace);
@@ -3201,7 +3227,8 @@ LogicalNodePtr TryScalarSumWindow(const LogicalNodePtr& node, const JoinNode& jo
 }
 
 // Match against the original tree. A successful match replaces the entire subtree.
-LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root, PlannerTrace* trace) {
+LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root, RowEstimates& estimates) {
+  auto* trace = estimates.trace();
   ColumnId last_id = kNoColumnId;
   std::optional<std::vector<SharedSubPlan>> shared;
   const auto rewrite = [&](this const auto& self, const LogicalNodePtr& node,
@@ -3214,7 +3241,7 @@ LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root, PlannerTrace* 
       if (const auto* scalar = std::get_if<JoinNode>(filter->input.get());
           scalar != nullptr && scalar->kind == JoinKind::kOneRow &&
           context.ForInput(*filter->input).CanMove()) {
-        auto candidate = TryScalarSumWindow(filter->input, *scalar, root, shared, trace);
+        auto candidate = TryScalarSumWindow(filter->input, *scalar, root, shared, estimates);
         if (candidate != filter->input) {
           TraceRewrite(trace, filter->input, "aggregate_window", TraceOutcome::kApplied,
                        "scalar_sum");
@@ -4717,7 +4744,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     ARROW_RETURN_NOT_OK(skip(22, candidate, deferred ? "already_deferred" : "no_group_filter"));
   }
   begin(23, candidate);
-  candidate = RewriteAggregateWindow(candidate, trace);
+  candidate = RewriteAggregateWindow(candidate, join_estimates);
   ARROW_RETURN_NOT_OK(end(candidate));
   begin(24, candidate);
   candidate = RemoveRepeatedSelfJoinMembership(candidate, trace);

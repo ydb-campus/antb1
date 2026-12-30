@@ -2885,6 +2885,42 @@ TEST(OptimizerTest, ScalarSumWindowChecksEveryProductEndpointAndKeepsAMemoryRetr
   }
 }
 
+TEST(OptimizerTest, ScalarSumWindowAvoidsBufferingNearlyUniqueScanKeys) {
+  constexpr int64_t kRows = 2'000'000;
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("category", arrow::int32()),
+                     arrow::field("x", arrow::int32())});
+  auto events = std::make_shared<testing::FakeTable>(schema, kRows);
+  events->WithParts({kRows})
+      .WithStats(0, 0, {.min = 1, .max = kRows, .rows = kRows})
+      .WithStats(0, 1, {.min = 1, .max = 100, .rows = kRows});
+  Catalog catalog;
+  ASSERT_TRUE(catalog.Register("events", events).ok());
+  ASSERT_TRUE(catalog.Register("labels", std::make_shared<testing::FakeTable>(schema, 100)).ok());
+  const auto check = [&](std::string_view key, std::string_view term, std::string_view source,
+                         std::string_view scale, bool reuse) {
+    const auto sql = std::format(
+        "SELECT {0},SUM({1}) FROM {2} GROUP BY {0} HAVING SUM({1}) > (SELECT SUM({1}){3} FROM {2})",
+        key, term, source, scale);
+    SCOPED_TRACE(sql);
+    const auto bound = BindSql(sql, catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    const auto plan = Optimized(*bound, {.trace = &trace});
+    trace.Finish(true);
+    EXPECT_EQ(Find<WindowNode>(plan.root) != nullptr, reuse) << Explain(plan);
+    EXPECT_EQ(Find<AggregateNode>(plan.root) == nullptr, reuse) << Explain(plan);
+    EXPECT_EQ(sink.Find("window_proof", "insufficient_reduction") == nullptr, reuse);
+  };
+  check("k", "x", "events", "", false);
+  check("k", "x*2", "events WHERE category > 1", "*0.125", false);
+  check("x", "k", "events", "", false);  // No range to establish a reduction.
+  check("category", "x", "events", "", true);
+  check("a.k", "a.x", "events a JOIN labels b ON a.category=b.category", "", true);
+}
+
 TEST(OptimizerTest, ScalarSumWindowRequiresTheSameExactArgumentAndRows) {
   constexpr std::string_view kOtherSide =
       "SELECT a.i,SUM(a.p) FROM dec a JOIN dec b ON a.i=b.b GROUP BY a.i "
