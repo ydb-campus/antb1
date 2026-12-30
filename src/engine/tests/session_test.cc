@@ -4382,6 +4382,81 @@ TEST_F(SessionTest, SkippedRowGroupsDoNotChangeAnswers) {
   }
 }
 
+TEST_F(SessionTest, DerivesScalarSumFromAllGroupsBeforeHaving) {
+  auto session = Session::Make().ValueOrDie();
+  ASSERT_TRUE(session->RegisterParquet("tags", {path_}).ok());
+  arrow::Int64Builder buckets;
+  arrow::Int16Builder factors;
+  arrow::Decimal128Builder rates(arrow::decimal128(6, 2));
+  using Row = std::tuple<std::optional<int64_t>, int16_t, std::optional<int64_t>>;
+  for (const auto& [bucket, factor, rate] :
+       {Row{1, 1, 155}, Row{2, 3, 100}, Row{1, 2, 115},
+        Row{std::numeric_limits<int64_t>::max(), 1, std::nullopt}, Row{std::nullopt, 4, -50},
+        Row{4, 5, 1000}, Row{1, 3, std::nullopt}}) {
+    ASSERT_TRUE((bucket ? buckets.Append(*bucket) : buckets.AppendNull()).ok());
+    ASSERT_TRUE(factors.Append(factor).ok());
+    ASSERT_TRUE((rate ? rates.Append(arrow::Decimal128(*rate)) : rates.AppendNull()).ok());
+  }
+  const auto data = arrow::Table::Make(
+      arrow::schema({arrow::field("bucket", buckets.type()), arrow::field("factor", factors.type()),
+                     arrow::field("rate", rates.type())}),
+      {buckets.Finish().ValueOrDie(), factors.Finish().ValueOrDie(), rates.Finish().ValueOrDie()});
+  const auto path = (dir_ / "readings.parquet").string();
+  const auto stream = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+  ASSERT_TRUE(parquet::arrow::WriteTable(*data, arrow::default_memory_pool(), stream, 2).ok());
+  ASSERT_TRUE(stream->Close().ok());
+  ASSERT_TRUE(session->RegisterParquet("readings", {path}).ok());
+
+  const auto check = [&](std::string_view sql, bool reuse,
+                         const std::vector<std::vector<std::string>>& expected) {
+    const auto plan = session->Explain(sql);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(plan->contains("Window"), reuse) << *plan;
+    const auto first = plan->find("Scan table=readings");
+    ASSERT_NE(first, std::string::npos) << *plan;
+    EXPECT_EQ(first == plan->rfind("Scan table=readings"), reuse) << *plan;
+    const auto result = session->Execute(sql);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(Rows(*result), expected);
+  };
+  // The NULL bucket contributes -2.00 to the total of 4.85. Omitting it before
+  // computing the threshold would wrongly discard the second group.
+  const auto joined = [](int limit) {
+    return std::format(
+        "SELECT a.bucket, SUM(a.rate * a.factor) FROM readings a JOIN tags t "
+        "ON a.factor = t.AdvEngineID WHERE t.AdvEngineID < 5 GROUP BY a.bucket "
+        "HAVING SUM(a.rate * a.factor) > (SELECT SUM(b.rate * b.factor) * 0.5 "
+        "FROM readings b JOIN tags u ON b.factor = u.AdvEngineID WHERE u.AdvEngineID < {}) "
+        "ORDER BY a.bucket",
+        limit);
+  };
+  check(joined(5), true, {{"1", "3.85"}, {"2", "3.00"}});
+  check(joined(6), false, {});  // Only the scalar now includes another 50.00.
+  // The first subtotal exceeds BIGINT. The subtotal for factor 4 stays NULL.
+  check(
+      "SELECT factor, SUM(bucket) FROM readings GROUP BY factor "
+      "HAVING SUM(bucket) < (SELECT SUM(bucket) FROM readings) ORDER BY factor",
+      true, {{"1", "9223372036854775808"}, {"2", "1"}, {"3", "3"}, {"5", "4"}});
+  // An all-NULL total never passes a comparison. No input makes no groups.
+  for (const int factor : {4, 6}) {
+    check(std::format("SELECT factor, SUM(bucket) FROM readings WHERE factor={0} "
+                      "GROUP BY factor HAVING SUM(bucket) = "
+                      "(SELECT SUM(bucket) FROM readings WHERE factor={0})",
+                      factor),
+          true, {});
+  }
+  // Only the sum is replaced. Its multiplier still checks DECIMAL overflow.
+  constexpr auto kOverflow =
+      "SELECT bucket,SUM(rate) FROM readings GROUP BY bucket HAVING SUM(rate) < "
+      "(SELECT SUM(rate) * 10000000000000000000000000000000000.0 FROM readings)";
+  const auto plan = session->Explain(kOverflow);
+  ASSERT_TRUE(plan.ok()) << plan.status();
+  ASSERT_TRUE(plan->contains("Window")) << *plan;
+  const auto result = session->Execute(kOverflow);
+  ASSERT_FALSE(result.ok());
+  EXPECT_TRUE(result.status().message().contains("Overflow")) << result.status();
+}
+
 TEST_F(SessionTest, ReplacesJoinToAverageOfRepeatedGroupsWithPartitionWindow) {
   auto session = Session::Make().ValueOrDie();
   const auto type = arrow::decimal128(9, 0);

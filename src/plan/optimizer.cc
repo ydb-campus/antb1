@@ -1110,10 +1110,7 @@ class ComputeSafety {
         const auto limit = RangeOf(expr.type);
         // Operands fit in int64 at the result scale. The intermediate bounds fit in Int128.
         if (op->op == ArithOp::kMultiply) {
-          const auto products = {left->min * right->min, left->min * right->max,
-                                 left->max * right->min, left->max * right->max};
-          const auto [lo, hi] = std::ranges::minmax(products);
-          return record(lo >= limit.min && hi <= limit.max, "product_bounds");
+          return record(ProductFits(*left, *right, limit), "product_bounds");
         }
         const bool add = op->op == ArithOp::kAdd;
         return record((add ? left->min + right->min : left->min - right->max) >= limit.min &&
@@ -1240,7 +1237,28 @@ class ComputeSafety {
     return bounds && bounds->min >= target.min && bounds->max <= target.max;
   }
 
+  // DECIMAL multiplication uses the unscaled operands. A wide result type
+  // can still have narrow values when both source ranges are known exactly.
+  bool NarrowProduct(const Expr& expr, const LogicalNodePtr& input) {
+    const auto* op = std::get_if<ArithExpr>(&expr.node);
+    if (op == nullptr || op->op != ArithOp::kMultiply || expr.type != LogicalType::kDecimal ||
+        expr.type.scale() != op->left->type.scale() + op->right->type.scale()) {
+      return false;
+    }
+    const auto left = OperandBounds(*op->left, input, op->left->type);
+    const auto right = OperandBounds(*op->right, input, op->right->type);
+    return left && right && ProductFits(*left, *right, RangeOf(LogicalType::kBigInt));
+  }
+
  private:
+  // OperandBounds only returns narrow endpoints. Every product fits in Int128.
+  static bool ProductFits(IntegerRange left, IntegerRange right, IntegerRange limit) {
+    const auto products = {left.min * right.min, left.min * right.max, left.max * right.min,
+                           left.max * right.max};
+    const auto [lo, hi] = std::ranges::minmax(products);
+    return lo >= limit.min && hi <= limit.max;
+  }
+
   static bool NarrowExact(LogicalType type) {
     return (IsInteger(type) && type != LogicalType::kHugeInt) ||
            (type == LogicalType::kDecimal && type.width() <= LogicalType::kMaxNarrowDecimalWidth);
@@ -2925,8 +2943,9 @@ bool SameWindowTables(const LogicalNodePtr& source, const LogicalNodePtr& peer) 
   return std::ranges::equal(InputsOf(*source), InputsOf(*peer), SameWindowTables);
 }
 
-std::vector<BoundColumn> WindowPeerColumns(const SharedSubPlan& group, const LogicalNodePtr& source,
-                                           const LogicalNodePtr& peer, const ProjectNode& detail) {
+// Map each peer output to the same origin and input path in the retained subtree.
+std::vector<std::size_t> WindowPeerSlots(const SharedSubPlan& group, const LogicalNodePtr& source,
+                                         const LogicalNodePtr& peer) {
   const auto from = std::ranges::find(group.members, source);
   const auto to = std::ranges::find(group.members, peer);
   if (from == group.members.end() || to == group.members.end() || group.combined_producer ||
@@ -2936,15 +2955,13 @@ std::vector<BoundColumn> WindowPeerColumns(const SharedSubPlan& group, const Log
   }
   const auto& source_columns = group.columns[Narrow<std::size_t>(from - group.members.begin())];
   const auto& peer_columns = group.columns[Narrow<std::size_t>(to - group.members.begin())];
-  std::vector<BoundColumn> result;
+  std::vector<std::size_t> result;
   for (const int column : peer_columns) {
     const auto found = std::ranges::find(source_columns, column);
     if (found == source_columns.end()) {
       return {};
     }
-    const auto slot = Narrow<std::size_t>(found - source_columns.begin());
-    result.push_back(detail.columns[slot]);
-    result.back().id = detail.ids[slot];
+    result.push_back(Narrow<std::size_t>(found - source_columns.begin()));
   }
   return result;
 }
@@ -2997,7 +3014,10 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& jo
   }
   std::vector<BoundColumn> peer_columns;
   for (const auto& match : *shared) {
-    peer_columns = WindowPeerColumns(match, group->input, peer_node, *detail);
+    for (const auto slot : WindowPeerSlots(match, group->input, peer_node)) {
+      peer_columns.push_back(detail->columns[slot]);
+      peer_columns.back().id = detail->ids[slot];
+    }
     if (!peer_columns.empty()) {
       break;
     }
@@ -3062,12 +3082,173 @@ LogicalNodePtr TryAggregateWindow(const LogicalNodePtr& node, const JoinNode& jo
   return Make(std::move(output));
 }
 
+// The scalar branch still has to evaluate on an empty input, when the window
+// has no rows. A literal product propagates the NULL sum without other work.
+bool ScaledSum(const ComputeNode& compute, ColumnId total) {
+  if (compute.exprs.size() != 1 || compute.ids.size() != 1) {
+    return false;
+  }
+  const auto* op = std::get_if<ArithExpr>(&compute.exprs.front()->node);
+  const auto product = [&](const ExprPtr& value, const ExprPtr& scale) {
+    const auto* column = std::get_if<ColumnExpr>(&value->node);
+    return column != nullptr && column->id == total &&
+           std::holds_alternative<ConstantExpr>(scale->node);
+  };
+  return op != nullptr && op->op == ArithOp::kMultiply &&
+         (product(op->left, op->right) || product(op->right, op->left));
+}
+
+bool SameSummand(const LogicalNodePtr& grouped, ColumnId subtotal_arg, const LogicalNodePtr& scalar,
+                 ColumnId total_arg, const std::vector<SharedSubPlan>& shared) {
+  const auto source = OutputIds(*grouped);
+  const auto peer = OutputIds(*scalar);
+  const auto arg = std::ranges::find(peer, total_arg);
+  if (arg == peer.end()) {
+    return false;
+  }
+  const auto slot = Narrow<std::size_t>(arg - peer.begin());
+  return std::ranges::any_of(shared, [&](const auto& match) {
+    const auto slots = WindowPeerSlots(match, grouped, scalar);
+    return slot < slots.size() && source[slots[slot]] == subtotal_arg;
+  });
+}
+
+// A second parallel scan can be cheaper than buffering and summing every
+// subtotal. On a simple integer scan the crossover was about eight rows per
+// group. Allow small windows outright and keep the savings of avoiding a join.
+bool PreferSeparateScalarSum(const LogicalNode& source, const LogicalNode& grouped, int64_t rows,
+                             RowEstimates& estimates) {
+  constexpr int64_t kSmallWindowGroups = 4096;
+  constexpr int64_t kRowsPerGroup = 8;
+  const auto* input = &source;
+  while (const auto* filter = std::get_if<FilterNode>(input)) {
+    input = filter->input.get();
+  }
+  if (!std::holds_alternative<ScanNode>(*input) || rows <= kSmallWindowGroups) {
+    return false;
+  }
+  // Both counts refer to the unfiltered scan. Missing key ranges give no
+  // evidence that grouping reduces the number of rows.
+  const auto groups = estimates.Rows(grouped).value_or(rows);
+  return groups > std::max(kSmallWindowGroups, rows / kRowsPerGroup);
+}
+
+// Each input row belongs to exactly one group, including the NULL key. With
+// at most INT64_MAX narrow terms, even the sum of absolute values fits both
+// HUGEINT and DECIMAL(38, s). The window ignores NULL subtotals just as the
+// scalar ignores NULL terms. Apply HAVING only after it has seen every group.
+LogicalNodePtr TryScalarSumWindow(const LogicalNodePtr& node, const JoinNode& join,
+                                  const LogicalNodePtr& root,
+                                  std::optional<std::vector<SharedSubPlan>>& shared,
+                                  RowEstimates& estimates) {
+  auto* trace = estimates.trace();
+  const auto reject = [&](std::string_view reason) {
+    TraceRewrite(trace, node, "window_proof", TraceOutcome::kRejected, reason);
+    return node;
+  };
+  const auto* group = std::get_if<GroupAggregateNode>(join.left.get());
+  const auto* project = DirectProject(join.right);
+  const auto& value = project != nullptr ? project->input : join.right;
+  const auto* scale = std::get_if<ComputeNode>(value.get());
+  const auto* scalar = std::get_if<AggregateNode>((scale != nullptr ? scale->input : value).get());
+  if (group == nullptr || group->aggregates.size() != 1 || scalar == nullptr ||
+      scalar->aggregates.size() != 1 || join.build != BuildSide::kRight || !join.keys.empty() ||
+      !join.residual.empty()) {
+    return reject("scalar_shape");
+  }
+  const auto& subtotal = group->aggregates.front();
+  const auto& total = scalar->aggregates.front();
+  if (subtotal.kind != AggKind::kSum || total.kind != AggKind::kSum || !subtotal.arg ||
+      !total.arg || subtotal.arg->type != total.arg->type || subtotal.type != total.type ||
+      (!IsInteger(subtotal.arg->type) && subtotal.arg->type != LogicalType::kDecimal)) {
+    return reject("inexact_argument");
+  }
+  // Compute appends a value. Only a projection can hide the original total.
+  if ((scale != nullptr && (project == nullptr || !ScaledSum(*scale, total.id))) ||
+      (project != nullptr &&
+       (project->columns.size() != 1 ||
+        project->columns.front().id != (scale != nullptr ? scale->ids.front() : total.id)))) {
+    return reject("scalar_expression");
+  }
+  // The summand may be computed (including checked arithmetic). The same
+  // expression still runs on all matching input rows in the retained branch.
+  const auto* compute = std::get_if<ComputeNode>(group->input.get());
+  if (compute != nullptr &&
+      (compute->ids.size() != 1 || compute->ids.front() != subtotal.arg->id)) {
+    return reject("summand_shape");
+  }
+  const auto& source = *(compute != nullptr ? compute->input : group->input);
+  const auto rows = WindowSourceRowBound(source);
+  if (!rows) {
+    return reject("unknown_row_bound");
+  }
+  if (PreferSeparateScalarSum(source, *join.left, *rows, estimates)) {
+    return reject("insufficient_reduction");
+  }
+  if (!shared) {
+    shared = SharedSubPlans({.root = root, .output = {}}, trace);
+  }
+  if (!SameSummand(group->input, subtotal.arg->id, scalar->input, total.arg->id, *shared)) {
+    return reject("source_mismatch");
+  }
+  if (CanFailOnGroup(subtotal)) {
+    ComputeSafety safety;
+    safety.trace = trace;
+    if (compute == nullptr || !safety.NarrowProduct(*compute->exprs.front(), compute->input)) {
+      return reject("wide_summand");
+    }
+  }
+  const auto result = project != nullptr ? project->ids.front() : total.id;
+  const BoundColumn sum{.id = subtotal.id, .name = "sum", .type = subtotal.type};
+  auto window = Make(WindowNode{.input = join.left,
+                                .calls = {{.aggregate = AggKind::kSum,
+                                           .arguments = {sum},
+                                           .frame = WindowCall::Frame::kWholePartition,
+                                           .type = total.type,
+                                           .name = "sum",
+                                           .id = scale != nullptr ? total.id : result,
+                                           .span = total.span}},
+                                .span = join.span});
+  if (scale == nullptr) {
+    return window;
+  }
+  // Keep the original result scale and checked multiplication. Hide the
+  // intermediate total so the replacement has exactly the join's output ids.
+  ProjectNode output{.input = WithInputs(*value, {window}),
+                     .columns = group->keys,
+                     .ids = OutputIds(*node),
+                     .span = join.span};
+  for (std::size_t i = 0; i < output.columns.size(); ++i) {
+    output.columns[i].id = group->key_ids[i];
+  }
+  output.columns.push_back(sum);
+  output.columns.push_back({.id = scale->ids.front(), .type = scale->exprs.front()->type});
+  return Make(std::move(output));
+}
+
 // Match against the original tree. A successful match replaces the entire subtree.
-LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root, PlannerTrace* trace) {
+LogicalNodePtr RewriteAggregateWindow(const LogicalNodePtr& root, RowEstimates& estimates) {
+  auto* trace = estimates.trace();
   ColumnId last_id = kNoColumnId;
   std::optional<std::vector<SharedSubPlan>> shared;
   const auto rewrite = [&](this const auto& self, const LogicalNodePtr& node,
                            GroupFilterContext context) -> LogicalNodePtr {
+    // The comparison still reads every group. Check the context outside
+    // this filter and join together, including any early stop above them.
+    if (const auto* filter = std::get_if<FilterNode>(node.get());
+        filter != nullptr && filter->predicates.size() == 1 &&
+        filter->predicates.front().kind == Predicate::Kind::kCompareColumns) {
+      if (const auto* scalar = std::get_if<JoinNode>(filter->input.get());
+          scalar != nullptr && scalar->kind == JoinKind::kOneRow &&
+          context.ForInput(*filter->input).CanMove()) {
+        auto candidate = TryScalarSumWindow(filter->input, *scalar, root, shared, estimates);
+        if (candidate != filter->input) {
+          TraceRewrite(trace, filter->input, "aggregate_window", TraceOutcome::kApplied,
+                       "scalar_sum");
+          return WithInputs(*node, {candidate});
+        }
+      }
+    }
     if (const auto* join = std::get_if<JoinNode>(node.get());
         context.CanMove() && join != nullptr && join->kind == JoinKind::kInner &&
         join->keys.size() == 1) {
@@ -4563,7 +4744,7 @@ arrow::Result<LogicalPlan> OptimizeBoundPlan(const LogicalPlan& plan, const Bind
     ARROW_RETURN_NOT_OK(skip(22, candidate, deferred ? "already_deferred" : "no_group_filter"));
   }
   begin(23, candidate);
-  candidate = RewriteAggregateWindow(candidate, trace);
+  candidate = RewriteAggregateWindow(candidate, join_estimates);
   ARROW_RETURN_NOT_OK(end(candidate));
   begin(24, candidate);
   candidate = RemoveRepeatedSelfJoinMembership(candidate, trace);
