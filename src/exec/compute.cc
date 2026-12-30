@@ -731,17 +731,20 @@ int64_t StoreAdjustedProducts(const DecimalProgram::Step& adjust,
   return rows;
 }
 
+enum class ProgramOutput : std::uint8_t { kDecimal64, kDecimal128, kQuotient };
+
 // Writes a prefix using prebound, physically narrow operands. The original
 // program starts at the returned row: zero for an unsupported shape, the first
 // row whose checked step needs the generic path, or rows when everything fits.
-// No partial row is stored, and neither buffers nor error messages are rebuilt
-// on fallback. Re-evaluating the current row from its first step preserves the
-// generic path's error ordering, including a file's out-of-precision decimals.
-template <bool NarrowOutput>
+// No partial row is stored. DECIMAL output can resume at that row, while
+// a quotient retries the batch through the original DECIMAL evaluation.
+// Both preserve the error order, including a file's out-of-precision decimals.
+template <ProgramOutput Output>
 int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
-                                 const std::uint8_t* valid, std::uint8_t*& out,
-                                 int64_t& null_count) {
-  constexpr int64_t kWidth = NarrowOutput ? 8 : 16;
+                                 const std::uint8_t* valid, std::uint8_t*& out, int64_t& null_count,
+                                 double divisor) {
+  constexpr bool kNarrow = Output != ProgramOutput::kDecimal128;
+  constexpr int64_t kWidth = kNarrow ? 8 : 16;
   struct Inputs {
     NarrowProgramInput left;
     NarrowProgramInput right;
@@ -753,8 +756,7 @@ int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
                    (steps[0].op == plan::ArithOp::kAdd || steps[0].op == plan::ArithOp::kSubtract);
   // Even two Decimal64 columns may need a 19-digit result. With matching scales
   // we can widen just the arithmetic, keeping both inputs in place.
-  const bool widen_sum =
-      !NarrowOutput && sum && steps[0].left_factor == 1 && steps[0].right_factor == 1;
+  const bool widen_sum = !kNarrow && sum && steps[0].left_factor == 1 && steps[0].right_factor == 1;
   for (std::size_t s = 0; s < steps.size(); ++s) {
     const DecimalProgram::Step& step = steps[s];
     if ((!step.narrow && !widen_sum) ||
@@ -763,11 +765,11 @@ int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
       return 0;
     }
   }
-  if (sum) {
-    return StoreDecimalSums<NarrowOutput>(steps[0], inputs[0].left, inputs[0].right, rows, valid,
-                                          out, null_count);
+  if (sum && Output != ProgramOutput::kQuotient) {
+    return StoreDecimalSums<kNarrow>(steps[0], inputs[0].left, inputs[0].right, rows, valid, out,
+                                     null_count);
   }
-  if constexpr (NarrowOutput) {
+  if constexpr (Output == ProgramOutput::kDecimal64) {
     using Kind = DecimalProgram::Source::Kind;
     if (valid == nullptr && steps.size() == 2 && steps[1].op == plan::ArithOp::kMultiply &&
         (steps[0].op == plan::ArithOp::kAdd || steps[0].op == plan::ArithOp::kSubtract) &&
@@ -782,9 +784,16 @@ int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
       }
     }
   }
+  const auto numerator = steps.back().type;
+  // Up to 15 digits every checked unscaled result and its power of ten are
+  // exactly representable. Wider values need DuckDB's decimal rounding rules.
+  const bool exact = numerator.width() <= std::numeric_limits<double>::digits10;
+  const double scale = Output == ProgramOutput::kQuotient && exact
+                           ? static_cast<double>(PowerOfTen(numerator.scale()))
+                           : 1.0;
   for (int64_t row = 0; row < rows; ++row, out += kWidth) {
     if (valid != nullptr && !arrow::bit_util::GetBit(valid, Narrow<std::uint64_t>(row))) {
-      StoreUnscaled<NarrowOutput>(out, 0);
+      StoreUnscaled<kNarrow>(out, 0);
       ++null_count;
       continue;
     }
@@ -797,7 +806,17 @@ int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
         return row;
       }
     }
-    StoreUnscaled<NarrowOutput>(out, slots[steps.size() - 1]);
+    const auto unscaled = slots[steps.size() - 1];
+    if constexpr (Output == ProgramOutput::kQuotient) {
+      // Round the DECIMAL cast first. Combining the divisors changes results.
+      const double value =
+          exact ? static_cast<double>(unscaled) / scale
+                : DuckDbDecimalToDouble(unscaled, numerator.width(), numerator.scale());
+      const double quotient = value / divisor;
+      std::memcpy(out, &quotient, sizeof(quotient));
+    } else {
+      StoreUnscaled<kNarrow>(out, unscaled);
+    }
   }
   return rows;
 }
@@ -825,26 +844,27 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> ProgramValidity(const DecimalProgr
   return bitmap;
 }
 
-template <bool NarrowOutput>
+template <ProgramOutput Output>
 arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t rows,
                                        const std::shared_ptr<arrow::DataType>& type,
-                                       arrow::MemoryPool* pool);
+                                       arrow::MemoryPool* pool, double divisor = 1.0);
 
 arrow::Result<ArrayPtr> RunDecimalProgram(const DecimalProgram& program, int64_t rows,
                                           plan::LogicalType result, arrow::MemoryPool* pool) {
   // One test per call, not per row: the width is a property of the result type.
   std::shared_ptr<arrow::DataType> type = plan::ToArrow(result);
   if (type->id() == arrow::Type::DECIMAL64) {
-    return RunProgramInto<true>(program, rows, type, pool);
+    return RunProgramInto<ProgramOutput::kDecimal64>(program, rows, type, pool);
   }
-  return RunProgramInto<false>(program, rows, type, pool);
+  return RunProgramInto<ProgramOutput::kDecimal128>(program, rows, type, pool);
 }
 
-template <bool NarrowOutput>
+template <ProgramOutput Output>
 arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t rows,
                                        const std::shared_ptr<arrow::DataType>& type,
-                                       arrow::MemoryPool* pool) {
-  constexpr int64_t kWidth = NarrowOutput ? 8 : 16;
+                                       arrow::MemoryPool* pool, double divisor) {
+  constexpr bool kNarrow = Output != ProgramOutput::kDecimal128;
+  constexpr int64_t kWidth = kNarrow ? 8 : 16;
   if (rows < 0 || rows > std::numeric_limits<int64_t>::max() / kWidth) {
     return arrow::Status::CapacityError("DECIMAL program output size overflow");
   }
@@ -855,7 +875,14 @@ arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t ro
   int64_t null_count = 0;
   std::uint8_t* out = values->mutable_data();
   const int64_t first_row =
-      StoreNarrowProgramPrefix<NarrowOutput>(program, rows, valid, out, null_count);
+      StoreNarrowProgramPrefix<Output>(program, rows, valid, out, null_count, divisor);
+  if constexpr (Output == ProgramOutput::kQuotient) {
+    // The full program below stores DECIMALs. If a checked step failed, discard
+    // the partial DOUBLE output and let the ordinary path diagnose the first error.
+    if (first_row != rows) {
+      return nullptr;
+    }
+  }
   std::array<Int128, kMaxProgramSteps> slots{};
   const std::span<const DecimalProgram::Step> steps(program.steps);
   const std::size_t last = steps.size() - 1;  // Compile returns a step, so there is one
@@ -871,7 +898,7 @@ arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t ro
   };
   for (int64_t row = first_row; row < rows; ++row, out += kWidth) {
     if (valid != nullptr && !arrow::bit_util::GetBit(valid, static_cast<std::uint64_t>(row))) {
-      StoreUnscaled<NarrowOutput>(out, 0);
+      StoreUnscaled<kNarrow>(out, 0);
       ++null_count;
       continue;
     }
@@ -941,11 +968,11 @@ arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t ro
         arrow::bit_util::SetBitsTo(bitmap->mutable_data(), 0, rows, true);
       }
       arrow::bit_util::ClearBit(bitmap->mutable_data(), row);
-      StoreUnscaled<NarrowOutput>(out, 0);
+      StoreUnscaled<kNarrow>(out, 0);
       ++null_count;
       continue;
     }
-    StoreUnscaled<NarrowOutput>(out, slots[last]);
+    StoreUnscaled<kNarrow>(out, slots[last]);
   }
   return arrow::MakeArray(arrow::ArrayData::Make(type, rows, {bitmap, values}, null_count));
 }
@@ -2016,6 +2043,28 @@ struct Evaluator {
     return Source{.kind = Source::Kind::kStep, .at = program.steps.size() - 1};
   }
 
+  bool CompileProgram(const plan::Expr& expr, DecimalProgram& program) const {
+    const auto root = Compile(expr, program);
+    return root && root->kind == DecimalProgram::Source::Kind::kStep && !program.columns.empty();
+  }
+
+  // A null result leaves the DECIMAL cast and scalar division to the usual kernels.
+  arrow::Result<ArrayPtr> TryDecimalQuotient(const plan::Expr& numerator,
+                                             const arrow::DoubleScalar& divisor) const {
+    if (!divisor.is_valid || !std::isfinite(divisor.value) || divisor.value == 0 ||
+        numerator.type.width() > kMaxNarrowDigits ||
+        !std::holds_alternative<plan::ArithExpr>(numerator.node) || Reused(numerator) != nullptr) {
+      return nullptr;
+    }
+    DecimalProgram program;
+    if (!CompileProgram(numerator, program) ||
+        std::ranges::any_of(program.columns, [](const auto& c) { return c.narrow == nullptr; })) {
+      return nullptr;
+    }
+    return RunProgramInto<ProgramOutput::kQuotient>(program, row_count, arrow::float64(), pool,
+                                                    divisor.value);
+  }
+
   arrow::Result<ArrayPtr> Evaluate(const plan::ArithExpr& arith, const plan::Expr& e) const {
     if (e.type == plan::LogicalType::kDate) {
       return DateArith(arith);
@@ -2025,9 +2074,7 @@ struct Evaluator {
       // of DECIMAL arithmetic from writing an array per operation and reading it back for the one
       // above (ADR 0026's C10).
       DecimalProgram program;
-      if (const std::optional<DecimalProgram::Source> root = Compile(e, program);
-          root.has_value() && root->kind == DecimalProgram::Source::Kind::kStep &&
-          !program.columns.empty()) {
+      if (CompileProgram(e, program)) {
         return RunDecimalProgram(program, row_count, e.type, pool);
       }
       // Each operand in its own type (DECIMAL(38,0) and HUGEINT share an Arrow type); for +, - and
@@ -2075,6 +2122,15 @@ struct Evaluator {
                             ScalarOperand(*arith.right, type));
       if (left_value.has_value() != right_value.has_value()) {
         const plan::Expr& column = left_value.has_value() ? *arith.right : *arith.left;
+        if (arith.op == plan::ArithOp::kDivide && e.type == plan::LogicalType::kDouble &&
+            right_value && column.type == plan::LogicalType::kDecimal) {
+          ARROW_ASSIGN_OR_RAISE(
+              auto quotient,
+              TryDecimalQuotient(column, right_value->scalar_as<arrow::DoubleScalar>()));
+          if (quotient != nullptr) {
+            return quotient;
+          }
+        }
         ARROW_ASSIGN_OR_RAISE(ArrayPtr values, (*this)(column));
         ARROW_ASSIGN_OR_RAISE(values, CastTo(values, type, ctx));
         const arrow::Datum other{values};
