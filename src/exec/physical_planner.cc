@@ -2896,6 +2896,13 @@ bool RetainsGroupInput(const JoinBuildSpec& spec, const arrow::Schema& input,
   if (!std::cmp_equal(columns.size(), input.num_fields())) {
     return false;
   }
+  // The parent gathers all retained fields in probe order, including fields
+  // the group never reads. A new batch can overflow a binary array's offsets.
+  for (int field = 0; field < spec.schema()->num_fields(); ++field) {
+    if (spec.retains(field) && !arrow::is_fixed_width(spec.schema()->field(field)->type()->id())) {
+      return false;
+    }
+  }
   for (int i = 0; i < input.num_fields(); ++i) {
     const int field = columns[Narrow<std::size_t>(i)];
     if (field < 0 || field >= spec.schema()->num_fields() || !spec.retains(field) ||
@@ -3854,8 +3861,16 @@ struct Builder {
         }
       }
     }
+    // Project broadcasts each literal over the whole join batch. Keep the
+    // original batch boundaries when that can overflow binary offsets.
+    auto next = consumer;
+    if (!next.scalar.empty() && std::ranges::any_of(node.constants, [](const auto& value) {
+          return value && value->type == plan::LogicalType::kVarchar;
+        })) {
+      next.scalar = {};
+    }
     ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, part, Input(), nullptr, nullptr, builds,
-                                            carried, false, consumer));
+                                            carried, false, next));
     std::vector<int> columns;
     std::vector<std::shared_ptr<arrow::Scalar>> constants;
     columns.reserve(node.columns.size());

@@ -2305,8 +2305,10 @@ with none of them beside it is a filter the run declined.
     retained complete groups on the same integer key. The lookup keys must be unique at run time
     and the build must retain all the required columns. Grouping must safely skip unmatched groups,
     and an order-independent scalar aggregate must consume the join, optionally through projections
-    and filters. The engine keeps the parallel scan for builds over
-    1,048,576 rows, under memory pressure or on a memory retry.
+    and filters. A larger batch can exceed the size limit of a VARCHAR array, so reuse requires
+    fixed-width retained columns, group results and intermediate expressions. A projection that
+    repeats a VARCHAR literal also keeps the original scan. The engine keeps the parallel scan
+    for builds over 1,048,576 rows, under memory pressure or on a memory retry.
   - `raw_parts` counts accepted GROUP BY parts that sent rows directly to the final partitions. `raw_rows`
     counts those rows and `local_rows` counts rows grouped within the part. For an exact SUM with two integer
     or date keys, the `group_tasks` choice `route_pairs` means the sample found little reduction within or

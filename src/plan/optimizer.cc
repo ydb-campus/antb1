@@ -3307,7 +3307,8 @@ ReorderProof CheckJoinExpression(const ExprPtr& expr, const LogicalNodePtr& inpu
   }
   ComputeSafety safety;
   safety.use = ComputeSafety::Use::kScalarKey;
-  safety.join_expression = site;
+  safety.regroups_batches = site == JoinExpression::kRegroupedCompute;
+  safety.join_expression = safety.regroups_batches ? JoinExpression::kCompute : site;
   safety.estimates = estimates;
   safety.trace = trace;
   if (!SafeScalarOperand(*expr, input, /*check_comparisons=*/true, safety)) {

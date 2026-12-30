@@ -1653,17 +1653,22 @@ const GroupAggregateNode* GroupedBuildProbe(LogicalNodePtr probe, const BoundCol
     } else if (const auto* compute = std::get_if<ComputeNode>(probe.get())) {
       if (std::ranges::contains(compute->ids, id) ||
           !std::ranges::all_of(compute->exprs, [&](const ExprPtr& expr) {
-            return expr && CheckJoinExpression(expr, compute->input, JoinExpression::kCompute,
-                                               nullptr) == ReorderProof::kTotal;
+            return expr &&
+                   CheckJoinExpression(expr, compute->input, JoinExpression::kRegroupedCompute,
+                                       nullptr) == ReorderProof::kTotal;
           })) {
         return nullptr;
       }
       probe = compute->input;
     } else {
       const auto* group = std::get_if<GroupAggregateNode>(probe.get());
+      // Output batches are bounded by key bytes. A string extremum can exceed
+      // Arrow's binary offset limit when groups from different partitions meet.
       if (group == nullptr || group->keys.size() != 1 || group->key_ids.size() != 1 ||
           group->key_ids.front() != id || group->keys.front().type != key.type ||
-          !std::ranges::all_of(group->aggregates, CanReadSharedJoin)) {
+          !std::ranges::all_of(group->aggregates, [](const auto& call) {
+            return FixedBytes(call.type) > 0 && CanReadSharedJoin(call);
+          })) {
         return nullptr;
       }
       return group;

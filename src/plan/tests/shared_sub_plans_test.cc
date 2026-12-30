@@ -1886,6 +1886,44 @@ TEST_F(GroupedBuildTest, MapsTheGroupedScanByFieldAndUsesEitherRetainedKey) {
   EXPECT_FALSE(Columns());
 }
 
+TEST_F(GroupedBuildTest, RejectsStringExtremaAcrossRebatchedGroups) {
+  const auto strings = std::make_shared<testing::FakeTable>(
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("s", arrow::binary())}), 12);
+  lookup_.left =
+      Node(ScanNode{.table = strings, .fields = {0, 1}, .ids = {ColumnId{1}, ColumnId{2}}});
+  group_.input =
+      Node(ScanNode{.table = strings, .fields = {1, 0}, .ids = {ColumnId{5}, ColumnId{6}}});
+  for (const auto kind : {AggKind::kMin, AggKind::kMax}) {
+    group_.aggregates.front() = {
+        .kind = kind,
+        .arg = BoundColumn{.id = ColumnId{5}, .type = LogicalType::kVarchar},
+        .type = LogicalType::kVarchar,
+        .id = ColumnId{8}};
+    EXPECT_FALSE(Columns()) << ToString(kind);
+  }
+}
+
+TEST_F(GroupedBuildTest, RejectsComputedStringsEvenInsideFixedWidthResults) {
+  // Both CASE and strlen(CASE ...) materialize a string array for the new batch.
+  const auto key = std::make_shared<Expr>(Expr{.node = ColumnExpr{.id = ColumnId{7}}});
+  const auto positive = std::make_shared<Expr>(
+      Expr{.node = PredicateExpr{.predicate = {.column = BoundColumn{},
+                                               .op = CompareOp::kGt,
+                                               .constant = {.value = Int128{0}}},
+                                 .operands = {key}},
+           .type = LogicalType::kBoolean});
+  const Constant label{.type = LogicalType::kVarchar, .value = std::string("positive")};
+  const auto text =
+      std::make_shared<Expr>(Expr{.node = ConstantExpr{.value = label}, .type = label.type});
+  const auto conditional = std::make_shared<Expr>(
+      Expr{.node = CaseExpr{.whens = {positive}, .thens = {text}}, .type = label.type});
+  ComputeNode compute{.input = Node(group_), .exprs = {conditional}, .ids = {ColumnId{9}}};
+  EXPECT_FALSE(Columns(Node(compute)));
+  compute.exprs.front() = std::make_shared<Expr>(
+      Expr{.node = FunctionExpr{.function = Function::kStrlen, .args = {conditional}}});
+  EXPECT_FALSE(Columns(Node(compute)));
+}
+
 TEST_F(GroupedBuildTest, FollowsAliasesAcrossOnlyTotalComputations) {
   const auto value = std::make_shared<Expr>(
       Expr{.node = ColumnExpr{.index = 1, .id = ColumnId{8}}, .type = LogicalType::kDouble});
