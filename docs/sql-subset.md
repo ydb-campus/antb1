@@ -451,6 +451,13 @@ top-level `OR` without parentheses, so it reads back as it was parsed. Aggregate
 A window aggregate may consume an ordinary aggregate (`SUM(SUM(a)) OVER ()`). The inner aggregate belongs to
 the query block; the outer window does not itself make the block aggregate.
 
+For a `HAVING` comparison against a scalar `SUM` over the same filtered input, the planner can derive
+the total from the grouped sums with a whole-partition window. All groups contribute before the
+comparison, including the NULL key. A literal multiplier on the scalar sum applies to the total.
+This requires matching arguments and a bound that proves exact accumulation. Wide DECIMAL products
+qualify when exact input ranges prove that each unscaled product fits in BIGINT. DOUBLE sums and
+unproven cases keep the independent aggregate. A memory retry can also use the original plan.
+
 ### Window syntax, binding and execution (W1–W4)
 
 Parsing, internal binding and executable support are separate contracts:

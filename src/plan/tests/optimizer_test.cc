@@ -2833,6 +2833,80 @@ TEST(OptimizerTest, AggregateWindowKeepsJoinsWithoutASafeWindowEquivalent) {
   }
 }
 
+TEST(OptimizerTest, ScalarSumWindowChecksEveryProductEndpointAndKeepsAMemoryRetry) {
+  const auto schema =
+      arrow::schema({arrow::field("region", arrow::int32()), arrow::field("units", arrow::int64()),
+                     arrow::field("rate", arrow::decimal128(12, 2))});
+  // The declared product is wide. In the last part even two negative
+  // endpoints can produce a positive value one past INT64_MAX.
+  constexpr int64_t kHalf = (std::numeric_limits<int64_t>::max() / 2) + 1;
+  for (const auto& [last, fits] : std::vector<std::pair<std::optional<PartStats>, bool>>{
+           {PartStats{.min = -kHalf + 1, .max = kHalf, .rows = 2}, true},
+           {PartStats{.null_count = 2, .rows = 2}, true},
+           {PartStats{.min = -kHalf, .max = 0, .rows = 2}, false},
+           {std::nullopt, false}}) {
+    auto table = std::make_shared<testing::FakeTable>(schema, 4);
+    table->WithParts({2, 2})
+        .WithStats(0, 1, {.min = -4, .max = 5, .rows = 2})
+        .WithStats(0, 2, {.min = -2, .max = 1, .rows = 2})
+        .WithStats(1, 2, {.min = -1, .max = 1, .rows = 2});
+    if (last) {
+      table->WithStats(1, 1, *last);
+    }
+    Catalog catalog;
+    ASSERT_TRUE(catalog.Register("sales", table).ok());
+    const auto bound = BindSql(
+        "SELECT region, SUM(rate*units) FROM sales GROUP BY region "
+        "HAVING SUM(rate*units) < (SELECT 0.75*SUM(rate*units) FROM sales)",
+        catalog);
+    ASSERT_TRUE(bound.ok()) << bound.status();
+    testing::TraceRecorder sink;
+    PlannerTrace trace(sink);
+    trace.Start();
+    LogicalPlan fallback;
+    BindOptions options;
+    options.trace = &trace;
+    options.memory_limit = 1'000'000;
+    const auto plan = Optimize(*bound, options, &fallback);
+    trace.Finish(true);
+    ASSERT_TRUE(plan.ok()) << plan.status();
+    EXPECT_EQ(Find<JoinNode>(plan->root) == nullptr, fits) << Explain(*plan);
+    EXPECT_EQ(Find<WindowNode>(plan->root) != nullptr, fits) << Explain(*plan);
+    if (fits) {
+      EXPECT_NE(sink.Find("aggregate_window", "scalar_sum"), nullptr);
+      ASSERT_NE(fallback.root, nullptr);
+      EXPECT_NE(Find<AggregateNode>(fallback.root), nullptr);
+      EXPECT_EQ(Find<WindowNode>(fallback.root), nullptr);
+      EXPECT_EQ(OutputIds(*plan->root), OutputIds(*fallback.root));
+      EXPECT_EQ(Explain(Optimized(*plan)), Explain(*plan));
+    } else {
+      EXPECT_NE(sink.Find("window_proof", "wide_summand"), nullptr);
+    }
+  }
+}
+
+TEST(OptimizerTest, ScalarSumWindowRequiresTheSameExactArgumentAndRows) {
+  constexpr std::string_view kOtherSide =
+      "SELECT a.i,SUM(a.p) FROM dec a JOIN dec b ON a.i=b.b GROUP BY a.i "
+      "HAVING SUM(a.p) > (SELECT SUM(y.p) FROM dec x JOIN dec y ON x.i=y.b)";
+  constexpr auto kCases = std::to_array<std::string_view>(
+      {"SELECT i,SUM(p) FROM dec GROUP BY i HAVING SUM(p) > (SELECT SUM(q) FROM dec)",
+       "SELECT i,SUM(p) FROM dec GROUP BY i HAVING SUM(p) > (SELECT SUM(p) FROM dec WHERE i>2)",
+       "SELECT i,SUM(f) FROM dec GROUP BY i HAVING SUM(f) > (SELECT SUM(f) FROM dec)",
+       "SELECT i,SUM(z) FROM dec GROUP BY i HAVING SUM(z) > (SELECT SUM(z) FROM dec)",
+       "SELECT i,SUM(p) FROM dec GROUP BY i HAVING SUM(p) > (SELECT MAX(p) FROM dec)",
+       "SELECT i,SUM(p) FROM dec GROUP BY i HAVING SUM(p) > (SELECT ABS(SUM(p)) FROM dec)",
+       "SELECT i,SUM(p) FROM dec GROUP BY i HAVING SUM(p) > (SELECT SUM(p) FROM dec) LIMIT 1",
+       "SELECT i16,SUM(i32) FROM u GROUP BY i16 HAVING SUM(i32) > (SELECT SUM(i32) FROM u)",
+       kOtherSide});
+  for (const auto sql : kCases) {
+    SCOPED_TRACE(sql);
+    const auto plan = Optimized(sql);
+    EXPECT_EQ(Find<WindowNode>(plan.root), nullptr) << Explain(plan);
+    EXPECT_NE(Find<AggregateNode>(plan.root), nullptr) << Explain(plan);
+  }
+}
+
 TEST(OptimizerTest, FiltersCompletedScalarSumAndCountBeforeProbingTheJoin) {
   auto catalog = MakeCatalog();
   auto events = std::make_shared<testing::FakeTable>(
