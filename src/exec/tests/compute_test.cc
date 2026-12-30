@@ -611,21 +611,34 @@ TEST_F(ComputeTest, DecimalProgramsRoundBeforeScalarDivision) {
 
 TEST_F(ComputeTest, DecimalProgramScalarDivisionFitsOneValuesBuffer) {
   const auto type = LogicalType::Decimal(12, 2);
-  const auto column = ColumnAt(0, type);
-  const auto sum = Arith(ArithOp::kAdd, column, column, LogicalType::Decimal(13, 2));
-  const auto numerator = Arith(ArithOp::kSubtract, sum, column, LogicalType::Decimal(14, 2));
-  const auto expr = Arith(ArithOp::kDivide, numerator, ConstantOf(3, LogicalType::kInteger),
-                          LogicalType::kDouble);
+  const auto x = ColumnAt(0, type);
+  const auto y = ColumnAt(1, type);
   constexpr int64_t kRows = 256;
   const auto batch =
-      BatchOf({Decimals(type, std::vector<std::optional<std::string>>(kRows, "23"))});
-  // The scalar conversion fits before the output is allocated. Retaining a DECIMAL array
-  // alongside the DOUBLE result would exceed the limit.
-  MemoryBudget budget(kRows * 8);
-  const auto result = EvaluateExpr(*expr, *batch, &budget);
-  ASSERT_TRUE(result.ok()) << result.status();
-  EXPECT_EQ(budget.bytes_allocated(), kRows * 8);
-  EXPECT_TRUE((*result)->Equals(Doubles(std::vector<std::optional<double>>(kRows, 0.23 / 3))));
+      BatchOf({Decimals(type, std::vector<std::optional<std::string>>(kRows, "23")),
+               Decimals(type, std::vector<std::optional<std::string>>(kRows, "125"))});
+  const auto check = [&](const plan::ExprPtr& numerator, double expected) {
+    SCOPED_TRACE(expected);
+    const auto expr = Arith(ArithOp::kDivide, numerator, ConstantOf(3, LogicalType::kInteger),
+                            LogicalType::kDouble);
+    // The scalar conversion fits before the output is allocated. Retaining a DECIMAL array
+    // alongside the DOUBLE result would exceed the limit.
+    MemoryBudget budget(kRows * 8);
+    const auto result = EvaluateExpr(*expr, *batch, &budget);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(budget.bytes_allocated(), kRows * 8);
+    EXPECT_TRUE((*result)->Equals(Doubles(std::vector<std::optional<double>>(kRows, expected))));
+  };
+
+  const auto sum = Arith(ArithOp::kAdd, x, y, LogicalType::Decimal(13, 2));
+  check(Arith(ArithOp::kSubtract, sum, y, LogicalType::Decimal(14, 2)), 0.23 / 3);
+
+  // The single sum and all-valid adjusted product have specialized DECIMAL writers.
+  // Neither may store its unscaled integer in the DOUBLE quotient buffer.
+  check(sum, 1.48 / 3);
+  const auto factor = Arith(ArithOp::kSubtract, ConstantOf(100, LogicalType::Decimal(3, 2)), y,
+                            LogicalType::Decimal(13, 2));
+  check(Arith(ArithOp::kMultiply, x, factor, LogicalType::Decimal(18, 4)), -0.0575 / 3);
 }
 
 // A Compute appends its columns to the selected rows only: a row a filter dropped is never
