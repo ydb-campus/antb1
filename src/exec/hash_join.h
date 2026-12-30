@@ -132,6 +132,9 @@ class JoinBuild {
 
   // The table: nullptr before Prepare, after a failed one and after Release.
   [[nodiscard]] const std::shared_ptr<const JoinTable>& table() const { return table_; }
+  // Whether this run's input probed exactly one lookup with unique keys. Its table
+  // is already released when a grouped probe starts reading the resulting rows.
+  [[nodiscard]] bool input_lookup_unique() const { return input_lookup_unique_; }
   // The table's columns, for gathers of its rows (JoinColumns): nullptr whenever table() is.
   [[nodiscard]] const std::shared_ptr<const JoinColumns>& columns() const { return columns_; }
   // The filter over the build's key hashes, for the scan of its probe side to reject rows with
@@ -228,6 +231,7 @@ class JoinBuild {
   bool last_lookup_ = false;
   bool route_periods_ = false;
   bool needs_pruning_retry_ = false;
+  bool input_lookup_unique_ = false;
   std::optional<std::pair<int, int>> reject_fields_;
   std::optional<int> verify_dimension_business_field_;
   std::optional<int64_t> build_row_limit_;

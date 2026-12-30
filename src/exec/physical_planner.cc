@@ -132,6 +132,15 @@ struct AggregateFilter {
   std::shared_ptr<const JoinQuantityProbes> quantity_probes;
   // Proven only for the direct grouped probe of this build.
   bool reuse_membership = false;
+  // Group input positions mapped to the enclosing build's retained columns.
+  std::shared_ptr<const std::vector<int>> grouped_columns;
+};
+
+// Only projections and filters carry these consumers. A limit, window or other
+// intervening operator could observe the order in which the groups are emitted.
+struct GroupingConsumer {
+  const plan::GroupAggregateNode* ordered_sum = nullptr;  // SEMI build below HAVING
+  std::span<const plan::AggregateCall> scalar;
 };
 
 // Builds a node's operators. Without a part, a part pipeline (PipelineScan) becomes the part
@@ -140,12 +149,11 @@ struct AggregateFilter {
 // inputs into its children. With `top_n` (a top-N right above `node`), a partitioned grouped
 // aggregation keeps only each partition's first rows in its order (PartitionTopN). With `above`, a
 // join over this node published a filter its grouped aggregate may apply (AggregateFilter).
-// `ordered_sum` names a SEMI build's group, carried only through its projection and HAVING.
 OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> part = std::nullopt,
                      ProfileNode* slot = nullptr, const LateScan* late = nullptr,
                      const PartitionTopN* top_n = nullptr, const PipelineBuilds* builds = nullptr,
                      const AggregateFilter* above = nullptr, bool keep_dense_probe = false,
-                     const plan::GroupAggregateNode* ordered_sum = nullptr);
+                     GroupingConsumer consumer = {});
 // The operator profiled into `slot` (with the node's EXPLAIN line when it has no detail yet); the
 // operator itself without a slot.
 OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, ProfileNode* slot);
@@ -1190,8 +1198,9 @@ arrow::Result<std::shared_ptr<JoinBuild>> MakeJoinBuild(
                           "gather_parts");
   }
   ARROW_ASSIGN_OR_RAISE(
-      auto input, Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0),
-                        nullptr, nullptr, nullptr, nullptr, false, OrderedMembershipSum(join)));
+      auto input,
+      Build(shape.build, std::nullopt, slot == nullptr ? nullptr : slot->Child(0), nullptr, nullptr,
+            nullptr, nullptr, false, {.ordered_sum = OrderedMembershipSum(join)}));
   ARROW_ASSIGN_OR_RAISE(auto spec, spec_of(input->output_schema(), shape.build.get()));
   return with_row_limit(
       std::make_shared<JoinBuild>(std::move(spec), std::move(input), slot, join.kind,
@@ -2859,7 +2868,8 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
 // rows from the aggregate's input drops whole groups and so drops probe rows -- which is D1's rule
 // (plan::ProbeDropsUnmatchedRows, which also excludes a null-aware anti join and a one-row join).
 AggregateFilter ProbeAggregateFilter(const plan::JoinNode& node, const JoinShape& shape,
-                                     const std::shared_ptr<JoinBuild>& build) {
+                                     const std::shared_ptr<JoinBuild>& build,
+                                     std::span<const plan::AggregateCall> scalar) {
   if (build == nullptr || node.keys.size() != 1 || shape.probe == nullptr) {
     return {};
   }
@@ -2871,8 +2881,36 @@ AggregateFilter ProbeAggregateFilter(const plan::JoinNode& node, const JoinShape
   if (key.id == plan::kNoColumnId) {
     return {};
   }
-  return AggregateFilter{
+  AggregateFilter filter{
       .build = build, .key = key.id, .reuse_membership = plan::CanReuseMembershipBuild(node)};
+  if (auto columns = plan::GroupedBuildColumns(node, scalar)) {
+    filter.grouped_columns = std::make_shared<const std::vector<int>>(*std::move(columns));
+  }
+  return filter;
+}
+
+// A build may prune a column that only the independent grouped scan reads. Never
+// aggregate the NULL placeholders, or widen the build just to enable this shortcut.
+bool RetainsGroupInput(const JoinBuildSpec& spec, const arrow::Schema& input,
+                       std::span<const int> columns) {
+  if (!std::cmp_equal(columns.size(), input.num_fields())) {
+    return false;
+  }
+  // The parent gathers all retained fields in probe order, including fields
+  // the group never reads. A new batch can overflow a binary array's offsets.
+  for (int field = 0; field < spec.schema()->num_fields(); ++field) {
+    if (spec.retains(field) && !arrow::is_fixed_width(spec.schema()->field(field)->type()->id())) {
+      return false;
+    }
+  }
+  for (int i = 0; i < input.num_fields(); ++i) {
+    const int field = columns[Narrow<std::size_t>(i)];
+    if (field < 0 || field >= spec.schema()->num_fields() || !spec.retains(field) ||
+        !input.field(i)->type()->Equals(*spec.schema()->field(field)->type())) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // An exact table count is only an upper bound after filtering. Count whole parts whose sole IN
@@ -3472,7 +3510,7 @@ struct Builder {
   // remapped, and every other node drops it.
   const AggregateFilter* above = nullptr;
   bool keep_dense_probe = false;  // this chain feeds live-column compaction
-  const plan::GroupAggregateNode* ordered_sum = nullptr;
+  GroupingConsumer consumer;
 
   // The profile node of the operator's input `k` (per part as the operator is). A node's name,
   // detail and per-part flag are written by the first build of its plan (at planning time, before
@@ -3753,7 +3791,7 @@ struct Builder {
     // the joins of the scan's own pipeline -- which is why an offer does not reach a scan whose
     // predicates are pushed. Not the filter slot: a scan applies the conjunction of the two.
     ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, part, Input(), late, nullptr, builds, above,
-                                            false, ordered_sum));
+                                            false, consumer));
     return std::make_unique<FilterOperator>(std::move(input), node.predicates);
   }
   OperatorResult operator()(const plan::WindowNode& node) const {
@@ -3815,14 +3853,24 @@ struct Builder {
     } else if (above != nullptr) {
       for (std::size_t i = 0; i < node.ids.size() && i < node.columns.size(); ++i) {
         if (node.ids[i] == above->key && node.columns[i].id != plan::kNoColumnId) {
-          remapped = AggregateFilter{.build = above->build, .key = node.columns[i].id};
+          remapped = AggregateFilter{.build = above->build,
+                                     .key = node.columns[i].id,
+                                     .grouped_columns = above->grouped_columns};
           carried = &remapped;
           break;
         }
       }
     }
+    // Project broadcasts each literal over the whole join batch. Keep the
+    // original batch boundaries when that can overflow binary offsets.
+    auto next = consumer;
+    if (!next.scalar.empty() && std::ranges::any_of(node.constants, [](const auto& value) {
+          return value && value->type == plan::LogicalType::kVarchar;
+        })) {
+      next.scalar = {};
+    }
     ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, part, Input(), nullptr, nullptr, builds,
-                                            carried, false, ordered_sum));
+                                            carried, false, next));
     std::vector<int> columns;
     std::vector<std::shared_ptr<arrow::Scalar>> constants;
     columns.reserve(node.columns.size());
@@ -3935,7 +3983,8 @@ struct Builder {
     TraceChoice(slot, "physical", "aggregate_path", plan::TraceOutcome::kApplied,
                 x ? "distinct_without_pipeline" : "scalar");
     Name("ScalarAggregate");
-    ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, std::nullopt, Input()));
+    ARROW_ASSIGN_OR_RAISE(auto input, Build(node.input, std::nullopt, Input(), nullptr, nullptr,
+                                            nullptr, nullptr, false, {.scalar = node.aggregates}));
     return std::make_unique<ScalarAggregateOperator>(std::move(input), node.aggregates);
   }
   OperatorResult BuildGroupedFullCount(const plan::LogicalNodePtr& logical,
@@ -4149,6 +4198,11 @@ struct Builder {
           domain_predicates.push_back(std::move(evaluator));
         }
       }
+      const bool reuse_rows = above != nullptr && above->grouped_columns && below != nullptr &&
+                              !check_widened_build && split == nullptr && handoff == nullptr &&
+                              node.input.get() == input.get() &&
+                              RetainsGroupInput(*above->build->spec(), *sample->output_schema(),
+                                                *above->grouped_columns);
       // The output schema, as the serial operator names it.
       const GroupAggregateOperator serial(std::move(sample), keys, node.aggregates);
       if (TwoLevelAggregation(node.keys, node.aggregates)) {
@@ -4183,7 +4237,7 @@ struct Builder {
           choices.group_layout = "partitioned_handoff";
         } else if (layout == LocalGroupLayout::kSingle) {
           choices.group_layout = split != nullptr ? "single_split" : "single_lookup";
-        } else if (ordered_sum == &node) {
+        } else if (consumer.ordered_sum == &node) {
           choices.group_layout = "ordered_sum_candidate";
         }
         choices.partition_top_n = partition_top_n != nullptr;
@@ -4211,8 +4265,10 @@ struct Builder {
           partition_top_n == nullptr ? std::nullopt
                                      : std::optional<PartitionTopN>(*partition_top_n),
           layout);
-      if (ordered_sum == &node) {
+      if (consumer.ordered_sum == &node) {
         op->AllowOrderedSum();
+      } else if (reuse_rows) {
+        op->UseBuildRows(above->build, *above->grouped_columns);
       }
       if (handoff != nullptr) {
         op->HandOffTables(*handoff);
@@ -4526,7 +4582,7 @@ struct Builder {
       // Only a grouped probe can use this serial build's optional filter. Let the
       // receiving scan or a membership join borrowing the build request publication.
       build->SetKeyFilterNeeded(false);
-      const AggregateFilter offered = ProbeAggregateFilter(node, shape, build);
+      const AggregateFilter offered = ProbeAggregateFilter(node, shape, build, consumer.scalar);
       ARROW_ASSIGN_OR_RAISE(probe,
                             Build(shape.probe, std::nullopt, Input(), nullptr, nullptr, nullptr,
                                   offered.build == nullptr ? nullptr : &offered, carry_selection));
@@ -5059,7 +5115,7 @@ OperatorResult Profiled(OperatorResult op, const plan::LogicalNodePtr& node, Pro
 OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> part,
                      ProfileNode* slot, const LateScan* late, const PartitionTopN* top_n,
                      const PipelineBuilds* builds, const AggregateFilter* above,
-                     bool keep_dense_probe, const plan::GroupAggregateNode* ordered_sum) {
+                     bool keep_dense_probe, GroupingConsumer consumer) {
   if (node == nullptr) {
     TraceChoice(slot, "physical", "build_failure", plan::TraceOutcome::kFailed, "missing_input");
     return arrow::Status::Invalid("logical plan node without its input");
@@ -5118,7 +5174,7 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
                                      .builds = builds,
                                      .above = above,
                                      .keep_dense_probe = keep_dense_probe,
-                                     .ordered_sum = ordered_sum},
+                                     .consumer = consumer},
                              *node),
                   node, slot);
 }

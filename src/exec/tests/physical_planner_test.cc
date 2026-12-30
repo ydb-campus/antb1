@@ -3374,6 +3374,159 @@ TEST_F(PhysicalPlannerTest, ReusesOnlyTheMatchingOuterBuildForGroupedMembership)
   }
 }
 
+TEST_F(PhysicalPlannerTest, ReusesOnlyCompleteUnmultipliedBuildRowsForGrouping) {
+  enum class Case {
+    kLeft,
+    kRight,
+    kDuplicateLookup,
+    kDroppedValue,
+    kRetainedString,
+    kPrunedString,
+    kStringLiteral,
+    kFilteredGroup,
+    kRetry,
+    kExposed
+  };
+  for (const auto test : {Case::kLeft, Case::kRight, Case::kDuplicateLookup, Case::kDroppedValue,
+                          Case::kRetainedString, Case::kPrunedString, Case::kStringLiteral,
+                          Case::kFilteredGroup, Case::kRetry, Case::kExposed}) {
+    SCOPED_TRACE(std::to_underlying(test));
+    const bool string_tag = test == Case::kRetainedString || test == Case::kPrunedString;
+    const auto schema =
+        arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64()),
+                       arrow::field("tag", string_tag ? arrow::binary() : arrow::int64())});
+    const auto first = arrow::RecordBatch::Make(
+        schema, 3,
+        {Int64s({1, 2, std::nullopt}), Int64s({10, 20, 30}),
+         string_tag ? testing::Strings({"a", std::nullopt, "b"}) : Int64s({90, 91, 92})});
+    const auto last = arrow::RecordBatch::Make(
+        schema, 3,
+        {Int64s({3, 1, 1}), Int64s({40, std::nullopt, 7}),
+         string_tag ? testing::Strings({"c", "d", "e"}) : Int64s({93, 94, 95})});
+    const auto facts = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{first, last},
+                                                     /*split=*/true);
+    facts->set_stats(false);  // Count reads independently of part pruning.
+    const bool duplicate = test == Case::kDuplicateLookup;
+    const auto ids = duplicate ? Int64s({1, 1, 2, std::nullopt}) : Int64s({1, 2, std::nullopt});
+    const auto dim = arrow::schema({arrow::field("id", arrow::int64())});
+    const auto lookup = std::make_shared<MemoryTable>(
+        dim, arrow::RecordBatchVector{arrow::RecordBatch::Make(dim, ids->length(), {ids})});
+    const plan::BoundColumn fact_key{.id = ColumnId{1}};
+    const auto build = Node(plan::JoinNode{
+        .left = Node(plan::ScanNode{
+            .table = facts, .fields = {0, 2, 1}, .ids = {fact_key.id, ColumnId{2}, ColumnId{3}}}),
+        .right = Node(plan::ScanNode{.table = lookup, .fields = {0}, .ids = {ColumnId{4}}}),
+        .keys = {{.left = fact_key, .right = {.id = ColumnId{4}}}}});
+
+    // Both positions differ from the build. Map by table field, even with fresh IDs.
+    const plan::BoundColumn value{.id = ColumnId{5}};
+    const plan::BoundColumn key{.index = 1, .id = ColumnId{6}};
+    auto input = Node(plan::ScanNode{.table = facts, .fields = {1, 0}, .ids = {value.id, key.id}});
+    if (test == Case::kFilteredGroup) {
+      input = Node(plan::FilterNode{
+          .input = input,
+          .predicates = {testing::Compare(value, plan::CompareOp::kGt, BigInt(7))}});
+    }
+    const plan::BoundColumn grouped_key{.id = ColumnId{7}};
+    const auto groups = Node(plan::GroupAggregateNode{
+        .input = input,
+        .keys = {key},
+        .key_ids = {grouped_key.id},
+        .aggregates = {{.kind = plan::AggKind::kCount, .arg = value, .id = ColumnId{8}},
+                       {.kind = plan::AggKind::kSum,
+                        .arg = value,
+                        .type = LogicalType::kHugeInt,
+                        .id = ColumnId{9}}}});
+    const bool right = test == Case::kRight;
+    plan::JoinNode join{
+        .left = right ? groups : build,
+        .right = right ? build : groups,
+        .keys = {{.left = right ? grouped_key : fact_key, .right = right ? fact_key : grouped_key}},
+        .build = right ? plan::BuildSide::kRight : plan::BuildSide::kLeft};
+    if (test == Case::kDroppedValue) {
+      join.needed_above = {grouped_key.id, ColumnId{8}, ColumnId{9}};
+    } else if (test == Case::kPrunedString) {
+      join.needed_above = {ColumnId{3}, grouped_key.id, ColumnId{8}, ColumnId{9}};
+    }
+    const int offset = right ? 0 : 4;
+    plan::ProjectNode project{
+        .input = Node(std::move(join)),
+        .columns = {{.index = offset, .id = grouped_key.id},
+                    {.index = offset + 1, .id = ColumnId{8}},
+                    {.index = offset + 2, .id = ColumnId{9}, .type = LogicalType::kHugeInt}},
+        .ids = {ColumnId{10}, ColumnId{11}, ColumnId{12}}};
+    // Both gathers and broadcasts can exceed the binary array limit when groups
+    // share one output batch, even though grouping itself reads only integers.
+    plan::AggregateCall count{.kind = plan::AggKind::kCountStar, .id = ColumnId{13}};
+    if (test == Case::kRetainedString || test == Case::kStringLiteral) {
+      count.kind = plan::AggKind::kCount;
+      count.arg = plan::BoundColumn{.id = ColumnId{10}, .type = LogicalType::kVarchar};
+      if (test == Case::kRetainedString) {
+        project.columns.front() = {.index = 1, .id = ColumnId{2}, .type = LogicalType::kVarchar};
+      } else {
+        project.columns.front() = {.index = -1, .type = LogicalType::kVarchar};
+        project.constants = {plan::Constant{.type = LogicalType::kVarchar, .value = "tag"},
+                             std::nullopt, std::nullopt};
+      }
+    }
+    const auto output = Node(std::move(project));
+    const auto scalar = Node(plan::AggregateNode{
+        .input = output,
+        .aggregates = {
+            count,
+            {.kind = plan::AggKind::kMax,
+             .arg = plan::BoundColumn{.index = 1, .id = ColumnId{11}},
+             .id = ColumnId{14}},
+            {.kind = plan::AggKind::kMin,
+             .arg =
+                 plan::BoundColumn{.index = 2, .id = ColumnId{12}, .type = LogicalType::kHugeInt},
+             .type = LogicalType::kHugeInt,
+             .id = ColumnId{15}}}});
+    auto query = PlanOf(test == Case::kExposed ? output : scalar, 3);
+    query.output.back().type = LogicalType::kHugeInt;
+    ProfileNode profile(true);
+    auto op = BuildPhysicalPlan(query, &profile);
+    ASSERT_TRUE(op.ok()) << op.status();
+    std::atomic<bool> used = false;
+    ExecContext ctx{.batch_size = 2,
+                    .multi_part_grouping_used = test == Case::kRetry ? nullptr : &used};
+    const auto result = Drain(**op, ctx);
+    ASSERT_TRUE(result.ok()) << result.status();
+
+    // Duplicate lookup keys multiply the final matches but never the grouped values.
+    if (test == Case::kExposed) {
+      ASSERT_EQ((*result)->num_rows(), 4);
+    } else {
+      ASSERT_EQ((*result)->num_rows(), 1);
+      const auto cell = [&](int c) {
+        return (*result)->column(c)->GetScalar(0).ValueOrDie()->ToString();
+      };
+      EXPECT_EQ(cell(0), test == Case::kRetainedString ? "3" : (duplicate ? "7" : "4"));
+      EXPECT_EQ(cell(1), test == Case::kFilteredGroup ? "1" : "2");
+      EXPECT_EQ(cell(2), test == Case::kFilteredGroup ? "10" : "17");
+    }
+    const bool reuse = test == Case::kLeft || test == Case::kRight || test == Case::kPrunedString;
+    EXPECT_EQ(facts->scanned_parts().size(), reuse ? 2U : 4U);
+    const auto* group = FindOperator(profile, "PartGroupAggregate");
+    ASSERT_NE(group, nullptr);
+    const auto metrics = group->metrics();
+    const auto it = std::ranges::find(metrics, "reused_build_rows", &ProfileMetric::name);
+    ASSERT_EQ(it != metrics.end(), reuse);
+    if (reuse) {
+      EXPECT_EQ(it->value, 4);
+    }
+    if (reuse || test == Case::kExposed) {
+      if (test == Case::kExposed) {
+        ctx.multi_part_grouping_used = nullptr;
+      }
+      const auto again = Drain(**op, ctx);
+      ASSERT_TRUE(again.ok()) << again.status();
+      EXPECT_TRUE((*again)->Equals(**result));
+      EXPECT_EQ(facts->scanned_parts().size(), reuse ? 4U : 8U);
+    }
+  }
+}
+
 TEST_F(PhysicalPlannerTest, PreservedCountBuildReusesKeysAndPadsUnmatchedBindings) {
   using Values = std::vector<std::optional<int64_t>>;
   const auto table = [](const Values& keys, const Values& values) {

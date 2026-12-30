@@ -16,9 +16,10 @@ class RowEstimates;
 // A value that can be computed before matching a scalar aggregate's correlation keys.
 bool CanPrecomputeScalarKey(const Expr& expr, const LogicalNodePtr& input);
 
-// All three sites must prove implicit and explicit DECIMAL conversions safe.
+// Every site must prove implicit and explicit DECIMAL conversions safe.
 // Only Compute admits the additional integer times decimal literal proof.
-enum class JoinExpression { kCompute, kResidual, kPartial };
+// Regrouping also requires fixed-width intermediates in the new batches.
+enum class JoinExpression { kCompute, kResidual, kPartial, kRegroupedCompute };
 // Pass the Compute's input, the JoinNode evaluating a residual or the input to a partial.
 enum class ReorderProof { kTotal, kVolatile, kUnsafe };
 ReorderProof CheckJoinExpression(const ExprPtr& expr, const LogicalNodePtr& input,
