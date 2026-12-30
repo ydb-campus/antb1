@@ -1470,7 +1470,9 @@ reports instead: `SELECT *, nope FROM t` over such a column exits 4 at `*`.
   beyond 38 is a bind error with DuckDB's message (`Needed scale 40 to accurately represent the multiplication
   result, ...`). `%` keeps the larger scale and gives max(p1 - s1, p2 - s2) + s digits, with no cap to 18
   (DECIMAL(15,2) `%` INTEGER is DECIMAL(15,2), `int_col % 2.5` DECIMAL(11,1)). `/` and `//` of a DECIMAL, and any
-  DECIMAL with a DOUBLE, are DOUBLE. Unary `-` keeps the type. `%` beyond 38 digits is DOUBLE, as in DuckDB
+  DECIMAL with a DOUBLE, are DOUBLE. For a checked DECIMAL expression divided by a finite nonzero constant,
+  the engine can write the DOUBLE result directly. It still checks each intermediate DECIMAL and rounds
+  the numerator to DOUBLE before dividing. Unary `-` keeps the type. `%` beyond 38 digits is DOUBLE, as in DuckDB
   (DECIMAL(38,0) `%` `0.5`): `fmod` of the operands converted to DOUBLE (Semantics, DECIMAL), with the dividend's
   sign (`-0` for a negative multiple) and an execution error for a zero divisor.
 - Functions (names ASCII case-insensitive): `strlen(x)` takes a VARCHAR and is BIGINT; `regexp_replace(x, 'pattern',

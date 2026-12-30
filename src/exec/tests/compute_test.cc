@@ -564,6 +564,70 @@ TEST_F(ComputeTest, DecimalDivisionAndModulo) {
   EXPECT_EQ(UnscaledText(**mixed), "DECIMAL(17,4): 0 -1");
 }
 
+TEST_F(ComputeTest, DecimalProgramsRoundBeforeScalarDivision) {
+  const auto type = LogicalType::Decimal(18, 2);
+  const auto sum = Arith(ArithOp::kAdd, ColumnAt(0, type), ColumnAt(1, type), type);
+  const auto numerator = Arith(ArithOp::kSubtract, sum, ColumnAt(2, type), type);
+  const auto divide = [&](int divisor) {
+    return Arith(ArithOp::kDivide, numerator, ConstantOf(divisor, LogicalType::kInteger),
+                 LogicalType::kDouble);
+  };
+  const arrow::ArrayVector inputs{
+      Decimals(type, {"99", "10", "0", "9007199254740991", "-12", "4"})->Slice(1),
+      Decimals(type, {"99", "99", "20", std::nullopt, "4", "-4", "1"})->Slice(2),
+      Decimals(type, {"7", "0", "2", "7", "5"})};
+  const auto result = Eval(divide(3), inputs);
+  ASSERT_TRUE(result.ok()) << result.status();
+  // 0.23 / 3 differs by one ulp from both 23 / 300 and 0.23 * (1 / 3).
+  // The third numerator's unscaled value is 2^53 + 1 and must stay exact until conversion.
+  EXPECT_TRUE(
+      (*result)->Equals(Doubles({0.23 / 3, std::nullopt, 90071992547409.93 / 3, -0.23 / 3, 0.0})));
+  EXPECT_TRUE((*result)->ValidateFull().ok());
+
+  // The converted scalar can be fractional. Match the sign of a zero quotient too.
+  const auto fractional = Arith(ArithOp::kDivide, numerator,
+                                ConstantOf(-25, LogicalType::Decimal(2, 1)), LogicalType::kDouble);
+  const auto negative = Eval(fractional, inputs);
+  ASSERT_TRUE(negative.ok()) << negative.status();
+  const auto& quotients = static_cast<const arrow::DoubleArray&>(**negative);
+  EXPECT_EQ(quotients.Value(0), 0.23 / -2.5);
+  EXPECT_TRUE(std::signbit(quotients.Value(4)));
+
+  const auto zero = Eval(divide(0), inputs);
+  ASSERT_TRUE(zero.ok()) << zero.status();
+  const auto& values = static_cast<const arrow::DoubleArray&>(**zero);
+  EXPECT_EQ(values.Value(0), std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(values.IsNull(1));
+  EXPECT_EQ(values.Value(3), -std::numeric_limits<double>::infinity());
+  EXPECT_TRUE(std::isnan(values.Value(4)));
+
+  // The subtraction would bring the value back into range, but the addition must fail first.
+  const auto overflow = Eval(divide(3), {Decimals(type, {"1", "999999999999999999"}),
+                                         Decimals(type, {"1", "1"}), Decimals(type, {"0", "1"})});
+  EXPECT_TRUE(overflow.status().IsExecutionError());
+  EXPECT_TRUE(overflow.status().message().starts_with(
+      "Overflow in addition of DECIMAL(18) (999999999999999999 + 1)"));
+}
+
+TEST_F(ComputeTest, DecimalProgramScalarDivisionFitsOneValuesBuffer) {
+  const auto type = LogicalType::Decimal(12, 2);
+  const auto column = ColumnAt(0, type);
+  const auto sum = Arith(ArithOp::kAdd, column, column, LogicalType::Decimal(13, 2));
+  const auto numerator = Arith(ArithOp::kSubtract, sum, column, LogicalType::Decimal(14, 2));
+  const auto expr = Arith(ArithOp::kDivide, numerator, ConstantOf(3, LogicalType::kInteger),
+                          LogicalType::kDouble);
+  constexpr int64_t kRows = 256;
+  const auto batch =
+      BatchOf({Decimals(type, std::vector<std::optional<std::string>>(kRows, "23"))});
+  // The scalar conversion fits before the output is allocated. Retaining a DECIMAL array
+  // alongside the DOUBLE result would exceed the limit.
+  MemoryBudget budget(kRows * 8);
+  const auto result = EvaluateExpr(*expr, *batch, &budget);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(budget.bytes_allocated(), kRows * 8);
+  EXPECT_TRUE((*result)->Equals(Doubles(std::vector<std::optional<double>>(kRows, 0.23 / 3))));
+}
+
 // A Compute appends its columns to the selected rows only: a row a filter dropped is never
 // computed, so it cannot overflow.
 TEST_F(ComputeTest, ComputesOnlyTheSelectedRows) {
