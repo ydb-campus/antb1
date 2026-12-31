@@ -122,9 +122,11 @@ antb1 explain --physical --format json --table sales=sales.parquet -c "SELECT SU
 Run `antb1` to open the [interactive SQL editor](docs/sql-subset.md#interactive-sql-editor).
 The standalone binary needs no Pixi. From a development checkout, use `pixi run antb1`.
 You can also omit SQL from `query` or `explain`, or omit tables from `schema`. The workspace requires a
-terminal on both stdin and stdout and a nonempty `TERM` other than `dumb`. With `-c` or `-f`, `query` and
-`explain` still run once and print to stdout. To edit a file before running it, use
-`antb1 tui -f query.sql --table sales=sales.parquet`.
+terminal on both stdin and stdout and a nonempty `TERM` other than `dumb`.
+
+With `-c` or `-f`, `query` and `explain` run once by default. Add **`-i`** (`--interactive`) to load the
+SQL into the editor without running it. For example, `antb1 query -i -f query.sql --table sales=sales.parquet`
+opens the same editor as `antb1 tui -f query.sql --table sales=sales.parquet`.
 
 Click a pane to focus it, drag in the editor to select SQL, or scroll the pane under the pointer.
 Click a tab to view cached output and a footer shortcut to perform its action. Double-click a column

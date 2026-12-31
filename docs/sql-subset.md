@@ -170,21 +170,26 @@ be set to a nonempty value other than `dumb`. Set `NO_COLOR` to a nonempty value
 | --- | --- |
 | `antb1`, `antb1 tui` or `antb1 query` without SQL | Empty editor with Results selected |
 | `antb1 tui -c "SELECT amount FROM sales"` or `antb1 tui -f query.sql` | Editor with the supplied SQL and Results selected |
+| `antb1 query -i -f query.sql` | Editor with the file contents and Results selected |
 | `antb1 explain` without SQL | Empty editor with Explain selected |
 | `antb1 explain --physical` without SQL | Empty editor with Physical selected |
 | `antb1 explain --analyze` without SQL | Empty editor with Analyze selected |
+| `antb1 explain --interactive --analyze -c "SELECT amount FROM sales"` | Editor with the supplied SQL and Analyze selected |
 | `antb1 schema` without tables | Schema browser with the registration form open |
 
-For `query` and `explain`, SQL is missing only when you omit both `-c` (`--command`) and `-f` (`--file`).
-Supplying either option keeps the one-shot behavior, including stdout, stderr and exit codes. This applies
-even with `-c -` to read stdin or no `--table` option. An empty argument (`-c ""` or `-f ""`) is a usage
-error. An empty SQL file produces a parse error. Use `tui` to preload text or a file for editing.
-`tui -c -` is a usage error because the editor needs stdin for keys.
+For `query` and `explain`, use `-i` (`--interactive`) to edit SQL from `-c` (`--command`) or `-f` (`--file`)
+before submitting it. The initial tab is the same as when you omit both SQL options. An empty SQL file
+opens an empty editor. The editor needs stdin for keys, so `-c -` is a usage error with `-i` or `tui`.
+
+Without `-i`, supplying either SQL option keeps the one-shot behavior, even with `-c -` to read stdin
+or no `--table` option. An empty SQL file then produces a parse error. An empty argument (`-c ""` or
+`-f ""`) is a usage error for `query` and `explain` in either mode.
 `schema` with tables, `bench`, `version` and help keep their usual command-line behavior.
 
 With redirected stdin or stdout or an unusable terminal type, `antb1` and `antb1 tui` report usage
-errors (exit 2). So do `query` and `explain` without SQL. In that environment, `schema` without tables
-exits successfully with empty stdout.
+errors (exit 2). So do `query` and `explain` without SQL or with `--interactive`. A failed interactive
+request never falls back to running the SQL. In that environment, `schema` without tables exits
+successfully with empty stdout.
 
 Interactive `tui`, `query` and `explain` sessions share the query settings for `--threads`, `--batch-size`,
 `--memory-limit`, `--build-side-ratio`, `--join-order`, `--set` and `--knobs-strict`. Bare `antb1` and

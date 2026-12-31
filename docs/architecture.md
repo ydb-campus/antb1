@@ -211,9 +211,10 @@ Responsibilities:
   decodes input across reads and draws clipped, escaped text. The executable supplies the workspace hook
   only when stdin and stdout are terminals and `TERM` is nonempty and different from `dumb`. After argument
   validation, `RunCli` uses that hook for explicit `tui`, bare `antb1`, `schema` without tables, and `query` or
-  `explain` without a SQL source. The [entry rules](sql-subset.md#interactive-sql-editor) depend on whether
-  a source option appeared. Supplying `-c` or `-f` to `query` or `explain` keeps the one-shot stream path,
-  even for stdin or an empty source. Interactive entry rejects output and trace options before file creation.
+  `explain` without a SQL source or with `--interactive`. Under the [entry rules](sql-subset.md#interactive-sql-editor),
+  `--interactive` loads supplied SQL into the editor and requires a usable terminal. Otherwise, supplying
+  `-c` or `-f` keeps the one-shot stream path, even for stdin or an empty source. Interactive entry
+  rejects output and trace options before file creation.
   The controller selects the initial tab or registration form without submitting SQL. It manages pane focus,
   layout, scrollable help and the searchable command palette. The terminal decodes SGR mouse reports and
   restores reporting modes on normal and interrupted exits. `--no-mouse` leaves those modes untouched.

@@ -172,7 +172,8 @@ struct Inputs {
   bool clickbench = false;
   std::string command;  // -c
   std::string file;     // -f
-  std::string format;   // --format defaults to table for query and text for explain.
+  bool interactive = false;
+  std::string format;  // --format defaults to table for query and text for explain.
   bool timing = false;
   bool analyze = false;    // explain --analyze
   bool physical = false;   // explain --physical
@@ -430,7 +431,7 @@ arrow::Result<std::string> ReadSqlFile(const std::string& path) {
 
 enum class SqlSource { kNone, kCommand, kFile, kConflict };
 
-// An explicitly empty option is still a request for one-shot execution.
+// An explicitly empty option still counts as a supplied source.
 SqlSource Source(const CLI::App& command) {
   const bool file = command.count("--file") != 0;
   if (command.count("--command") != 0) {
@@ -439,8 +440,12 @@ SqlSource Source(const CLI::App& command) {
   return file ? SqlSource::kFile : SqlSource::kNone;
 }
 
+bool HasSingleSqlSource(const Inputs& in, SqlSource source) {
+  return source != SqlSource::kConflict && (!in.command.empty() || !in.file.empty());
+}
+
 arrow::Result<std::string> ReadSql(const Inputs& in, SqlSource source, std::istream& stdin_stream) {
-  if (source == SqlSource::kConflict || (in.command.empty() && in.file.empty())) {
+  if (!HasSingleSqlSource(in, source)) {
     return arrow::Status::Invalid("pass exactly one of -c SQL, -c - (stdin) or -f FILE");
   }
   if (in.command == "-") {
@@ -521,6 +526,8 @@ void AddTableOptions(CLI::App* cmd, Inputs& in) {
 void AddSqlOptions(CLI::App* cmd, Inputs& in) {
   cmd->add_option("-c,--command", in.command, "SQL text, or - to read it from stdin");
   cmd->add_option("-f,--file", in.file, "File with the SQL text (use it for SQL with quotes)");
+  cmd->add_flag("-i,--interactive", in.interactive,
+                "Load -c or -f into the editor without running SQL (stdin is reserved for keys)");
 }
 
 int Fail(const arrow::Status& status, std::string_view sql, const Inputs& in, std::ostream& err,
@@ -633,7 +640,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   auto* query = app.add_subcommand("query", "Run a query and print the result");
   query->footer(
       "In a terminal, omit both -c and -f to open the workspace on Results. "
-      "Output format, timing and trace options require SQL.");
+      "Output format, timing and trace options require one-shot execution.");
   AddSqlOptions(query, in);
   AddTableOptions(query, in);
   query->add_option("--format", in.format, "Output format")
@@ -649,7 +656,7 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   AddSqlOptions(explain, in);
   explain->footer(
       "In a terminal, omit both -c and -f to open the corresponding plan tab. "
-      "Output format and trace options require SQL.");
+      "Output format and trace options require one-shot execution.");
   AddTableOptions(explain, in);
   auto* analyze = explain->add_flag(
       "--analyze", in.analyze,
@@ -732,14 +739,15 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   }
 
   const auto* sql_cmd = explain->parsed() ? explain : query;
-  const auto source = Source(*sql_cmd);
+  const auto source = Source(workspace->parsed() ? *workspace : *sql_cmd);
   const bool missing_sql = (query->parsed() || explain->parsed()) && source == SqlSource::kNone;
+  const bool interactive_sql = in.interactive || (h.workspace && missing_sql);
   // Reject one-shot options before interpreting --format for any setting diagnostics.
   // All trace options require --trace. Explicit defaults such as --timing=false count too.
-  if (h.workspace && missing_sql &&
-      (sql_cmd->count("--format") != 0 || query->count("--timing") != 0 ||
-       sql_cmd->count("--trace") != 0)) {
-    err << "antb1: usage error: format, timing and trace options require -c or -f\n";
+  if (interactive_sql && (sql_cmd->count("--format") != 0 || query->count("--timing") != 0 ||
+                          sql_cmd->count("--trace") != 0)) {
+    err << "antb1: usage error: format, timing and trace options "
+        << (in.interactive ? "conflict with --interactive\n" : "require -c or -f\n");
     return kExitUsage;
   }
   if (explain->parsed() && !in.analyze &&
@@ -751,18 +759,23 @@ int RunCli(std::span<const std::string> args, std::istream& in_stream, std::ostr
   }
 
   const bool missing_tables = schema->parsed() && schema->count("--table") == 0;
-  if (workspace->parsed() || bare || (h.workspace && (missing_sql || missing_tables))) {
+  if (workspace->parsed() || bare || interactive_sql || (h.workspace && missing_tables)) {
     if ((!bare && app.get_subcommands().size() != 1) || in.command == "-") {
-      err << "antb1: usage error: tui requires a single command and reserves stdin for keys\n";
+      err << "antb1: usage error: the workspace requires a single command and reserves stdin "
+             "for keys\n";
+      return kExitUsage;
+    }
+    if (in.interactive && !missing_sql && !HasSingleSqlSource(in, source)) {
+      err << "antb1: usage error: pass either -c SQL or -f FILE to preload the editor\n";
       return kExitUsage;
     }
     if (!h.workspace) {
-      err << "antb1: usage error: tui requires an interactive terminal on stdin and stdout and a "
-             "usable TERM\n";
+      err << "antb1: usage error: the workspace requires an interactive terminal on stdin and "
+             "stdout and a usable TERM\n";
       return kExitUsage;
     }
     std::string initial = std::move(in.command);
-    if (workspace->count("--file") != 0) {
+    if (source == SqlSource::kFile) {
       std::error_code error;
       if (std::filesystem::is_directory(in.file, error)) {
         err << "antb1: io error: expected a SQL file, got a directory\n";

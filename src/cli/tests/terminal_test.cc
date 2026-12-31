@@ -477,6 +477,9 @@ TEST_F(TerminalTest, RedirectionAndUnusableTermPreserveNoninteractiveCommands) {
     check({"antb1", "explain", "--threads", "1"}, kExitUsage, "pass exactly one of");
     check({"antb1", "schema"}, kExitOk, "");
     check({"antb1", "tui", "--threads", "1"}, kExitUsage, "interactive terminal");
+    check({"antb1", "query", "-i", "-c", "SELECT 1"}, kExitUsage, "interactive terminal");
+    check({"antb1", "explain", "--interactive", "--analyze", "-c", "SELECT 1"}, kExitUsage,
+          "interactive terminal");
   }
   CheckRestored();
 }
