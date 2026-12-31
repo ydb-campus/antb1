@@ -697,7 +697,9 @@ Each bucket lists its distinct keys with a 64-bit word and a range of rows. The 
 so probes compare the key columns on a hit. For two INTEGER or BIGINT keys compared with `=`, the build
 stores the pair itself in that word if every inserted value fits a signed 32-bit integer. Probes compare
 the word directly and reject out-of-range values. Partitioning, bucket selection and Bloom filters
-still use the original hashes.
+still use the original hashes. The composite Bloom filter takes one hash per distinct key from
+ordinary directories. For packed pairs it reads the original build hashes sequentially, or looks
+up one representative row per key in partitions with many duplicates.
 
 For an equality join on
 both keys of a two-key GROUP BY (integer or DATE), the planner can prove that each indexed key occurs once.

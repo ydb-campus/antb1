@@ -1161,6 +1161,47 @@ TEST_F(JoinTableTest, ProvenUniquePairsKeepEveryRowAndFeedTheCompositeFilter) {
   EXPECT_EQ(budget.bytes_allocated(), 0);
 }
 
+TEST_F(JoinTableTest, CompositeFilterInsertsEachHeavilyRepeatedPairOnce) {
+  for (const bool packed : {true, false}) {
+    SCOPED_TRACE(packed);
+    // One pair spans both chunks. The last pair starts in the second chunk and
+    // forces the ordinary hash layout when its second key exceeds int32.
+    const int64_t last = packed ? 1 : 4'294'967'296;
+    std::vector<std::optional<int32_t>> first(128, 7);
+    std::vector<std::optional<int64_t>> second(128, -1);
+    auto other = second;
+    for (std::size_t i = 1; i < first.size(); i += 2) {
+      first[i] = 9;
+      second[i] = 0;
+      other[i] = last;
+    }
+    BuildData data({LogicalType::kInteger, LogicalType::kBigInt});
+    data.Add(0, {Int32s(first), Int64s(second)}).Add(1, {Int32s(first), Int64s(other)});
+    const auto spec = JoinBuildSpec::Make(data.schema(), data.keys());
+    ASSERT_TRUE(spec.ok()) << spec.status();
+    const auto parts = MakeParts(data, *spec);
+    ASSERT_TRUE(parts.ok()) << parts.status();
+    std::atomic<bool> used = false;
+    ProfileNode profile(true);
+    const auto table = Assemble(*spec, *parts, nullptr, {1, 0}, nullptr, &used, &profile);
+    ASSERT_TRUE(table.ok()) << table.status();
+    ASSERT_TRUE(used.load());
+    EXPECT_EQ((*table)->packed_integer_pair(), packed);
+    testing::ExpectRuntimeChoice(profile, "composite_filter", "speculative_build",
+                                 plan::TraceOutcome::kApplied, {{"rows", 256}, {"insertions", 3}});
+
+    // Probe all three pairs among enough misses to activate the filter.
+    std::ranges::fill(std::span(first).subspan(3), -1);
+    first[2] = 9;
+    second[2] = last;
+    const Probe probe{.keys = {Int32s(first), Int64s(second)}, .selection = nullptr};
+    EXPECT_EQ(MatchIds(**table, FindAll(**table, probe, arrow::default_memory_pool(), &profile)),
+              Reference(data, probe));
+    testing::ExpectRuntimeChoice(profile, "composite_filter", "selective",
+                                 plan::TraceOutcome::kApplied);
+  }
+}
+
 TEST_F(JoinTableTest, CompositeFilterKeepsDuplicateMatchesAndRespectsSelection) {
   BuildData data({LogicalType::kInteger, LogicalType::kInteger});
   data.Add(0, {Int32s({1, 1, 2, std::nullopt}), Int32s({2, 2, 1, 2})});

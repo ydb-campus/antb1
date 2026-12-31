@@ -2266,7 +2266,9 @@ with none of them beside it is a filter the run declined.
   - `composite_filter_tested` and `composite_filter_rejected` count eligible rows tested by a hashed join's
     two-integer-key Bloom filter and the definite misses it skipped. `composite_filter_bypassed_batches`
     counts batches that had a filter but did not use it. The probe samples selected hashes across the batch.
-    A build of up to 1,048,576 rows can reserve at most 2 MiB for this filter. On an allocation failure,
+    A build of up to 1,048,576 rows can reserve at most 2 MiB for this filter. The `speculative_build`
+    trace records `insertions`, the number of hashes added after skipping duplicates where profitable.
+    On an allocation failure,
     a query that reserved filter memory retries without composite filters or speculative probe lookahead;
   - a two-key join can also supply a scan with an exact bitmap of one component. This is a fallback
     when the scan has no other row filter. The probe must have at least 16,777,216 rows in the

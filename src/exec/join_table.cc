@@ -1460,16 +1460,48 @@ arrow::Status JoinTable::MakeCompositeFilter(const Segments& segments,
     return filter.status().IsOutOfMemory() ? arrow::Status::OK() : filter.status();
   }
   if (*filter != nullptr) {
-    // Probes test the routing hash even when the directory stores exact pairs.
-    for (const auto& partition : segments) {
+    std::size_t insertions = 0;
+    for (std::size_t p = 0; p < kJoinPartitions; ++p) {
+      const Directory& directory = directories_[p];
+      const auto& slots = directory.slots;
+      if (!packed_integer_pair_) {
+        // The directory already holds one routing hash per distinct key.
+        for (const KeySlot& slot : slots) {
+          (*filter)->Add(slot.word);
+        }
+        (*filter)->Add(directory.unique_words);
+        insertions += slots.size() + directory.unique_words.size();
+        continue;
+      }
+
+      // Packed words are not routing hashes. For heavily repeated pairs, look up the
+      // first row of each slot in the partition's chunk-ordered runs. Charge eight
+      // sequential insertions per binary search step to favor streaming near uniqueness.
+      const auto& partition = segments[p];
+      const std::size_t lookup_cost = 8 * Narrow<std::size_t>(std::bit_width(partition.size()));
+      if (!slots.empty() && slots.size() * lookup_cost <= slots.back().end - slots.front().begin) {
+        for (const KeySlot& slot : slots) {
+          const JoinRowRef ref = rows_[slot.begin];
+          const auto run = std::ranges::lower_bound(partition, ref.chunk, {}, &Segment::chunk);
+          ANTB1_DCHECK(run != partition.end());
+          ANTB1_DCHECK(run->chunk == ref.chunk);
+          ANTB1_DCHECK(ref.row >= run->begin);
+          ANTB1_DCHECK(ref.row < run->end);
+          (*filter)->Add(run->hashes[ref.row - run->begin]);
+        }
+        insertions += slots.size();
+        continue;
+      }
       for (const Segment& segment : partition) {
         (*filter)->Add(std::span(segment.hashes, segment.end - segment.begin));
+        insertions += segment.end - segment.begin;
       }
     }
     composite_filter_ = std::move(*filter);
     speculative_memory_used->store(true, std::memory_order_relaxed);
-    TraceChoice(profile, "runtime", "composite_filter", plan::TraceOutcome::kApplied,
-                "speculative_build", {{"rows", rows_.size()}, {"limit", kMaxCompositeFilterRows}});
+    TraceChoice(
+        profile, "runtime", "composite_filter", plan::TraceOutcome::kApplied, "speculative_build",
+        {{"rows", rows_.size()}, {"limit", kMaxCompositeFilterRows}, {"insertions", insertions}});
   }
   return arrow::Status::OK();
 }
