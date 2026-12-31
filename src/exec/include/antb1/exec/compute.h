@@ -22,12 +22,12 @@ arrow::Result<std::shared_ptr<arrow::Array>> EvaluateExpr(const plan::Expr& expr
                                                           arrow::MemoryPool* pool);
 
 // Appends one column per expression to the selected rows of its input. Output: the input fields,
-// then the expressions' types; batches without a selection.
+// then the expressions' types. Output is compact unless the consumer accepts selections.
 class ComputeOperator final : public Operator {
  public:
   // When supplied, live_input contains every input column read here or by the consumer.
   ComputeOperator(std::unique_ptr<Operator> input, std::vector<plan::ExprPtr> exprs,
-                  std::vector<int> live_input = {});
+                  std::vector<int> live_input = {}, bool allow_selection = false);
 
   [[nodiscard]] const std::shared_ptr<arrow::Schema>& output_schema() const override {
     return schema_;
@@ -41,6 +41,7 @@ class ComputeOperator final : public Operator {
   std::unique_ptr<Operator> input_;
   std::vector<plan::ExprPtr> exprs_;
   std::vector<int> live_input_;
+  bool allow_selection_;
   std::shared_ptr<arrow::Schema> schema_;
   arrow::MemoryPool* pool_ = arrow::default_memory_pool();
 };

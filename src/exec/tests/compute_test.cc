@@ -641,6 +641,124 @@ TEST_F(ComputeTest, DecimalProgramScalarDivisionFitsOneValuesBuffer) {
   check(Arith(ArithOp::kMultiply, x, factor, LogicalType::Decimal(18, 4)), -0.0575 / 3);
 }
 
+// Inspect the batch directly since Drain would compact any surviving selection.
+arrow::Result<Batch> SelectedDecimalQuotient(
+    const Batch& input, int divisor, bool allow_selection,
+    arrow::MemoryPool* pool = arrow::default_memory_pool()) {
+  const auto type = LogicalType::Decimal(18, 2);
+  const auto sum = Arith(ArithOp::kAdd, ColumnAt(0, type), ColumnAt(1, type), type);
+  const auto quotient = Arith(ArithOp::kDivide, sum, ConstantOf(divisor, LogicalType::kInteger),
+                              LogicalType::kDouble);
+  auto source =
+      std::make_unique<testing::ScriptedSource>(input.data->schema(), std::vector<Batch>{input});
+  ComputeOperator op(std::move(source), {quotient}, {0, 1}, allow_selection);
+  ExecContext ctx{.pool = pool};
+  ARROW_RETURN_NOT_OK(op.Open(ctx));
+  auto result = op.Next();
+  ARROW_RETURN_NOT_OK(op.Close());
+  return result;
+}
+
+TEST_F(ComputeTest, GroupedDecimalQuotientKeepsTheSelectionSeparateFromOperandNulls) {
+  const auto type = LogicalType::Decimal(18, 2);
+  // The inputs and the mask all have different bit offsets. The rejected second row
+  // would overflow. Both selected NULLs must still contribute their grouping keys.
+  const auto left = Decimals(type, {"99", "10", "999999999999999999", std::nullopt, "4", "0", "9",
+                                    "0", "7", "-24"})
+                        ->Slice(1);
+  const auto right =
+      Decimals(type, {"99", "99", "13", "1", "7", std::nullopt, "4", "8", "-9", "4", "1"})
+          ->Slice(2);
+  const auto mask =
+      Bools({false, true, false, true, false, true, true, false, true, false, false, true});
+  const Batch input{.data = BatchOf({left, right}),
+                    .selection = std::static_pointer_cast<arrow::BooleanArray>(mask->Slice(3))};
+  // Nine DOUBLEs rounded to 128 bytes and one 64-byte bitmap fit in the query pool.
+  MemoryBudget budget(128 + 64);
+  const auto result = SelectedDecimalQuotient(input, 3, true, &budget);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_FALSE(result->end());
+  ASSERT_NE(result->selection, nullptr);
+  EXPECT_EQ(budget.bytes_allocated(), 128 + 64);
+  EXPECT_TRUE(
+      result->selection->Equals(Bools({true, false, true, true, false, true, false, false, true})));
+  EXPECT_EQ(result->data->column(0), left);
+  EXPECT_EQ(result->data->column(1), right);
+  EXPECT_TRUE(result->data->ValidateFull().ok());
+  const auto compact = Materialize(*result, arrow::default_memory_pool());
+  ASSERT_TRUE(compact.ok()) << compact.status();
+  EXPECT_TRUE((*compact)->column(2)->Equals(
+      Doubles({0.23 / 3, std::nullopt, std::nullopt, 0.17 / 3, -0.23 / 3})));
+}
+
+TEST_F(ComputeTest, GroupedDecimalQuotientReleasesTheFullBufferBeforeRetrying) {
+  constexpr int64_t kRows = 1024;
+  const auto values =
+      Decimals(LogicalType::Decimal(18, 2), std::vector<std::optional<std::string>>(kRows, "150"));
+  std::vector<std::optional<bool>> mask(kRows, false);
+  for (std::size_t i = 0; i < mask.size(); i += 4) {
+    mask[i] = true;
+  }
+  const Batch input{.data = BatchOf({values, values}), .selection = Bools(mask)};
+  // The full DOUBLE buffer fits, but its validity bitmap does not. After releasing it,
+  // two compact inputs and the compact quotient all fit in the same budget.
+  MemoryBudget budget(kRows * 8);
+  {
+    const auto result = SelectedDecimalQuotient(input, 3, true, &budget);
+    ASSERT_TRUE(result.ok()) << result.status();
+    ASSERT_FALSE(result->end());
+    EXPECT_EQ(budget.max_memory(), kRows * 8);
+    EXPECT_EQ(result->selection, nullptr);
+    EXPECT_TRUE(result->data->column(2)->Equals(
+        Doubles(std::vector<std::optional<double>>(kRows / 4, 1.0))));
+  }
+  EXPECT_EQ(budget.bytes_allocated(), 0);
+}
+
+TEST_F(ComputeTest, GroupedDecimalQuotientReportsTheFirstSelectedOverflow) {
+  const auto type = LogicalType::Decimal(18, 2);
+  const Batch input{
+      .data = BatchOf({Decimals(type, {"999999999999999999", "2", "999999999999999999"}),
+                       Decimals(type, {"1", "3", "7"})}),
+      .selection = Bools({false, true, true})};
+  const auto result = SelectedDecimalQuotient(input, 3, true);
+  EXPECT_TRUE(result.status().IsExecutionError()) << result.status();
+  EXPECT_TRUE(result.status().message().starts_with(
+      "Overflow in addition of DECIMAL(18) (999999999999999999 + 7)"));
+}
+
+TEST_F(ComputeTest, GroupedDecimalQuotientFallsBackToCompaction) {
+  const auto type = LogicalType::Decimal(18, 2);
+  Batch input{
+      .data = BatchOf({Decimals(type, {"10", "999999999999999999", "1", "2", "3", "4", "5", "-24"}),
+                       Decimals(type, {"13", "1", "1", "1", "1", "1", "1", "1"})}),
+      .selection = Bools({true, false, false, false, false, false, false, true})};
+  const auto ordinary = SelectedDecimalQuotient(input, 3, false);
+  ASSERT_TRUE(ordinary.ok()) << ordinary.status();
+  ASSERT_FALSE(ordinary->end());
+  EXPECT_EQ(ordinary->selection, nullptr);
+  EXPECT_TRUE(ordinary->data->column(2)->Equals(Doubles({0.23 / 3, -0.23 / 3})));
+
+  const auto zero = SelectedDecimalQuotient(input, 0, true);
+  ASSERT_TRUE(zero.ok()) << zero.status();
+  ASSERT_FALSE(zero->end());
+  EXPECT_EQ(zero->selection, nullptr);
+  const double infinity = std::numeric_limits<double>::infinity();
+  EXPECT_TRUE(zero->data->column(2)->Equals(Doubles({infinity, -infinity})));
+
+  // Exactly one quarter is dense enough. With just one survivor, compact first.
+  const auto dense = SelectedDecimalQuotient(input, 3, true);
+  ASSERT_TRUE(dense.ok()) << dense.status();
+  ASSERT_NE(dense->selection, nullptr);
+  EXPECT_TRUE(dense->selection->Equals(input.selection));
+  input.selection = Bools({true, false, false, false, false, false, false, false});
+  const auto sparse = SelectedDecimalQuotient(input, 3, true);
+  ASSERT_TRUE(sparse.ok()) << sparse.status();
+  ASSERT_FALSE(sparse->end());
+  EXPECT_EQ(sparse->selection, nullptr);
+  EXPECT_TRUE(sparse->data->column(2)->Equals(Doubles({0.23 / 3})));
+}
+
 // A Compute appends its columns to the selected rows only: a row a filter dropped is never
 // computed, so it cannot overflow.
 TEST_F(ComputeTest, ComputesOnlyTheSelectedRows) {

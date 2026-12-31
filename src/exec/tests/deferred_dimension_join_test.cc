@@ -196,7 +196,8 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
       "CASE WHEN CAST(f.reading AS BIGINT)=l.band-7 THEN -f.reading ELSE f.reading END";
 
   static std::string BandSumQuery(std::string_view left, std::string_view right,
-                                  std::string_view argument = "f.reading*l.weight") {
+                                  std::string_view argument = "f.reading*l.weight",
+                                  int first_band = 7) {
     const auto stream = [argument](std::string_view dimension, int band) {
       return std::format(
           "SELECT d.code,d.site,l.band,SUM({}) AS total FROM packets f "
@@ -207,7 +208,7 @@ class DeferredDimensionJoinTest : public testing::ExecTest {
     return std::format(
         "WITH a AS ({}), b AS ({}) SELECT a.code,a.total,b.total FROM a JOIN b "
         "ON a.code=b.code ORDER BY a.code,a.total,b.total LIMIT 20",
-        stream(left, 7), stream(right, 9));
+        stream(left, first_band), stream(right, 9));
   }
 
   static std::string TaggedQuery(std::string_view second_table) {
@@ -614,6 +615,47 @@ TEST_F(DeferredDimensionJoinTest, SharesOneScanButKeepsIndependentDoubleSumsPerB
   ASSERT_GE(disabled.children().size(), 2U);
   EXPECT_NE(disabled.children()[1]->name(), "SharedGroupPartitions");
   EXPECT_EQ(packets->scanned_parts().size() - before, 6U);
+}
+
+TEST_F(DeferredDimensionJoinTest, KeepsLookupMissesOutOfZeroBandAfterDecimalDivision) {
+  const auto sensors = Sensors(2, "a", "yard");
+  sensors->set_claimed_rows(32);
+  ASSERT_TRUE(catalog_.Register("sensors", sensors).ok());
+
+  // Channel 1 has no match. Its square would overflow, and its placeholder band is zero.
+  // Even a NULL quotient would create a spurious pair for slot 2 if the split lost the mask.
+  const auto readings =
+      testing::Decimals(12, 2, {"600", "999999999999", "1000", "400", "200", std::nullopt});
+  const auto schema =
+      arrow::schema({arrow::field("slot", arrow::int64()), arrow::field("channel", arrow::int64()),
+                     arrow::field("reading", readings->type())});
+  const auto batch = arrow::RecordBatch::Make(
+      schema, 6, {Int64s({1, 2, 1, 2, 1, 1}), Int64s({0, 1, 2, 2, 0, 2}), readings});
+  const auto packets = std::make_shared<MemoryTable>(schema, arrow::RecordBatchVector{batch}, true);
+  packets->set_claimed_rows(20'000'000);
+  ASSERT_TRUE(catalog_.Register("packets", packets).ok());
+  const auto lookup = arrow::schema(
+      {arrow::field("channel", arrow::int64()), arrow::field("band", arrow::int64())});
+  const auto bands = arrow::RecordBatch::Make(lookup, 2, {Int64s({0, 2}), Int64s({0, 9})});
+  const auto lookup_table =
+      std::make_shared<MemoryTable>(lookup, arrow::RecordBatchVector{bands}, true);
+  ASSERT_TRUE(catalog_.Register("bands", lookup_table).ok());
+
+  ProfileNode profile;
+  const auto query = BandSumQuery("sensors", "sensors", "f.reading*f.reading/2", /*first_band=*/0);
+  const auto result = Execute(query, profile, 32);
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_EQ((*result)->num_rows(), 1);
+  EXPECT_EQ((*result)->column(1)->GetScalar(0).ValueOrDie()->ToString(), "20");
+  EXPECT_EQ((*result)->column(2)->GetScalar(0).ValueOrDie()->ToString(), "50");
+  EXPECT_EQ(MetricOf(profile, "dimension_verified"), 1);
+  EXPECT_EQ(MetricSum(profile, "shared_fallbacks"), 0);
+  const auto* producer = FindSharedProducer(profile);
+  ASSERT_NE(producer, nullptr);
+  EXPECT_EQ(MetricSum(*producer, "one_pass_lookup_rows"), 5);
+  EXPECT_EQ(MetricSum(*producer, "selected_quotient_batches"), 1);
+  EXPECT_EQ(MetricOf(*producer, "local_rows"), 5);
+  EXPECT_EQ(MetricOf(*producer, "local_groups"), 3);
 }
 
 TEST_F(DeferredDimensionJoinTest, CompactsSparseIntegerMatchesBeforeComputingDoubleSums) {
