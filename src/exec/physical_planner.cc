@@ -3838,8 +3838,10 @@ struct Builder {
     if (!part.has_value()) {  // over a whole input (an aggregation, a sort): batches in parallel
       return std::make_unique<ParallelComputeOperator>(std::move(input), node.exprs);
     }
+    // Only the split grouped lookup consumes the computed column with a join selection.
     return std::make_unique<ComputeOperator>(
-        std::move(input), node.exprs, compact ? builds->live_compute_input : std::vector<int>{});
+        std::move(input), node.exprs, compact ? builds->live_compute_input : std::vector<int>{},
+        /*allow_selection=*/compact && builds->grouped_lookup.has_value());
   }
   OperatorResult operator()(const plan::ProjectNode& node) const {
     Name("Project");

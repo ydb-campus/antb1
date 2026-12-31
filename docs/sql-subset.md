@@ -2385,6 +2385,9 @@ with none of them beside it is a filter the run declined.
     a computed DOUBLE `SUM` when the join key is also BIGINT and the expression needs no other
     build columns. Only matched rows reach the expression. For a direct BIGINT lookup,
     `one_pass_lookup_rows` counts matches whose key and selection bit were produced during the probe.
+    `selected_quotient_batches` counts batches where `Compute` evaluates a DECIMAL expression
+    divided by a constant directly on selected rows. Each aggregate reader intersects its own
+    filter with the lookup selection, preserving matches whose expression evaluates to NULL.
   - `GroupedFullJoinCounts` looks up the smaller set of grouped integer keys in the other side's
     index for each partition. `group_lookup_rows` counts keys submitted for lookup, including
     misses and keys containing NULL. Each partition contributes the smaller of its two group

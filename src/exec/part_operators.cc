@@ -21,6 +21,7 @@
 #include <arrow/api.h>
 #include <arrow/array/concatenate.h>
 #include <arrow/compute/api_vector.h>
+#include <arrow/compute/exec.h>
 #include <arrow/stl_allocator.h>
 #include <arrow/util/thread_pool.h>
 
@@ -979,9 +980,15 @@ arrow::Result<int64_t> RouteShortParts(PartGrouper& grouper, const PartPipeline&
 // Every lookup match belongs to exactly one reader. Keep the original row order within
 // each part, including duplicate matches to a fact row.
 arrow::Status AddPartition(PartGrouper& grouper, const PredicateEvaluator& predicate,
-                           const std::shared_ptr<arrow::RecordBatch>& rows, arrow::MemoryPool* pool,
-                           ProfileNode* profile) {
+                           const Batch& batch, arrow::MemoryPool* pool, ProfileNode* profile) {
+  const auto& rows = batch.data;
   ARROW_ASSIGN_OR_RAISE(auto selected, predicate.Evaluate(*rows, pool, /*kleene=*/false));
+  if (batch.selection != nullptr) {
+    // Unmatched lookup slots contain zero, which can itself be a reader's key.
+    arrow::compute::ExecContext kernels(pool);
+    ARROW_ASSIGN_OR_RAISE(
+        selected, arrow::compute::CallFunction("and", {batch.selection, selected}, &kernels));
+  }
   auto mask = std::static_pointer_cast<arrow::BooleanArray>(selected.make_array());
   const int64_t count = mask->true_count();
   if (count == 0) {
@@ -1167,9 +1174,9 @@ arrow::Status PartGroupAggregateOperator::OpenHash(const ExecContext& ctx) {
                                                            layout, nullptr, profile));
       ARROW_RETURN_NOT_OK(RunPart(
           *pipeline, begin, part_ctx, stop, reads, [&](const Batch& batch) -> arrow::Result<bool> {
-            ARROW_ASSIGN_OR_RAISE(auto rows, Materialize(batch, part_ctx.pool));
-            ARROW_RETURN_NOT_OK(AddPartition(grouper, predicates[0], rows, part_ctx.pool, profile));
-            ARROW_RETURN_NOT_OK(AddPartition(second, predicates[1], rows, part_ctx.pool, profile));
+            ARROW_RETURN_NOT_OK(
+                AddPartition(grouper, predicates[0], batch, part_ctx.pool, profile));
+            ARROW_RETURN_NOT_OK(AddPartition(second, predicates[1], batch, part_ctx.pool, profile));
             return true;
           }));
       ARROW_ASSIGN_OR_RAISE(result.second, second.Finish(profile));

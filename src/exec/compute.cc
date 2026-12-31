@@ -30,6 +30,7 @@
 #include "antb1/common/narrow.h"
 #include "antb1/exec/case_mapping.h"
 #include "antb1/exec/filter.h"
+#include "antb1/exec/profile.h"
 #include "antb1/plan/literal.h"
 #include "antb1/plan/logical_plan.h"
 #include "antb1/plan/types.h"
@@ -821,13 +822,18 @@ int64_t StoreNarrowProgramPrefix(const DecimalProgram& program, int64_t rows,
   return rows;
 }
 
-// A row is valid only if every operand is valid. Build the result's bitmap directly in
+// A row is valid only if selected and every operand is valid. Build the result's bitmap directly in
 // the query pool so it outlives the input arrays, even for one nullable column. Each
 // input may start at a different bit offset. All-valid batches need no bitmap.
-arrow::Result<std::shared_ptr<arrow::Buffer>> ProgramValidity(const DecimalProgram& program,
-                                                              int64_t rows,
-                                                              arrow::MemoryPool* pool) {
+arrow::Result<std::shared_ptr<arrow::Buffer>> ProgramValidity(
+    const DecimalProgram& program, int64_t rows, arrow::MemoryPool* pool,
+    const arrow::BooleanArray* selection) {
   std::shared_ptr<arrow::Buffer> bitmap;
+  if (selection != nullptr) {
+    // Keep the original selection intact: a selected NULL still contributes a group.
+    ARROW_ASSIGN_OR_RAISE(bitmap, arrow::internal::CopyBitmap(pool, selection->values()->data(),
+                                                              selection->offset(), rows));
+  }
   for (const auto& operand : program.columns) {
     const auto& column = *operand.array;
     if (column.null_count() == 0) {
@@ -847,7 +853,8 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> ProgramValidity(const DecimalProgr
 template <ProgramOutput Output>
 arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t rows,
                                        const std::shared_ptr<arrow::DataType>& type,
-                                       arrow::MemoryPool* pool, double divisor = 1.0);
+                                       arrow::MemoryPool* pool, double divisor = 1.0,
+                                       const arrow::BooleanArray* selection = nullptr);
 
 arrow::Result<ArrayPtr> RunDecimalProgram(const DecimalProgram& program, int64_t rows,
                                           plan::LogicalType result, arrow::MemoryPool* pool) {
@@ -862,7 +869,8 @@ arrow::Result<ArrayPtr> RunDecimalProgram(const DecimalProgram& program, int64_t
 template <ProgramOutput Output>
 arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t rows,
                                        const std::shared_ptr<arrow::DataType>& type,
-                                       arrow::MemoryPool* pool, double divisor) {
+                                       arrow::MemoryPool* pool, double divisor,
+                                       const arrow::BooleanArray* selection) {
   constexpr bool kNarrow = Output != ProgramOutput::kDecimal128;
   constexpr int64_t kWidth = kNarrow ? 8 : 16;
   if (rows < 0 || rows > std::numeric_limits<int64_t>::max() / kWidth) {
@@ -870,7 +878,7 @@ arrow::Result<ArrayPtr> RunProgramInto(const DecimalProgram& program, int64_t ro
   }
   ARROW_ASSIGN_OR_RAISE(std::shared_ptr<arrow::Buffer> values,
                         arrow::AllocateBuffer(rows * kWidth, pool));
-  ARROW_ASSIGN_OR_RAISE(auto bitmap, ProgramValidity(program, rows, pool));
+  ARROW_ASSIGN_OR_RAISE(auto bitmap, ProgramValidity(program, rows, pool, selection));
   const auto* valid = bitmap == nullptr ? nullptr : bitmap->data();
   int64_t null_count = 0;
   std::uint8_t* out = values->mutable_data();
@@ -2050,7 +2058,8 @@ struct Evaluator {
 
   // A null result leaves the DECIMAL cast and scalar division to the usual kernels.
   arrow::Result<ArrayPtr> TryDecimalQuotient(const plan::Expr& numerator,
-                                             const arrow::DoubleScalar& divisor) const {
+                                             const arrow::DoubleScalar& divisor,
+                                             const arrow::BooleanArray* selection = nullptr) const {
     if (!divisor.is_valid || !std::isfinite(divisor.value) || divisor.value == 0 ||
         numerator.type.width() > kMaxNarrowDigits ||
         !std::holds_alternative<plan::ArithExpr>(numerator.node) || Reused(numerator) != nullptr) {
@@ -2062,7 +2071,7 @@ struct Evaluator {
       return nullptr;
     }
     return RunProgramInto<ProgramOutput::kQuotient>(program, row_count, arrow::float64(), pool,
-                                                    divisor.value);
+                                                    divisor.value, selection);
   }
 
   arrow::Result<ArrayPtr> Evaluate(const plan::ArithExpr& arith, const plan::Expr& e) const {
@@ -2633,6 +2642,34 @@ arrow::FieldVector ComputedFields(const arrow::Schema& input,
   return fields;
 }
 
+// Only the checked program skips rejected rows. If it declines (including on overflow),
+// compact before invoking the ordinary kernels so they never see a rejected operand.
+arrow::Result<ArrayPtr> TrySelectedQuotient(const plan::Expr& expr, const Batch& in,
+                                            arrow::MemoryPool* pool) {
+  const auto* divide = std::get_if<plan::ArithExpr>(&expr.node);
+  if (divide == nullptr || divide->op != plan::ArithOp::kDivide ||
+      expr.type != plan::LogicalType::kDouble ||
+      divide->left->type != plan::LogicalType::kDecimal) {
+    return nullptr;
+  }
+  const int64_t rows = in.data->num_rows();
+  // For sparse matches even copying three live columns plus the result is cheaper
+  // than allocating a DOUBLE for every probe row.
+  if (rows == 0 || in.selection->length() != rows || in.selection->null_count() != 0 ||
+      in.selected_rows() <= (rows - 1) / 4) {
+    return nullptr;
+  }
+  arrow::compute::ExecContext ctx(pool);
+  const Evaluator evaluator{
+      .columns = in.data->columns(), .row_count = rows, .pool = pool, .ctx = &ctx, .computed = {}};
+  ARROW_ASSIGN_OR_RAISE(auto divisor, evaluator.ScalarOperand(*divide->right, arrow::float64()));
+  if (!divisor) {
+    return nullptr;
+  }
+  return evaluator.TryDecimalQuotient(*divide->left, divisor->scalar_as<arrow::DoubleScalar>(),
+                                      in.selection.get());
+}
+
 // Compact the columns the compute and its aggregate actually read. Keep typed placeholders
 // in the other slots so resolved expression and aggregate indices still name the same fields.
 arrow::Result<Batch> MaterializeLive(const Batch& in, const std::vector<int>& live,
@@ -2694,10 +2731,11 @@ arrow::Result<Batch> ComputeBatch(const Batch& in, const std::vector<plan::ExprP
 }
 
 ComputeOperator::ComputeOperator(std::unique_ptr<Operator> input, std::vector<plan::ExprPtr> exprs,
-                                 std::vector<int> live_input)
+                                 std::vector<int> live_input, bool allow_selection)
     : input_(std::move(input)),
       exprs_(std::move(exprs)),
       live_input_(std::move(live_input)),
+      allow_selection_(allow_selection),
       schema_(ComputedSchema(*input_->output_schema(), exprs_)) {}
 
 arrow::Status ComputeOperator::Open(ExecContext& ctx) {
@@ -2711,6 +2749,23 @@ arrow::Result<Batch> ComputeOperator::Next() {
     return in;
   }
   if (in.selection != nullptr && !live_input_.empty()) {
+    if (allow_selection_ && exprs_.size() == 1) {
+      auto values = TrySelectedQuotient(*exprs_.front(), in, pool_);
+      if (values.ok() && *values != nullptr) {
+        arrow::ArrayVector columns = in.data->columns();
+        columns.push_back(std::move(*values));
+        if (profile() != nullptr) {
+          profile()->Add("selected_quotient_batches", MetricUnit::kCount, 1);
+        }
+        return Batch{
+            .data = arrow::RecordBatch::Make(schema_, in.data->num_rows(), std::move(columns)),
+            .selection = std::move(in.selection)};
+      }
+      // A compact result may still fit when the full probe buffer did not.
+      if (!values.ok() && !values.status().IsOutOfMemory()) {
+        return values.status();
+      }
+    }
     ARROW_ASSIGN_OR_RAISE(in, MaterializeLive(in, live_input_, pool_));
   }
   return ComputeBatch(in, exprs_, schema_, pool_);
