@@ -1027,6 +1027,59 @@ TEST_F(JoinTableTest, KeysOfEveryTypeAndSeveralColumns) {
   }
 }
 
+TEST_F(JoinTableTest, PackedIntegerPairsKeepSignedEndpointsAndDuplicateOrder) {
+  constexpr int64_t kMin = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int32_t>::max();
+  BuildData data({LogicalType::kBigInt, LogicalType::kBigInt});
+  data.Add(0, {Int64s({kMin, kMax, -1, 0}), Int64s({kMax, kMin, -1, 0})})
+      .Add(1, {Int64s({kMin, std::nullopt}), Int64s({kMax, 0})});
+  const auto table = BuildTable(data, nullptr, {1, 0});
+  ASSERT_TRUE(table.ok()) << table.status();
+  EXPECT_TRUE((*table)->packed_integer_pair());
+  EXPECT_FALSE((*table)->unique());
+  // The two out-of-range probes have the same low bits as (kMin, kMax).
+  const Probe probe{.keys = {Int64s({kMin, kMax, -1, 0, kMax + 1, kMin, std::nullopt}),
+                             Int64s({kMax, kMin, -1, 0, kMax, kMin - 1, 0})},
+                    .selection = nullptr};
+  EXPECT_EQ(Matches(**table, probe), (Ids{{0, 4}, {1}, {2}, {3}, {}, {}, {}}));
+  // These wide values route to the same bucket as (0, 0) and would alias it
+  // if either half were truncated. Probe sliced columns under a sparse mask.
+  constexpr int64_t kHigh = std::uint64_t{1} << 34U;
+  constexpr int64_t kLow = std::uint64_t{1} << 35U;
+  const Probe sparse{.keys = {Int64s({1, 0, 0, 0, kHigh, 0, 0, 0, 0, 0, 0, 0, 0})->Slice(1),
+                              Int64s({1, 0, 0, 0, 0, 0, 0, 0, kLow, 0, 0, 0, 0})->Slice(1)},
+                     .selection = Bools({false, false, false, true, false, false, false, true,
+                                         false, false, false, true})};
+  Ids expected(12);
+  expected.back() = {3};
+  EXPECT_EQ(Matches(**table, sparse), expected);
+}
+
+TEST_F(JoinTableTest, PackedIntegerPairsRequireNarrowBuildValuesAndOrdinaryEquality) {
+  constexpr int64_t kWide = std::uint64_t{1} << 32U;
+  BuildData data({LogicalType::kInteger, LogicalType::kBigInt});
+  data.Add(0, {Int32s({7, 7}), Int64s({0, std::nullopt})});
+  const Probe probe{.keys = {Int32s({7, 7, 7}), Int64s({0, kWide, std::nullopt})},
+                    .selection = nullptr};
+  for (const bool null_equal : {false, true}) {
+    const auto spec =
+        JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {false, null_equal});
+    ASSERT_TRUE(spec.ok()) << spec.status();
+    const auto parts = MakeParts(data, *spec);
+    ASSERT_TRUE(parts.ok()) << parts.status();
+    const auto table = Assemble(*spec, *parts, nullptr);
+    ASSERT_TRUE(table.ok()) << table.status();
+    EXPECT_EQ((*table)->packed_integer_pair(), !null_equal);
+    EXPECT_EQ(Matches(**table, probe), Reference(data, probe, {false, null_equal}));
+  }
+  // The last part adds a distinct key that would alias (7, 0) after truncation.
+  data.Add(1, {Int32s({7}), Int64s({kWide})});
+  const auto wide = BuildTable(data, nullptr);
+  ASSERT_TRUE(wide.ok()) << wide.status();
+  EXPECT_FALSE((*wide)->packed_integer_pair());
+  EXPECT_EQ(Matches(**wide, probe), (Ids{{0}, {2}, {}}));
+}
+
 TEST_F(JoinTableTest, GroupedDatesNeedTheWholeKey) {
   BuildData data({LogicalType::kBigInt, LogicalType::kDate});
   data.Add(0, {Int64s({1, 1, 2}), Dates({7, 8, 8})});
@@ -1091,6 +1144,7 @@ TEST_F(JoinTableTest, ProvenUniquePairsKeepEveryRowAndFeedTheCompositeFilter) {
     const auto table = Assemble(*spec, *parts, nullptr, {1, 0}, &budget, &used);
     ASSERT_TRUE(table.ok()) << table.status();
     EXPECT_TRUE(used.load());
+    EXPECT_TRUE((*table)->packed_integer_pair());
     EXPECT_TRUE((*table)->unique());
     EXPECT_EQ(Matches(**table, all), expected);
     if (!proven) {

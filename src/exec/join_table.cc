@@ -460,6 +460,11 @@ arrow::Result<std::shared_ptr<const JoinBuildSpec>> JoinBuildSpec::Keyless(
 JoinBuildPart::JoinBuildPart(std::shared_ptr<const JoinBuildSpec> spec, MemoryBudget* budget)
     : spec_(std::move(spec)), budget_(budget) {
   ANTB1_CHECK(spec_ != nullptr);
+  packed_integer_pair_ =
+      spec_->keys().size() == 2 && !spec_->any_null_equal() &&
+      std::ranges::all_of(spec_->keys(), [](const auto& key) {
+        return key.type == plan::LogicalType::kInteger || key.type == plan::LogicalType::kBigInt;
+      });
   memory_.Reset(budget);
 }
 
@@ -708,6 +713,20 @@ arrow::Status JoinBuildPart::AppendRows(const Batch& batch, arrow::MemoryPool* p
   }
   min_key_ = lowest;
   max_key_ = highest;
+  // Check only inserted rows, while the part's newly taken columns are hot. INTEGER
+  // already fits. A single wider BIGINT makes the whole table use ordinary hashes.
+  if (packed_integer_pair_) {
+    for (const auto& key : spec_->keys()) {
+      if (key.type == plan::LogicalType::kBigInt) {
+        const auto* values = piece.rows->column_data(key.index)->GetValues<int64_t>(1);
+        if (!std::ranges::all_of(std::span(values, Narrow<std::size_t>(kept)),
+                                 [](int64_t value) { return std::in_range<int32_t>(value); })) {
+          packed_integer_pair_ = false;
+          break;
+        }
+      }
+    }
+  }
   holds_null_equal_nulls_ = holds_null_equal_nulls_ || null_equal_nulls;
   pieces_.push_back(std::move(piece));
   hash_bytes_ += hash_bytes;
@@ -961,6 +980,30 @@ std::span<const JoinTable::KeyView> JoinTable::ChunkKeys(std::uint32_t chunk) co
   return std::span<const KeyView>(chunk_keys_).subspan(chunk * keys, keys);
 }
 
+// Build rows have already passed the range check. A wider probe cannot match,
+// even if its low bits agree. Both halves are values, with no reserved sentinel.
+std::optional<std::uint64_t> JoinTable::PackIntegerPair(std::span<const KeyView> keys,
+                                                        int64_t row) const {
+  const auto read = [&](std::size_t k) -> std::optional<int32_t> {
+    const auto* bytes = keys[k].values + (row * widths_[k]);
+    if (widths_[k] == 4) {
+      int32_t value;
+      std::memcpy(&value, bytes, sizeof(value));
+      return value;
+    }
+    int64_t value;
+    std::memcpy(&value, bytes, sizeof(value));
+    return TryNarrow<int32_t>(value);
+  };
+  const auto high = read(0);
+  const auto low = read(1);
+  if (!high || !low) {
+    return std::nullopt;
+  }
+  return (std::uint64_t{std::bit_cast<std::uint32_t>(*high)} << 32U) |
+         std::bit_cast<std::uint32_t>(*low);
+}
+
 // Equal means equal bytes, so every row of a key's range holds its probe rows' key bytes: a semi or
 // anti join whose deterministic residuals read no build column but the keys meets one candidate per
 // probe row (hash_join.h's candidates_alike_). An equality that normalized or collated would end
@@ -1203,7 +1246,13 @@ arrow::Status JoinTable::Build(std::span<const std::shared_ptr<const JoinBuildPa
   if (direct) {
     ARROW_RETURN_NOT_OK(BuildDirect(parts, segments, range_width, build_executor));
   } else {
+    packed_integer_pair_ = num_rows > 0 && std::ranges::all_of(parts, [](const auto& part) {
+                             return part->packed_integer_pair_;
+                           });
     ARROW_RETURN_NOT_OK(BuildHashed(segments, executor));
+    if (profile != nullptr && packed_integer_pair_) {
+      profile->Max("packed_integer_pair", MetricUnit::kCount, 1);
+    }
     if (profile != nullptr && spec_->proven_unique() && !rows_.empty()) {
       profile->Max("proven_unique", MetricUnit::kCount, 1);
     }
@@ -1394,7 +1443,8 @@ std::optional<JoinTable::KeyRanges> JoinTable::CompositeRanges() const {
   return ranges;
 }
 
-arrow::Status JoinTable::MakeCompositeFilter(std::atomic<bool>* speculative_memory_used,
+arrow::Status JoinTable::MakeCompositeFilter(const Segments& segments,
+                                             std::atomic<bool>* speculative_memory_used,
                                              ProfileNode* profile) {
   // Two integer keys are the measured shape. At most 1M build rows cap the filter at 2 MiB.
   if (speculative_memory_used == nullptr || layout_ != Layout::kHashed ||
@@ -1410,12 +1460,10 @@ arrow::Status JoinTable::MakeCompositeFilter(std::atomic<bool>* speculative_memo
     return filter.status().IsOutOfMemory() ? arrow::Status::OK() : filter.status();
   }
   if (*filter != nullptr) {
-    for (const Directory& directory : directories_) {
-      for (const KeySlot& slot : directory.slots) {
-        (*filter)->Add(slot.hash);
-      }
-      for (const auto hash : directory.unique_hashes) {
-        (*filter)->Add(hash);
+    // Probes test the routing hash even when the directory stores exact pairs.
+    for (const auto& partition : segments) {
+      for (const Segment& segment : partition) {
+        (*filter)->Add(std::span(segment.hashes, segment.end - segment.begin));
       }
     }
     composite_filter_ = std::move(*filter);
@@ -1441,17 +1489,17 @@ arrow::Status JoinTable::BuildDirectory(std::size_t partition, std::span<const S
   const auto bucket_of = [&directory](std::uint64_t hash) {
     return (hash >> kPartitionBits) & directory.mask;
   };
-  // The hashes are temporary unless each entry is known to have exactly one row.
+  // The words are temporary unless each entry is known to have exactly one row.
   MemoryReservation scratch;
   scratch.Reset(budget_);
   ARROW_RETURN_NOT_OK(
       directory.memory.Resize(Narrow<int64_t>((buckets + 2) * sizeof(std::uint32_t))));
-  auto& hash_memory = spec_->proven_unique() ? directory.memory : scratch;
+  auto& word_memory = spec_->proven_unique() ? directory.memory : scratch;
   ARROW_RETURN_NOT_OK(
-      hash_memory.Resize(hash_memory.bytes() + Narrow<int64_t>(n * sizeof(std::uint64_t))));
+      word_memory.Resize(word_memory.bytes() + Narrow<int64_t>(n * sizeof(std::uint64_t))));
   std::vector<std::uint32_t>& starts = directory.buckets;
   starts.assign(buckets + 2, 0);
-  std::vector<std::uint64_t> hashes(n);
+  std::vector<std::uint64_t> words(n);
   for (const Segment& segment : segments) {
     const std::uint32_t length = segment.end - segment.begin;
     for (std::uint32_t i = 0; i < length; ++i) {
@@ -1462,22 +1510,28 @@ arrow::Status JoinTable::BuildDirectory(std::size_t partition, std::span<const S
   // The entries in bucket order, each bucket's in (part, row) order (a stable counting sort).
   for (const Segment& segment : segments) {
     const std::uint32_t length = segment.end - segment.begin;
+    const auto keys = ChunkKeys(segment.chunk);
     for (std::uint32_t i = 0; i < length; ++i) {
       const std::uint64_t hash = segment.hashes[i];
       const std::uint32_t at = starts[bucket_of(hash) + 1]++;
       rows_[first + at] = JoinRowRef{.chunk = segment.chunk, .row = segment.begin + i};
-      hashes[at] = hash;
+      if (packed_integer_pair_) {
+        const auto pair = PackIntegerPair(keys, segment.begin + i);
+        ANTB1_CHECK(pair.has_value());  // Every part checked its inserted rows.
+        words[at] = *pair;
+      } else {
+        words[at] = hash;
+      }
     }
   }
   if (spec_->proven_unique()) {
-    // The stable scatter is already the final directory. Even distinct keys may
-    // have equal hashes, so probes still compare the actual key columns.
+    // The stable scatter is already the final directory.
     starts.pop_back();
     directory.first = first;
-    directory.unique_hashes = std::move(hashes);
+    directory.unique_words = std::move(words);
     return directory.memory.Resize(
         Narrow<int64_t>((starts.capacity() * sizeof(std::uint32_t)) +
-                        (directory.unique_hashes.capacity() * sizeof(std::uint64_t))));
+                        (directory.unique_words.capacity() * sizeof(std::uint64_t))));
   }
   // starts[b] is now bucket b's first entry. Each key's entries together, and the keys counted.
   std::vector<std::uint32_t> heads;
@@ -1491,7 +1545,7 @@ arrow::Status JoinTable::BuildDirectory(std::size_t partition, std::span<const S
     }
     ARROW_ASSIGN_OR_RAISE(
         const std::size_t bucket_keys,
-        GroupBucket(first + begin, std::span(hashes).subspan(begin, size), heads, scratch));
+        GroupBucket(first + begin, std::span(words).subspan(begin, size), heads, scratch));
     keys += bucket_keys;
   }
   // One slot per key, bucket by bucket; starts[b] becomes bucket b's first slot.
@@ -1505,17 +1559,15 @@ arrow::Status JoinTable::BuildDirectory(std::size_t partition, std::span<const S
     for (std::uint32_t at = begin; at < end;) {
       const JoinRowRef key = rows_[first + at];
       std::uint32_t stop = at + 1;
-      while (stop < end && hashes[stop] == hashes[at] &&
-             (null_equal_nulls_
-                  ? KeysEqual<true>(ChunkKeys(key.chunk), key.row, rows_[first + stop])
-                  : KeysEqual<false>(ChunkKeys(key.chunk), key.row, rows_[first + stop]))) {
+      while (stop < end && words[stop] == words[at] &&
+             EqualAfterWordMatch(key, rows_[first + stop])) {
         ++stop;
       }
       if (stop - at > 1) {
         repeats = true;
       }
       directory.slots.push_back(
-          KeySlot{.hash = hashes[at], .begin = first + at, .end = first + stop});
+          KeySlot{.word = words[at], .begin = first + at, .end = first + stop});
       at = stop;
     }
     begin = end;
@@ -1526,15 +1578,19 @@ arrow::Status JoinTable::BuildDirectory(std::size_t partition, std::span<const S
                                                  (directory.slots.capacity() * sizeof(KeySlot))));
 }
 
+bool JoinTable::EqualAfterWordMatch(JoinRowRef a, JoinRowRef b) const {
+  return packed_integer_pair_ ||
+         (null_equal_nulls_ ? KeysEqual<true>(ChunkKeys(a.chunk), a.row, b)
+                            : KeysEqual<false>(ChunkKeys(a.chunk), a.row, b));
+}
+
 arrow::Result<std::size_t> JoinTable::GroupBucket(std::uint32_t first,
-                                                  std::span<std::uint64_t> hashes,
+                                                  std::span<std::uint64_t> words,
                                                   std::vector<std::uint32_t>& heads,
                                                   MemoryReservation& scratch) {
-  const std::span<JoinRowRef> rows = std::span(rows_).subspan(first, hashes.size());
+  const std::span<JoinRowRef> rows = std::span(rows_).subspan(first, words.size());
   const auto same = [&](std::size_t a, std::size_t b) {
-    return hashes[a] == hashes[b] &&
-           (null_equal_nulls_ ? KeysEqual<true>(ChunkKeys(rows[a].chunk), rows[a].row, rows[b])
-                              : KeysEqual<false>(ChunkKeys(rows[a].chunk), rows[a].row, rows[b]));
+    return words[a] == words[b] && EqualAfterWordMatch(rows[a], rows[b]);
   };
   // The key of entry i among the keys seen before it (heads: their first entries, in the order
   // they appear), starting with the key of the entry before it; nullopt for a new key.
@@ -1595,14 +1651,14 @@ arrow::Result<std::size_t> JoinTable::GroupBucket(std::uint32_t first,
   }
   std::partial_sum(start.begin(), start.end(), start.begin());
   std::vector<JoinRowRef> sorted_rows(rows.size());
-  std::vector<std::uint64_t> sorted_hashes(rows.size());
+  std::vector<std::uint64_t> sorted_words(rows.size());
   for (std::size_t i = 0; i < rows.size(); ++i) {
     const std::uint32_t at = start[keys[i]]++;
     sorted_rows[at] = rows[i];
-    sorted_hashes[at] = hashes[i];
+    sorted_words[at] = words[i];
   }
   std::ranges::copy(sorted_rows, rows.begin());
-  std::ranges::copy(sorted_hashes, hashes.begin());
+  std::ranges::copy(sorted_words, words.begin());
   return heads.size();
 }
 
@@ -1687,7 +1743,8 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
   const KeyFilter* filter = composite_filter_.get();
   const bool use_filter = filter != nullptr && UseCompositeFilter(*filter, mask, hashed, profile);
   int64_t rejected = 0;
-  const auto probe = [&]<bool kValidity, bool kFiltered, bool kUnique = false> {
+  enum class Equality { kBytes, kValidity, kPacked };
+  const auto probe = [&]<Equality kEqual, bool kFiltered, bool kUnique = false> {
     ForEachRowHash(mask, hashed, [&](int64_t row, std::uint64_t hash) {
       if constexpr (kFiltered) {
         if (!filter->MayContain(hash)) {
@@ -1700,15 +1757,25 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
         return;
       }
       const std::uint64_t bucket = (hash >> kPartitionBits) & directory.mask;
+      std::uint64_t word = hash;
+      if constexpr (kEqual == Equality::kPacked) {
+        const auto pair = PackIntegerPair(views, row);
+        if (!pair) {
+          return;
+        }
+        word = *pair;
+      }
       for (std::uint32_t s = directory.buckets[bucket]; s < directory.buckets[bucket + 1]; ++s) {
         KeySlot slot;
         if constexpr (kUnique) {
           const auto at = directory.first + s;
-          slot = {.hash = directory.unique_hashes[s], .begin = at, .end = at + 1};
+          slot = {.word = directory.unique_words[s], .begin = at, .end = at + 1};
         } else {
           slot = directory.slots[s];
         }
-        if (slot.hash == hash && KeysEqual<kValidity>(views, row, rows_[slot.begin])) {
+        if (slot.word == word &&
+            (kEqual == Equality::kPacked ||
+             KeysEqual<kEqual == Equality::kValidity>(views, row, rows_[slot.begin]))) {
           matches[static_cast<std::size_t>(row)] =
               JoinMatches{.begin = slot.begin, .end = slot.end};
           return;
@@ -1716,23 +1783,27 @@ arrow::Status JoinTable::DoFind(std::span<const std::shared_ptr<arrow::Array>> k
       }
     });
   };
-  const auto with_validity = [&]<bool kFiltered> {
-    if (spec_->proven_unique()) {
-      probe.operator()<false, kFiltered, true>();
+  const auto lookup = [&]<bool kFiltered> {
+    if (packed_integer_pair_ && spec_->proven_unique()) {
+      probe.operator()<Equality::kPacked, kFiltered, true>();
+    } else if (packed_integer_pair_) {
+      probe.operator()<Equality::kPacked, kFiltered>();
+    } else if (spec_->proven_unique()) {
+      probe.operator()<Equality::kBytes, kFiltered, true>();
     } else if (null_equal_nulls_) {
-      probe.operator()<true, kFiltered>();
+      probe.operator()<Equality::kValidity, kFiltered>();
     } else {
-      probe.operator()<false, kFiltered>();
+      probe.operator()<Equality::kBytes, kFiltered>();
     }
   };
   if (use_filter) {
-    with_validity.operator()<true>();
+    lookup.operator()<true>();
     if (profile != nullptr) {
       profile->AddNoThrow("composite_filter_tested", MetricUnit::kCount, kept);
       profile->AddNoThrow("composite_filter_rejected", MetricUnit::kCount, rejected);
     }
   } else {
-    with_validity.operator()<false>();
+    lookup.operator()<false>();
     if (filter != nullptr && profile != nullptr) {
       profile->AddNoThrow("composite_filter_bypassed_batches", MetricUnit::kCount, 1);
     }
@@ -2185,7 +2256,8 @@ arrow::Result<std::shared_ptr<const JoinTable>> JoinTableBuilder::Finish(
         built->null_equal_nulls_ = holds_null_equal_nulls_;
         ARROW_RETURN_NOT_OK(
             built->Build(parts_, segments_, min_key_, max_key_, executor_, profile));
-        ARROW_RETURN_NOT_OK(built->MakeCompositeFilter(speculative_memory_used, profile));
+        ARROW_RETURN_NOT_OK(
+            built->MakeCompositeFilter(segments_, speculative_memory_used, profile));
         return built;
       });
   // Whatever the outcome, the parts' hashes and the runs go; a table holds the parts' rows it

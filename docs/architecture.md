@@ -693,11 +693,17 @@ The build keeps the hash partitions if the ranges would visit more than twice th
 any task would visit more than four times its fair share. Each task reports duplicates once after counting its keys.
 
 The hashed layout uses `bit_ceil(rows)` buckets per partition, selected by the hash bits above the partition's.
-Each bucket lists its distinct keys with their hash and range of rows. For an equality join on
+Each bucket lists its distinct keys with a 64-bit word and a range of rows. The word is normally a hash,
+so probes compare the key columns on a hit. For two INTEGER or BIGINT keys compared with `=`, the build
+stores the pair itself in that word if every inserted value fits a signed 32-bit integer. Probes compare
+the word directly and reject out-of-range values. Partitioning, bucket selection and Bloom filters
+still use the original hashes.
+
+For an equality join on
 both keys of a two-key GROUP BY (integer or DATE), the planner can prove that each indexed key occurs once.
 It follows direct column references through projections and windows back to the two distinct grouping positions.
-The build then keeps the hashes in bucket order and skips grouping duplicates. Entry `i` refers to row `first + i`
-in the partition starting at `first`, saving two 32-bit offsets per key. Probes still compare keys on a hash match.
+The build then keeps the words in bucket order and skips grouping duplicates. Entry `i` refers to row `first + i`
+in the partition starting at `first`, saving two 32-bit offsets per key.
 The rows stay in the parts'
 taken batches (`JoinTable::chunks`, referenced as `JoinRowRef{chunk, row}`, at most 2^32 - 1 rows), each key's rows
 together and in (part, row) order. The table keeps whether any key repeats (`unique`), whether the input had a NULL key
