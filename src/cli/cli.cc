@@ -169,26 +169,26 @@ namespace {
 struct Inputs {
   std::vector<std::string> tables;        // NAME=PATH[,PATH...]
   std::vector<std::string> column_types;  // COLUMN=DATE
-  bool clickbench = false;
-  std::string command;  // -c
-  std::string file;     // -f
-  bool interactive = false;
-  std::string format;  // --format defaults to table for query and text for explain.
-  bool timing = false;
-  bool analyze = false;    // explain --analyze
-  bool physical = false;   // explain --physical
-  bool addresses = false;  // explain --addresses
+  std::string command;                    // -c
+  std::string file;                       // -f
+  std::string format;                     // --format defaults to table (query) or text (explain).
   int64_t batch_size = engine::SessionOptions{}.batch_size;
-  int threads = 1;  // --threads (query and bench)
   // --memory-limit (query and bench); std::nullopt for commands that run no query.
   std::optional<std::string> memory_limit;
   double build_side_ratio = static_cast<double>(plan::kBuildSideRatio) /
                             100.0;  // --build-side-ratio (query, explain and bench)
   std::string join_order = "cost";  // --join-order (query, explain and bench)
   std::vector<std::string> knobs;
-  bool knobs_strict = false;
   BenchSettings bench;
   TraceSettings trace;
+  int threads = 1;  // --threads (query and bench)
+  bool clickbench = false;
+  bool interactive = false;
+  bool timing = false;
+  bool analyze = false;    // explain --analyze
+  bool physical = false;   // explain --physical
+  bool addresses = false;  // explain --addresses
+  bool knobs_strict = false;
   bool verbose = false;  // version --verbose
 };
 
