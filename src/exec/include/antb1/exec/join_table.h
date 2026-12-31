@@ -41,8 +41,8 @@
 //   smallest key gives each key's rows.
 // - Hashed otherwise: per partition, bit_ceil(rows) buckets on the hash bits above the partition's,
 //   each listing the partition's distinct keys that fall in it (first seen first) with their 64-bit
-//   hash and the range of their rows. For proven unique keys the single row is implicit in
-//   the hash's position.
+//   hash or packed integer pair and the range of their rows. For proven unique keys the single
+//   row is implicit in the entry's position.
 //
 // Rows are kept as the parts appended them (the chunks), without a copy, and referenced as (chunk,
 // row); a build of more than 4294967295 rows is OutOfMemory. A row with a NULL in a key that
@@ -256,8 +256,9 @@ class JoinBuildPart {
   int64_t min_key_ = 0;  // a direct candidate with rows: its smallest and largest key
   int64_t max_key_ = 0;
   bool holds_null_equal_nulls_ = false;
-  int64_t hash_bytes_ = 0;    // the capacity of the pieces' hashes, in bytes
-  MemoryReservation memory_;  // pieces_, null_pieces_ and the hashes
+  bool packed_integer_pair_ = false;  // eligible keys, all inserted values fit int32 so far
+  int64_t hash_bytes_ = 0;            // the capacity of the pieces' hashes, in bytes
+  MemoryReservation memory_;          // pieces_, null_pieces_ and the hashes
 };
 
 class JoinTableBuilder;
@@ -386,6 +387,8 @@ class JoinTable {
   [[nodiscard]] int64_t null_key_rows() const { return null_key_rows_; }
   // No key value repeats among the inserted rows (true when none is inserted).
   [[nodiscard]] bool unique() const { return unique_; }
+  // The directory compares the complete pair of signed 32-bit values in one word.
+  [[nodiscard]] bool packed_integer_pair() const { return packed_integer_pair_; }
   // The build input had no selected row.
   [[nodiscard]] bool empty() const { return input_rows_ == 0; }
 
@@ -404,9 +407,10 @@ class JoinTable {
     const std::uint8_t* validity = nullptr;
     int64_t validity_offset = 0;
   };
-  // A distinct key of a partition: its hash and its rows, rows()[begin, end).
+  // A distinct key and its rows, rows()[begin, end). The word is the exact key for
+  // packed integer pairs, otherwise its hash (a hit still needs a key comparison).
   struct KeySlot {
-    std::uint64_t hash = 0;
+    std::uint64_t word = 0;
     std::uint32_t begin = 0;
     std::uint32_t end = 0;
   };
@@ -421,14 +425,14 @@ class JoinTable {
   // Per partition, its runs in part order.
   using Segments = std::array<std::vector<Segment>, kJoinPartitions>;
   // Bucket b lists entries [buckets[b], buckets[b + 1]). With proven unique keys
-  // each entry has just one row, so entry i only needs its hash and addresses rows_[first + i].
+  // each entry has just one row, so entry i only needs its word and addresses rows_[first + i].
   struct Directory {
     std::uint64_t mask = 0;  // the number of buckets - 1
     std::vector<std::uint32_t> buckets;
     std::vector<KeySlot> slots;
-    std::vector<std::uint64_t> unique_hashes;
+    std::vector<std::uint64_t> unique_words;
     std::uint32_t first = 0;
-    MemoryReservation memory;  // buckets and slots or unique_hashes
+    MemoryReservation memory;  // buckets and slots or unique_words
   };
 
   JoinTable(std::shared_ptr<const JoinBuildSpec> spec, MemoryBudget* budget);
@@ -450,10 +454,10 @@ class JoinTable {
   // sets `repeats` when a key has several rows.
   arrow::Status BuildDirectory(std::size_t partition, std::span<const Segment> segments,
                                std::uint32_t first, bool& repeats);
-  // Puts each key's entries of a bucket (rows_[first, first + hashes.size()), with their hashes)
+  // Puts each key's entries of a bucket (rows_[first, first + words.size()), with their words)
   // together, the keys in the order they first appear, every key's rows in their order; the
   // number of keys. `heads` and `scratch` are the caller's, reused from bucket to bucket.
-  arrow::Result<std::size_t> GroupBucket(std::uint32_t first, std::span<std::uint64_t> hashes,
+  arrow::Result<std::size_t> GroupBucket(std::uint32_t first, std::span<std::uint64_t> words,
                                          std::vector<std::uint32_t>& heads,
                                          MemoryReservation& scratch);
   // The view of a key column of `width` bytes (0: VARCHAR), whatever its offset; with its validity
@@ -486,8 +490,12 @@ class JoinTable {
   [[nodiscard]] arrow::Status DoFind(std::span<const std::shared_ptr<arrow::Array>> keys,
                                      const arrow::BooleanArray* selection, arrow::MemoryPool* pool,
                                      std::span<JoinMatches> out, ProfileNode* profile) const;
-  arrow::Status MakeCompositeFilter(std::atomic<bool>* speculative_memory_used,
+  arrow::Status MakeCompositeFilter(const Segments& segments,
+                                    std::atomic<bool>* speculative_memory_used,
                                     ProfileNode* profile);
+  [[nodiscard]] std::optional<std::uint64_t> PackIntegerPair(std::span<const KeyView> keys,
+                                                             int64_t row) const;
+  [[nodiscard]] bool EqualAfterWordMatch(JoinRowRef a, JoinRowRef b) const;
   // The views of chunk `chunk`'s keys.
   [[nodiscard]] std::span<const KeyView> ChunkKeys(std::uint32_t chunk) const;
   // Whether the keys of row `row` of `keys` (one view per key) equal those of build row `ref`;
@@ -520,6 +528,7 @@ class JoinTable {
   // keys that compare `=`, and KeysEqual reads validity.
   bool null_equal_nulls_ = false;
   bool unique_ = true;
+  bool packed_integer_pair_ = false;
   // Direct: key min_key_ + i has the rows rows_[offsets_[i], offsets_[i + 1]), for i <= span_.
   int64_t min_key_ = 0;
   std::uint64_t span_ = 0;

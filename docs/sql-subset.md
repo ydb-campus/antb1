@@ -2268,7 +2268,9 @@ with none of them beside it is a filter the run declined.
   - `composite_filter_tested` and `composite_filter_rejected` count eligible rows tested by a hashed join's
     two-integer-key Bloom filter and the definite misses it skipped. `composite_filter_bypassed_batches`
     counts batches that had a filter but did not use it. The probe samples selected hashes across the batch.
-    A build of up to 1,048,576 rows can reserve at most 2 MiB for this filter. On an allocation failure,
+    A build of up to 1,048,576 rows can reserve at most 2 MiB for this filter. The `speculative_build`
+    trace records `insertions`, the number of hashes added after skipping duplicates where profitable.
+    On an allocation failure,
     a query that reserved filter memory retries without composite filters or speculative probe lookahead;
   - a two-key join can also supply a scan with an exact bitmap of one component. This is a fallback
     when the scan has no other row filter. The probe must have at least 16,777,216 rows in the
@@ -2504,7 +2506,8 @@ with none of them beside it is a filter the run declined.
   - `null_keys` (rows with a NULL in a key that compares `=`, which no key's range holds and no
     lookup returns; a join that emits the build rows which did not match keeps their rows apart from the table it
     indexes, since such a row is unmatched by definition), `unique` (1: no key repeats), `proven_unique`
-    (1 when the build skipped duplicate detection because the join uses both grouping keys), `direct` (1: the table
+    (1 when the build skipped duplicate detection because the join uses both grouping keys),
+    `packed_integer_pair` (1 when the directory stores both integer keys in one 64-bit word), `direct` (1: the table
     indexes its one integer key by value, ADR 0022) and `cols_dropped` (columns of its input it did not have to hold,
     because nothing above the join reads them: ADR 0026's C8a, and 0 for a build that holds them all);
   - `emitted` counts the build rows a `RightJoin` returns after probing. A semi join returns marked
