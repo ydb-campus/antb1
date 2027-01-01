@@ -5,6 +5,7 @@
 #include "antb1/exec/grouping_sets.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -207,6 +208,14 @@ std::vector<std::uint32_t> All(std::size_t n) {
 }
 
 class GroupingSetsTest : public testing::ExecTest {};
+
+TEST_F(GroupingSetsTest, SubtotalSampleEstimatesReductionWithinOneRange) {
+  EXPECT_TRUE(ReducingSubtotalSample(16'384, 65'536));
+  EXPECT_FALSE(ReducingSubtotalSample(16'385, 65'536));
+  EXPECT_FALSE(ReducingSubtotalSample(32'768, 262'139));
+  EXPECT_TRUE(ReducingSubtotalSample(32'768, 262'140));
+  EXPECT_FALSE(ReducingSubtotalSample(65'536, 1'000'000));
+}
 
 TEST_F(GroupingSetsTest, SubtotalBorrowsKeyChunksUnderMemoryPressure) {
   constexpr int64_t kMiB = int64_t{1024} * 1024;
@@ -752,10 +761,45 @@ TEST_F(GroupingSetsTest, SerialRowsAreEachSetsGroupBy) {
   }
 }
 
+// Each date has 1,050 distinct V values. Repeating the set gives each routed bucket
+// 131,250 rows, with peers (including NULLs) from both runs. The two merges share
+// the scratch allocation and must scatter ranks back to the original batch order.
+void CheckRoutedRank(arrow::internal::Executor* executor) {
+  const auto table = Table(/*split=*/true, /*parts=*/56, /*key_period=*/7, /*date_period=*/2);
+  const auto grouped =
+      GroupingSets(Scan(table), {ColA(), ColV(), ColD()}, Sets(125, {0, 1, 2}),
+                   {{.kind = AggKind::kCountStar, .arg = {}, .type = LogicalType::kBigInt}});
+  const plan::WindowCall rank{.kind = plan::WindowCall::Kind::kRank,
+                              .partition_by = {ColD()},
+                              .order_by = {{.column = ColA()}},
+                              .name = "rank"};
+  const plan::LogicalPlan plan{.root = Node(plan::WindowNode{.input = grouped, .calls = {rank}}),
+                               .output = {{.name = "a"},
+                                          {.name = "v"},
+                                          {.name = "d", .type = LogicalType::kDate},
+                                          {.name = "n"},
+                                          {.name = "rank"}}};
+  ProfileNode profile;
+  auto op = BuildPhysicalPlan(plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto parallel = Drain(**op, {.executor = executor, .threads = kThreads});
+  ASSERT_TRUE(parallel.ok()) << parallel.status();
+  const auto metrics = profile.metrics();
+  for (const auto* name : {"rank_buckets", "rank_extra_runs"}) {
+    const auto metric = std::ranges::find(metrics, name, &ProfileMetric::name);
+    ASSERT_NE(metric, metrics.end()) << name;
+    EXPECT_EQ(metric->value, 2) << name;
+  }
+  const auto serial = Drain(**op, {});
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  EXPECT_TRUE((*parallel)->Equals(**serial));
+}
+
 // The parallel operator gives every set's own partitioned GROUP BY, padded; the same rows in the
 // same order on one thread and on four; and, where the calls merge exactly, the serial rows.
 TEST_F(GroupingSetsTest, ParallelRowsAreEachSetsGroupByOnAnyThreads) {
   const auto pool = Pool();
+  CheckRoutedRank(pool.get());
   for (const Case& c : Cases()) {
     const auto table = Table(/*split=*/true);
     const auto expected =
@@ -1082,6 +1126,9 @@ struct BatchCounts {
   int64_t batches = 0;
   int64_t chained = 0;
   int64_t parallel_rollup_buckets = 0;
+  int64_t extra = 0;
+  int64_t split_fallbacks = 0;
+  int64_t build_waves = 0;
 };
 
 // The budget outlives the operator and the rows. Capture the finished run's scheduling metrics.
@@ -1089,11 +1136,12 @@ arrow::Result<std::shared_ptr<arrow::Table>> RunUnder(
     const std::shared_ptr<MemoryTable>& table, const Sets& sets, MemoryBudget& budget,
     arrow::internal::Executor* executor, BatchCounts& counts,
     const std::vector<plan::BoundColumn>& keys = {ColV(), ColA(), ColD()},
-    std::optional<int> routing = std::nullopt) {
+    std::optional<int> routing = std::nullopt, ProfileNode* observed = nullptr) {
   plan::LogicalPlan plan{.root = GroupingSets(Scan(table), keys, sets, ExactCalls()), .output = {}};
   plan.output.assign(OutputWidth(*plan.root),
                      plan::OutputColumn{.name = "c", .type = LogicalType::kBigInt});
-  ProfileNode root;
+  ProfileNode local;
+  ProfileNode& root = observed == nullptr ? local : *observed;
   ARROW_ASSIGN_OR_RAISE(auto op, BuildPhysicalPlan(plan, &root));
   if (routing.has_value()) {
     EXPECT_NE(op->RequestPartitioning(*routing, PartitionRequest::kAllowRouting), nullptr);
@@ -1113,8 +1161,136 @@ arrow::Result<std::shared_ptr<arrow::Table>> RunUnder(
     if (metric.name == "parallel_rollup_buckets") {
       counts.parallel_rollup_buckets = metric.value;
     }
+    if (metric.name == "rollup_extra_tasks") {
+      counts.extra = metric.value;
+    }
+    if (metric.name == "rollup_split_fallbacks") {
+      counts.split_fallbacks = metric.value;
+    }
+    if (metric.name == "rollup_build_waves") {
+      counts.build_waves = metric.value;
+    }
   }
   return result;
+}
+
+// Refuse one allocation after all private ranges have been built. The split timer
+// ends at that barrier, independent of how the workers were scheduled.
+class RefuseRollupCombine final : public arrow::ProxyMemoryPool {
+ public:
+  explicit RefuseRollupCombine(const ProfileNode& profile)
+      : arrow::ProxyMemoryPool(arrow::default_memory_pool()), profile_(profile) {}
+
+  arrow::Status Allocate(int64_t bytes, int64_t alignment, std::uint8_t** out) override {
+    ARROW_RETURN_NOT_OK(Check(bytes));
+    return ProxyMemoryPool::Allocate(bytes, alignment, out);
+  }
+
+  arrow::Status Reallocate(int64_t old_size, int64_t new_size, int64_t alignment,
+                           std::uint8_t** ptr) override {
+    ARROW_RETURN_NOT_OK(Check(new_size - old_size));
+    return ProxyMemoryPool::Reallocate(old_size, new_size, alignment, ptr);
+  }
+
+ private:
+  arrow::Status Check(int64_t growth) {
+    if (growth > 0 &&
+        std::ranges::contains(profile_.metrics(), "rollup_split", &ProfileMetric::name) &&
+        !refused_.exchange(true)) {
+      return arrow::Status::OutOfMemory("combining rollup ranges");
+    }
+    return arrow::Status::OK();
+  }
+
+  const ProfileNode& profile_;
+  std::atomic<bool> refused_{false};
+};
+
+// The large NULL bucket has two full ranges left after sampling. An optional
+// one-row date bucket finishes during the sample. The first subtotal drops a
+// unique key or keeps it. The split cuts a key chunk and its ranges share groups.
+void CheckSplitSubtotal(arrow::internal::Executor* executor) {
+  constexpr int64_t kRows = (3 * 65'536) + 71;
+  const auto schema = Table(false, 1)->schema();
+  arrow::Int64Builder a;
+  arrow::Int64Builder v;
+  std::vector<std::optional<std::string>> m;
+  m.reserve(kRows);
+  ASSERT_TRUE(a.Reserve(kRows).ok());
+  ASSERT_TRUE(v.Reserve(kRows).ok());
+  for (int64_t i = 0; i < kRows; ++i) {
+    if (i % 7 == 0) {
+      a.UnsafeAppendNull();
+    } else {
+      a.UnsafeAppend(i % 631);
+    }
+    v.UnsafeAppend(i);
+    m.emplace_back(std::to_string((i % 29) - 13));
+  }
+  const auto empty = [&](int field) {
+    return arrow::MakeArrayOfNull(schema->field(field)->type(), kRows).ValueOrDie();
+  };
+  arrow::Date32Builder d;
+  ASSERT_TRUE(d.AppendNulls(kRows - 1).ok());
+  ASSERT_TRUE(d.Append(1).ok());
+  const auto batch = arrow::RecordBatch::Make(
+      schema, kRows,
+      {a.Finish().ValueOrDie(), empty(1), d.Finish().ValueOrDie(),
+       testing::Decimals(ColM().type, m), empty(4), v.Finish().ValueOrDie()});
+  const std::vector<plan::BoundColumn> keys{ColD(), ColA(), ColV()};
+  for (const auto& [reduces, tiny] :
+       {std::pair{true, false}, std::pair{true, true}, std::pair{false, false}}) {
+    SCOPED_TRACE(::testing::Message() << "reduces=" << reduces << ", tiny=" << tiny);
+    constexpr int64_t kCut = 50423;
+    const auto rows = tiny ? kRows : kRows - 1;
+    const auto table = std::make_shared<MemoryTable>(
+        schema, arrow::RecordBatchVector{batch->Slice(0, kCut), batch->Slice(kCut, rows - kCut)},
+        true);
+    const std::size_t second = reduces ? 1 : 2;
+    const Sets sets{{0, second}, {0, 1, 2}, {0}, {}, {0, second}};
+    MemoryBudget serial(std::nullopt);
+    BatchCounts one;
+    const auto expected = RunUnder(table, sets, serial, nullptr, one, keys, 0);
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    MemoryBudget budget(std::nullopt);
+    BatchCounts counts;
+    {
+      const auto actual = RunUnder(table, sets, budget, executor, counts, keys, 0);
+      ASSERT_TRUE(actual.ok()) << actual.status();
+      EXPECT_TRUE((*actual)->Equals(**expected));
+      EXPECT_EQ(counts.parallel_rollup_buckets, tiny ? 2 : 1);
+      EXPECT_EQ(counts.extra, reduces ? 1 : 0);
+      EXPECT_EQ(counts.chained, one.chained);
+      EXPECT_EQ(counts.build_waves, 4);  // One per distinct set, preserving the repeated entry.
+    }
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+    if (reduces && !tiny) {
+      MemoryBudget tight(2 * serial.max_memory());
+      BatchCounts limited;
+      {
+        const auto actual = RunUnder(table, sets, tight, executor, limited, keys, 0);
+        ASSERT_TRUE(actual.ok()) << actual.status();
+        EXPECT_TRUE((*actual)->Equals(**expected));
+        EXPECT_EQ(limited.extra, 0);
+      }
+      EXPECT_EQ(tight.bytes_allocated(), 0);
+
+      ProfileNode profile;
+      RefuseRollupCombine failing(profile);
+      MemoryBudget retry(std::nullopt, &failing);
+      BatchCounts retried;
+      {
+        const auto actual = RunUnder(table, sets, retry, executor, retried, keys, 0, &profile);
+        ASSERT_TRUE(actual.ok()) << actual.status();
+        EXPECT_TRUE((*actual)->Equals(**expected));
+        EXPECT_EQ(retried.split_fallbacks, 1);
+        EXPECT_EQ(retried.extra, 0);
+        EXPECT_EQ(retried.chained, one.chained);
+      }
+      EXPECT_EQ(retry.bytes_allocated(), 0);
+      EXPECT_EQ(failing.bytes_allocated(), 0);
+    }
+  }
 }
 
 void CheckParallelRollup(arrow::internal::Executor* executor) {
@@ -1145,6 +1321,7 @@ void CheckParallelRollup(arrow::internal::Executor* executor) {
       if (parallel) {
         EXPECT_GE(counts.parallel_rollup_buckets, 2);
         EXPECT_LE(counts.parallel_rollup_buckets, 3);
+        EXPECT_EQ(counts.build_waves, 4);  // All three dates fit in one wave for each set.
       } else {
         EXPECT_EQ(counts.parallel_rollup_buckets, 0);
       }
@@ -1173,6 +1350,7 @@ void CheckParallelRollup(arrow::internal::Executor* executor) {
 TEST_F(GroupingSetsTest, SetsMergeInBatchesUnderAMemoryLimit) {
   const auto pool = Pool();
   CheckParallelRollup(pool.get());
+  CheckSplitSubtotal(pool.get());
   const auto table = Table(/*split=*/true, 40);
   for (const Sets& sets : {Sets{{}, {0}, {0, 1}, {0, 1, 2}, {0, 2}, {1}, {1, 2}, {2}},
                            Sets{{0, 1, 2}, {0}, {1}, {2}, {}, {0, 1}, {1, 2}}}) {

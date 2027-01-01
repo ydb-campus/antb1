@@ -22,6 +22,7 @@ antb1_add_module(
     part_operators.cc
     part_pruning.cc
     partition_lanes.cc
+    work_splits.cc
     profile.cc
     profiled_operator.cc
     heavy_hitters.cc

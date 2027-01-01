@@ -2417,6 +2417,18 @@ with none of them beside it is a filter the run declined.
     partition keys and distributing row references, including attempts that run out of memory.
     `parallel_bucket_chunks` counts the input ranges prepared in parallel for successful layouts.
     A range can cover several input batches or part of a single batch.
+  - For a routed rank window or a parallel nested rollup, `work_active`, `work_largest` and
+    `work_mean` report the number of nonempty ranges and their largest and mean sizes before
+    assigning spare workers. Sizes count rows for ranking and root groups for rollups. Each
+    metric keeps its maximum across scheduling decisions. The `work_split` trace records the
+    predicted largest task and the number of proposed extra tasks even when the schedule stays
+    unchanged. For rollups the prediction includes the common sampling phase before
+    the remaining groups are divided among workers.
+  - For a routed `Window`, `rank_bucket_splits` counts splits between complete partitions.
+    `rank_fill_tasks` counts tasks filling the initial row references in parallel.
+    `rank_extra_runs` counts additional sort runs within the remaining ranges. `rank_merge`
+    measures elapsed merge time, `rank_merge_buffer` records peak merge buffer size and
+    `rank_merge_fallbacks` counts refusals of optional scratch.
   - `PartGroupingSets` records `derive` for time spent deriving coarser sets. `colocated_sets` counts sets
     completed inside their root buckets. `direct_sets` counts sets that split root groups across destination
     buckets for a single merge. `set_batches` counts batches of derived sets. A memory limit can require
@@ -2424,6 +2436,12 @@ with none of them beside it is a filter the run declined.
     in a batch. Independent subtotals can use spare workers when few buckets hold input groups.
     For a nested rollup, `parallel_rollup_buckets` counts the nonempty buckets scheduled together
     to build the first subtotal. `chained_sets` counts subtotals built from another subtotal within the batch.
+    `rollup_sample_groups` records the largest subtotal sample result and `rollup_first_groups`
+    records the complete first subtotal size in the largest root bucket. `rollup_extra_tasks`
+    counts additional ranges admitted after sampling. `rollup_split` and `rollup_combine`
+    measure the range and recombination phases within `derive`. `rollup_split_fallbacks`
+    counts memory refusals and retries on the original schedule. `rollup_build_waves`
+    counts groups of output tasks submitted together for a routed rollup.
     [ADR 0038](adr/0038-grouping-sets.md)
   - a `HashJoin`'s `find` (looking up the keys; none where a join keeps every row or none without looking: a one-row
     join, an anti join over a build without rows, a null-aware anti join over an empty build input or one with a NULL

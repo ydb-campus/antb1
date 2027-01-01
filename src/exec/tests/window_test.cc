@@ -516,7 +516,7 @@ class BucketSource final : public Operator {
   BatchPartition partition_{.count = 32};
 };
 
-TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
+TEST_F(WindowTest, RankBucketsPreferCompletePartitionsBeforeSortingRuns) {
   constexpr int64_t kRows = (2 * 65536) + 11;
   InlineWindowExecutor executor;
   for (const bool mixed : {true, false}) {
@@ -561,6 +561,7 @@ TEST_F(WindowTest, OversizedRankBucketsSplitOnlyBetweenCompletePartitions) {
         profile, "rank_split", mixed ? "different_partitions" : "same_quartiles",
         mixed ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected, {{"rows", kRows}});
     const auto metrics = profile.metrics();
+    EXPECT_EQ(std::ranges::contains(metrics, "rank_extra_runs", &ProfileMetric::name), !mixed);
     const auto splits = std::ranges::find(metrics, "rank_bucket_splits", &ProfileMetric::name);
     if (mixed) {
       ASSERT_NE(splits, metrics.end());
@@ -646,6 +647,110 @@ TEST_F(WindowTest, RankSplitsMixedBucketsEvenWithTwoBucketsPerWorker) {
   const auto splits = std::ranges::find(metrics, "rank_bucket_splits", &ProfileMetric::name);
   ASSERT_NE(splits, metrics.end());
   EXPECT_EQ(splits->value, 1);
+  EXPECT_FALSE(std::ranges::contains(metrics, "rank_extra_runs", &ProfileMetric::name));
+  EXPECT_FALSE(std::ranges::contains(metrics, "rank_fill_tasks", &ProfileMetric::name));
+  testing::ExpectRuntimeChoice(profile, "work_split", "no_spare_workers",
+                               plan::TraceOutcome::kRejected);
+}
+
+TEST_F(WindowTest, ParallelRankMergesKeepPeersAcrossRunsAndOddTails) {
+  constexpr int64_t kRows = (4 * 65'536) + 13;
+  arrow::Int64Builder keys;
+  arrow::Int64Builder scores;
+  ASSERT_TRUE(keys.Reserve(kRows).ok());
+  ASSERT_TRUE(scores.Reserve(kRows).ok());
+  for (int64_t i = 0; i < kRows; ++i) {
+    // The sample sees only one partition. The small second partition makes the
+    // last run mixed. All scores occur in many runs, including the NULL peers.
+    if (i >= kRows - 257) {
+      keys.UnsafeAppendNull();
+    } else {
+      keys.UnsafeAppend(1);
+    }
+    if (i % 7 == 0) {
+      scores.UnsafeAppendNull();
+    } else {
+      scores.UnsafeAppend(i % 11);
+    }
+  }
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto batch = arrow::RecordBatch::Make(
+      schema, kRows, {keys.Finish().ValueOrDie(), scores.Finish().ValueOrDie()});
+  const auto call = Rank(LogicalType::kBigInt, true, true);
+  InlineWindowExecutor executor;
+  for (const bool small_bucket : {false, true}) {
+    std::vector<Batch> batches{{.data = batch->Slice(0, 100000)}, {.data = batch->Slice(100000)}};
+    std::vector<std::size_t> buckets{19, 19};
+    if (small_bucket) {
+      // Keep one task on the fused path and split the principal bucket three ways.
+      batches.push_back({.data = arrow::RecordBatch::Make(
+                             schema, 2, {testing::Int64s({2, 2}), testing::Int64s({5, 6})})});
+      buckets.push_back(4);
+    }
+    WindowOperator serial(std::make_unique<ScriptedSource>(schema, batches), {call});
+    const auto expected = Drain(serial, {});
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    WindowOperator op(std::make_unique<BucketSource>(schema, batches, buckets), {call});
+    ProfileNode profile(true);
+    op.set_profile(&profile);
+    const auto actual = Drain(op, {.executor = &executor, .threads = 4});
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_TRUE((*expected)->Equals(**actual));
+    testing::ExpectRuntimeChoice(profile, "work_split", "spare_workers",
+                                 plan::TraceOutcome::kApplied, {{"extra", small_bucket ? 2 : 3}});
+    const auto metrics = profile.metrics();
+    const auto fill = std::ranges::find(metrics, "rank_fill_tasks", &ProfileMetric::name);
+    ASSERT_NE(fill, metrics.end());
+    EXPECT_EQ(fill->value, small_bucket ? 3 : 2);
+    EXPECT_TRUE(std::ranges::contains(metrics, "rank_merge", &ProfileMetric::name));
+    EXPECT_TRUE(std::ranges::contains(metrics, "rank_merge_buffer", &ProfileMetric::name));
+    const auto packed = std::ranges::find(metrics, "packed_sort_rows", &ProfileMetric::name);
+    ASSERT_NE(packed, metrics.end());
+    EXPECT_EQ(packed->value, kRows);
+
+    testing::RefusingExecutor fail(&executor, 1, arrow::Status::Cancelled("fill cancelled"));
+    WindowOperator cancelled(std::make_unique<BucketSource>(schema, batches, buckets), {call});
+    const auto failed = Drain(cancelled, {.executor = &fail, .threads = 4});
+    EXPECT_TRUE(failed.status().IsCancelled()) << failed.status();
+  }
+}
+
+TEST_F(WindowTest, RankRunScratchRefusalFallsBackButSubmissionFailurePropagates) {
+  constexpr int64_t kRows = int64_t{2} * 65'536;
+  const auto schema =
+      arrow::schema({arrow::field("k", arrow::int64()), arrow::field("v", arrow::int64())});
+  const auto values = arrow::MakeArrayFromScalar(arrow::Int64Scalar(1), kRows).ValueOrDie();
+  const auto batch = arrow::RecordBatch::Make(schema, kRows, {values, values});
+  const auto input = [&] {
+    return std::make_unique<BucketSource>(schema, std::vector<Batch>{{.data = batch}},
+                                          std::vector<std::size_t>{2});
+  };
+  InlineWindowExecutor executor;
+  // Limit only the pool. Ranks, row references and starts need 17 bytes per row;
+  // another eight bytes per row for the merge buffer would exceed this cap.
+  MemoryBudget limited(21 * kRows);
+  {
+    WindowOperator op(input(), {Rank()});
+    ProfileNode profile(true);
+    op.set_profile(&profile);
+    const auto result = Drain(op, {.pool = &limited, .executor = &executor, .threads = 2});
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_TRUE((*result)->column(2)->Equals((*result)->column(0)));
+    testing::ExpectRuntimeChoice(profile, "rank_merge", "memory", plan::TraceOutcome::kRejected);
+    EXPECT_FALSE(std::ranges::contains(profile.metrics(), "rank_extra_runs", &ProfileMetric::name));
+  }
+  EXPECT_EQ(limited.bytes_allocated(), 0);
+
+  MemoryBudget budget(std::nullopt);
+  for (const int spawn : {0, 2, 4}) {
+    testing::RefusingExecutor fail(&executor, spawn, arrow::Status::Cancelled("rank cancelled"));
+    WindowOperator op(input(), {Rank()});
+    const auto result =
+        Drain(op, {.pool = &budget, .executor = &fail, .threads = 2, .budget = &budget});
+    EXPECT_TRUE(result.status().IsCancelled()) << result.status();
+    EXPECT_EQ(budget.bytes_allocated(), 0);
+  }
 }
 
 TEST_F(WindowTest, RankPeersAcrossMasksBatchesAndSpecificationsKeepRowIdentity) {

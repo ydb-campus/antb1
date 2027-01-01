@@ -363,6 +363,10 @@ class PartGroupAggregateOperator final : public PartSink {
   std::unique_ptr<PartScheduler<PartTable>> scheduler_;
 };
 
+// Whether the first subtotal's 65,536-group prefix predicts sufficient reduction
+// to justify merging private tables of the proposed range size.
+bool ReducingSubtotalSample(std::uint32_t sample_groups, std::size_t range_size);
+
 // ROLLUP, CUBE and GROUPING SETS over a part pipeline (plan::GroupingSetsNode;
 // docs/adr/0038-grouping-sets.md), as GroupingSetsOperator answers them, in parallel. Each part
 // aggregates every root set (a set aggregated from the input: every set no other set contains when
@@ -425,6 +429,8 @@ class PartGroupingSetsOperator final : public PartSink {
   // and returns the first batch. A colocated rollup can build its first level while probing.
   arrow::Result<std::vector<std::size_t>> Probe();
   arrow::Result<std::vector<std::size_t>> TryParallelRollup(int64_t groups, std::size_t largest);
+  arrow::Status SplitFirstSubtotal(std::span<const std::size_t> active,
+                                   std::span<std::size_t> counts);
   arrow::Result<std::unique_ptr<GroupTable>> MakeSubtotal(std::size_t set, bool partial) const;
   // The other sets to merge next, by their entries from `from_entry` on: as many as fit half of the
   // budget's free bytes by their estimates, at least one; all of them without a limit.

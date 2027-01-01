@@ -1124,7 +1124,8 @@ part operator measures the first subtotal in the largest root bucket. If every n
 keeps the routing key, it can first estimate a batch assuming each subtotal is as large as the root.
 When the entire rollup fits that estimate and at least two buckets share 4,096 or more groups,
 workers build the first subtotal across buckets in parallel, starting with the largest buckets.
-Otherwise the operator probes the largest bucket for tighter estimates. Under a memory limit,
+One bucket can also use this path if it qualifies for splitting below. Otherwise the operator
+probes the largest bucket for tighter estimates. Under a memory limit,
 those probes discard non-reducing colocated tables until their batch is selected.
 When the first subtotal reduces the largest bucket at least fourfold and all levels fit in one
 batch, each bucket builds the remaining levels in dependency order. Other batches read their
@@ -1135,6 +1136,29 @@ routing column completes its normal aggregation and sends its result batches to 
 NULL. Projections remap a requested column and filters preserve the distribution. Unsupported
 operators decline the request.
 
+The first subtotal and ordered rank windows use `PlanWorkSplits` when their existing ranges
+leave workers free. It assigns spare slots to the longest predicted task, breaking ties by input
+position. It keeps at least 65,536 groups or rows per piece and at most four pieces per range.
+It drops splits that do not lower the maximum task size and requires a reduction of at least
+one fifth to justify the extra merge. Under memory pressure or with every worker occupied,
+the original schedule stands. The consumer submits each phase to the same executor and waits
+for it to finish. Worker tasks never wait for work they submitted.
+
+For an exact nested rollup, the planner includes a shared sampling phase in its estimate.
+Each bucket projects up to 65,536 root groups concurrently, including buckets that will stay
+unsplit. Only the remaining groups count toward the minimum size of each parallel piece.
+The operator keeps each prefix and divides the rest evenly among the proposed tasks only
+when the prefix reduces fourfold or its duplicate frequency predicts fourfold reduction
+within one piece. This estimate assumes uniform sampling and only affects scheduling.
+If a rejected bucket prevents the required one-fifth reduction, all buckets continue
+unsplit. Each task reads a contiguous range of the immutable key chunks into a private
+subtotal. Merging the subtotals in range order preserves the first occurrence of each
+key. The complete bucket determines whether to chain
+later levels. The batch allowance includes an extra root-sized subtotal for the temporary
+tables. If allocation fails, the operator releases them and retries from the original roots.
+When building output from a routed rollup, empty buckets leave slots for later nonempty
+buckets in the same wave. The operator still emits rows in physical bucket order.
+
 An ordered rank window can reuse this layout when all its calls partition on that column.
 It sorts disjoint ranges of row references on the query executor, compares the actual window
 keys inside each bucket, and writes ranks in input row order. It passes the distribution to a
@@ -1142,10 +1166,20 @@ subsequent GROUP BY on the same column, which consumes each batch directly into 
 aggregate table. A large mixed rank bucket can split even when every worker already has a
 sort task. A sample of its partition keys selects a pivot that keeps each SQL partition on
 one side. A range containing a single partition can skip the partition keys when sorting.
-Splitting targets up to four tasks per worker within the existing bucket directory. The
-executor uses the same worker pool. Small buckets and single-partition buckets stay intact.
+Splitting at partition boundaries targets up to four tasks per worker within the existing
+bucket directory.
 The profile counts populated buckets as `rank_buckets` and `group_buckets`, and extra sort
 ranges as `rank_bucket_splits`.
+
+When populated buckets leave workers free, the window can fill the row references in
+parallel using disjoint destinations assigned in input order. With workers still available
+after partition splitting, a large remaining range can sort in runs even when it contains
+one SQL partition. Each merge pass divides the output into disjoint slices and binary-searches
+their boundaries in the input runs. Row identity breaks sort ties. Each slice finds its initial
+partition and peer group in the merged order using SQL comparisons alone, so ties crossing
+slices receive the same rank. Split ranges share a budgeted scratch array of row references.
+If the pool refuses the array, the window uses the original ranges. Both operators preserve
+the upstream bucket assignment.
 
 Large ordered windows, full sorts and top-N compactions can pack several sort fields into one
 64-bit key when every value fits. Wider keys use up to 128 bits. Equal prefixes resume comparison
