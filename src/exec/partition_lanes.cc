@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -14,6 +15,7 @@
 #include <arrow/util/future.h>
 #include <arrow/util/thread_pool.h>
 
+#include "antb1/common/check.h"
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/profile.h"
 
@@ -109,7 +111,10 @@ void PartitionLanes::Done(Part& part) {
   }
 }
 
-arrow::Status PartitionLanes::Add(int64_t part, Merge merge) {
+arrow::Status PartitionLanes::Add(int64_t part, Merge merge, std::span<const bool> active) {
+  if (!active.empty()) {
+    ANTB1_CHECK(active.size() == lanes_.size());
+  }
   if (executor_ == nullptr) {  // every lane in order, here
     TraceChoice(profile_, "runtime", "merge_backlog", plan::TraceOutcome::kApplied, "inline",
                 {{"lanes", lanes_.size()}});
@@ -120,6 +125,9 @@ arrow::Status PartitionLanes::Add(int64_t part, Merge merge) {
       }
     }
     for (std::size_t lane = 0; lane < lanes_.size(); ++lane) {
+      if (!active.empty() && !active[lane]) {
+        continue;
+      }
       arrow::Status status = Run(merge, lane);
       if (!status.ok()) {
         const std::scoped_lock lock(mu_);
@@ -165,7 +173,7 @@ arrow::Status PartitionLanes::Add(int64_t part, Merge merge) {
   bool failed = false;
   for (std::size_t lane = 0; lane < lanes_.size(); ++lane) {
     Lane& state = lanes_[lane];
-    if (state.failed) {
+    if (state.failed || (!active.empty() && !active[lane])) {
       Done(*queued);
       continue;
     }

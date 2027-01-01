@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <vector>
 
 #include <arrow/status.h>
@@ -66,8 +67,9 @@ class PartitionLanes {
   ~PartitionLanes();
   void set_profile(ProfileNode* profile) { profile_ = profile; }
 
-  // Queues part `part` (parts come in increasing order) on every lane.
-  arrow::Status Add(int64_t part, Merge merge);
+  // Queues part `part` (parts come in increasing order) on every lane. An optional
+  // mask marks lanes with work for this part. It is read only during Add.
+  arrow::Status Add(int64_t part, Merge merge, std::span<const bool> active = {});
   // Waits for every lane to merge every part added; the failure of the smallest (part, lane).
   arrow::Status Finish();
   // Waits for every lane to merge every part added (their memory is then released).

@@ -1,5 +1,6 @@
 #include "../partition_lanes.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -146,6 +147,23 @@ TEST(PartitionLanesTest, EveryLaneMergesThePartsInOrder) {
         EXPECT_EQ(seen[lane][static_cast<std::size_t>(part)], part) << lane;
       }
     }
+    // With only one pending slot, even a part with no active lanes must retire.
+    // The mask can be reused as soon as Add returns.
+    PartitionLanes sparse(kLanes, executor, 1);
+    std::array<bool, kLanes> active{};
+    std::array<int, kLanes> visits{};
+    const auto visit = [&](std::size_t lane) {
+      ++visits[lane];
+      return arrow::Status::OK();
+    };
+    ASSERT_TRUE(sparse.Add(0, visit, active).ok());
+    active[1] = true;
+    ASSERT_TRUE(sparse.Add(1, visit, active).ok());
+    active.back() = true;
+    ASSERT_TRUE(sparse.Add(2, visit, active).ok());
+    ASSERT_TRUE(sparse.Finish().ok());
+    EXPECT_EQ(sparse.pending(), 0);
+    EXPECT_EQ(visits, (std::array<int, kLanes>{0, 2, 0, 0, 0, 0, 0, 1}));
   }
 }
 

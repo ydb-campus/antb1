@@ -1122,8 +1122,22 @@ finishes grouping the batch and applies the usual reduction test.
 
 A grouped producer can distribute its output on one requested grouping column. Its part tables
 still compare every grouping key. Raw rows, partial groups and derived grouping sets use the
-same routing hash when the set includes the column. Each such subtotal is complete in its
-root bucket, so it can be emitted directly after the local merge. Exact nested grouping sets can derive each
+same routing hash when the set includes the column. Normally each such subtotal is complete in
+its root bucket, so it can be emitted directly after the local merge.
+
+An exact nested rollup can split each of the 32 output buckets into two merge lanes when
+every nonempty level retains the requested column. To spread the cost of the extra tables
+the rollup needs at least 64 parts, a known scan bound of at least 64 × 65,536 rows and
+two levels finer than a two-key subtotal. One hash
+bit from the other key of that subtotal selects the lane. A part skips lanes with neither
+local groups nor routed rows. Unused destinations share one empty batch per routing call.
+The pair and all finer levels finish within each lane. Each single-key subtotal bucket
+reads its two lanes in order, without building and repartitioning intermediate tables.
+It reads the two-key subtotal in a complete chain and the root groups otherwise.
+Emission drops the extra bit so the consumer still sees one bucket per key, including NULL.
+The split is independent of worker count and memory pressure to keep group order stable.
+
+Exact nested grouping sets can derive each
 subtotal from its immediate finer level using the existing aggregate states and key chunks. The
 part operator measures the first subtotal in the largest root bucket. If every nonempty subtotal
 keeps the routing key, it can first estimate a batch assuming each subtotal is as large as the root.

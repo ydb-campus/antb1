@@ -86,6 +86,8 @@ class GroupTable {
   // grouped queries, at the same ratio on 4 threads as on 14. A table may be made with another
   // count: the two-level aggregation keeps 64, whose inner tables grow as partitions shrink.
   static constexpr std::size_t kPartitions = 32;
+  // A routed rollup can subdivide a downstream bucket on a second grouping key.
+  static constexpr std::size_t kRollupBuckets = 2 * kPartitions;
 
   // Checks the keys and calls against an input `input_width` columns wide. Without
   // `first_keys` the table keeps no first-seen key values (NextChunk is then unavailable): its
@@ -142,10 +144,16 @@ class GroupTable {
   arrow::Result<bool> TryReserveGroups(std::size_t target, int64_t allowance);
 
   // Splits the groups into partitions by a hash of their (normalized) keys, after the last
-  // Consume of a part table: kPartitions partitions, or one without keys.
+  // Consume of a part table: the configured partitions, or one without keys.
   arrow::Status Partition();
-  // Adaptive part tables can route by one component shared with a downstream operator.
-  void set_routing_key(std::optional<std::size_t> key) { routing_key_ = key; }
+  // Set on adaptive part tables before the first row. Both local groups and
+  // routed rows must use the same subdivision.
+  void SetRoutingKey(std::optional<std::size_t> key, std::optional<std::size_t> shard) {
+    routing_key_ = key;
+    shard_key_ = shard;
+    partitions_ = shard ? kRollupBuckets : kPartitions;
+  }
+  [[nodiscard]] std::size_t routing_count() const { return partitions_; }
   // Partition by the hash of the first `prefix` keys, except for the groups whose prefix hash is
   // in `heavy` (sorted), which go by the hash of all keys (the two-level aggregation,
   // docs/adr/0014-two-level-aggregation.md). A pure function of each group's keys, so every part
@@ -282,6 +290,7 @@ class GroupTable {
 
   std::optional<MemoryReservation> local_metadata_;  // owned by a dispatched lane through handoff
   MemoryReservation memory_;  // outlives the state and key metadata containers it charges
+  std::optional<std::size_t> shard_key_;
   std::optional<std::size_t> routing_key_;
   std::vector<plan::BoundColumn> keys_;
   std::vector<plan::AggregateCall> aggregates_;

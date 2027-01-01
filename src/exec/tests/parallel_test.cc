@@ -4770,18 +4770,27 @@ TEST_F(PartOperatorsTest, RoutedRowsFollowTheirGroupsPartition) {
   ASSERT_TRUE(routed.ok()) << routed.status().ToString();
   ASSERT_EQ(routed->size(), GroupTable::kPartitions);
   int64_t total = 0;
+  std::shared_ptr<arrow::RecordBatch> empty;
+  std::size_t empty_count = 0;
   for (std::size_t p = 0; p < GroupTable::kPartitions; ++p) {
     const auto& part_rows = (*routed)[p];
+    ASSERT_NE(part_rows, nullptr);
     total += part_rows->num_rows();
     // Every routed row's group is one of the groups Partition() put in partition p.
     auto check = GroupTable::Make(keys, {}, 5, arrow::default_memory_pool(), nullptr);
     ASSERT_TRUE(check.ok());
     if (part_rows->num_rows() == 0) {
+      if (!empty) {
+        empty = part_rows;
+      }
+      EXPECT_EQ(part_rows, empty) << p;
+      ++empty_count;
       continue;
     }
     ASSERT_TRUE((*check)->Consume(*part_rows).ok());
     EXPECT_EQ((*check)->num_groups(), (*grouped)->partition_groups(p).size()) << p;
   }
+  EXPECT_GT(empty_count, 1U);
   EXPECT_EQ(total, rows->num_rows());
 }
 
