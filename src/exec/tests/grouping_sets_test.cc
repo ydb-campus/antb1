@@ -1293,6 +1293,85 @@ void CheckSplitSubtotal(arrow::internal::Executor* executor) {
   }
 }
 
+// A nullable routing key and a nullable second key. Several shards contribute
+// to the same singleton, and the grand total joins the source NULL bucket.
+void CheckShardedRollup(arrow::internal::Executor* executor) {
+  const auto table = Table(/*split=*/true, /*parts=*/128);
+  const std::vector<plan::BoundColumn> keys{ColV(), ColA(), ColS(), ColD()};
+  const Sets sets{{0, 1, 2, 3}, {2}, {1, 2, 3}, {1, 2}, {}, {2}};
+  MemoryBudget budget(std::nullopt);
+  BatchCounts counts;
+  ProfileNode small;
+  ASSERT_TRUE(RunUnder(table, sets, budget, nullptr, counts, keys, 2, &small).ok());
+  EXPECT_TRUE(std::ranges::none_of(small.metrics(), [](const auto& metric) {
+    return metric.name == "rollup_shards_per_bucket";
+  }));
+  // Reach the large scan path without constructing millions of input rows.
+  table->set_claimed_rows(int64_t{8} * 1024 * 1024);
+  const auto serial = RunUnder(table, sets, budget, nullptr, counts, keys, 2);
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  EXPECT_EQ(RowsOf(**serial),
+            Expected(keys, sets, ExactCalls(), {}, PlannedAggregate(table, nullptr)));
+
+  plan::LogicalPlan plan{.root = GroupingSets(Scan(table), keys, sets, ExactCalls()), .output = {}};
+  plan.output.assign(OutputWidth(*plan.root),
+                     plan::OutputColumn{.name = "c", .type = LogicalType::kBigInt});
+  ProfileNode profile;
+  auto op = BuildPhysicalPlan(plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto* routing = (*op)->RequestPartitioning(2, PartitionRequest::kAllowRouting);
+  ASSERT_NE(routing, nullptr);
+  EXPECT_EQ(routing->count, GroupTable::kPartitions);
+  ExecContext ctx{.executor = executor, .threads = kThreads};
+  ASSERT_TRUE((*op)->Open(ctx).ok());
+  arrow::RecordBatchVector batches;
+  while (true) {
+    auto next = (*op)->Next();
+    ASSERT_TRUE(next.ok()) << next.status();
+    if (next->end()) {
+      break;
+    }
+    const auto& batch = next->data;
+    const auto hashes = KeyHashes(arrow::compute::ExecBatch({batch->column(2)}, batch->num_rows()));
+    ASSERT_TRUE(hashes.ok()) << hashes.status();
+    for (const auto hash : *hashes) {
+      ASSERT_EQ(routing->bucket, hash % routing->count);
+    }
+    batches.push_back(batch);
+  }
+  ASSERT_TRUE((*op)->Close().ok());
+  const auto parallel = arrow::Table::FromRecordBatches(batches);
+  ASSERT_TRUE(parallel.ok()) << parallel.status();
+  EXPECT_TRUE((*parallel)->Equals(**serial));
+  EXPECT_TRUE(std::ranges::any_of(profile.metrics(), [](const auto& metric) {
+    return metric.name == "parallel_rollup_buckets" && metric.value > 6;
+  }));
+
+  // Only the first few rows of each part are grouped locally on this run.
+  // Some lanes have only routed rows. Changing batch size can change ID order.
+  ctx.batch_size = 4;
+  const auto routed = Drain(**op, ctx);
+  ASSERT_TRUE(routed.ok()) << routed.status();
+  EXPECT_EQ(RowsOf(**routed), RowsOf(**serial));
+  EXPECT_TRUE(std::ranges::any_of(profile.metrics(), [](const auto& metric) {
+    return metric.name == "raw_rows" && metric.value > 0;
+  }));
+
+  // With unique V as the routing key, even the singleton is non-reducing.
+  // A budgeted serial probe defers the table. The parallel path builds it
+  // directly. Both must give the same order, including the repeated singleton.
+  const Sets unique{{0, 1, 2, 3}, {0, 1, 2}, {0, 1}, {0}, {}, {0}};
+  MemoryBudget limited(512 * 1024 * 1024);
+  BatchCounts deferred;
+  const auto probed = RunUnder(table, unique, limited, nullptr, deferred, keys, 0);
+  ASSERT_TRUE(probed.ok()) << probed.status();
+  BatchCounts direct;
+  const auto built = RunUnder(table, unique, budget, executor, direct, keys, 0);
+  ASSERT_TRUE(built.ok()) << built.status();
+  EXPECT_GT(direct.parallel_rollup_buckets, 0);
+  EXPECT_TRUE((*probed)->Equals(**built));
+}
+
 void CheckParallelRollup(arrow::internal::Executor* executor) {
   // The unique V gives 4,500 root groups spread over three dates. Emit a subtotal
   // before the root and again after the other levels to check exact output order.
@@ -1350,6 +1429,7 @@ void CheckParallelRollup(arrow::internal::Executor* executor) {
 TEST_F(GroupingSetsTest, SetsMergeInBatchesUnderAMemoryLimit) {
   const auto pool = Pool();
   CheckParallelRollup(pool.get());
+  CheckShardedRollup(pool.get());
   CheckSplitSubtotal(pool.get());
   const auto table = Table(/*split=*/true, 40);
   for (const Sets& sets : {Sets{{}, {0}, {0, 1}, {0, 1, 2}, {0, 2}, {1}, {1, 2}, {2}},

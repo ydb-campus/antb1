@@ -807,7 +807,7 @@ void PartGrouper::DecideRouting(bool route) {
   decided_ = true;
   route_ = route;
   if (route) {
-    groups_->rows.resize(GroupTable::kPartitions);
+    groups_->rows.resize(groups_->table->routing_count());
   }
 }
 
@@ -1728,6 +1728,33 @@ std::optional<std::size_t> SetRoutingKey(const std::vector<std::size_t>& set,
   return std::nullopt;
 }
 
+// Subdivide a routed bucket on the other key of the two-key subtotal. In a
+// nested rollup every finer level retains both keys. Only the single-key
+// subtotal now needs an extra merge. Amortize the extra tables over at least
+// two finer levels and a scan large enough for a full routing sample per lane.
+// Many tiny parts alone do not justify the fixed cost under a memory limit.
+// Keep the decision independent of worker count and available memory.
+std::optional<std::size_t> RollupShard(const GroupingSetsShape& shape,
+                                       std::optional<std::size_t> route, int64_t parts,
+                                       std::optional<int64_t> rows) {
+  constexpr int64_t kMinRows = GroupTable::kRollupBuckets * kRouteDecisionRows;
+  if (!route || shape.rollup.empty() || std::cmp_less(parts, GroupTable::kRollupBuckets) ||
+      rows.value_or(0) < kMinRows || shape.sets[shape.rollup.front().set].size() < 3) {
+    return std::nullopt;
+  }
+  std::optional<std::size_t> shard;
+  for (const auto& level : shape.rollup) {
+    const auto& set = shape.sets[level.set];
+    if (!set.empty() && !SetRoutingKey(set, route)) {
+      return std::nullopt;
+    }
+    if (set.size() == 2) {
+      shard = set.front() == *route ? set.back() : set.front();
+    }
+  }
+  return SetRoutingKey(shape.sets[shape.rollup.front().parent], shard);
+}
+
 }  // namespace
 
 std::vector<plan::BoundColumn> PartGroupingSetsOperator::RootKeys(std::size_t root) const {
@@ -1853,6 +1880,11 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
     dense_ctx_ = ctx;
     return arrow::Status::OK();
   }
+  const auto shard = RollupShard(shape_, routing_key_, num_parts_, max_rows);
+  sharded_ = shard.has_value();
+  if (sharded_ && profile() != nullptr) {
+    profile()->Max("rollup_shards_per_bucket", MetricUnit::kCount, 2);
+  }
   std::vector<std::vector<plan::BoundColumn>> root_keys;
   root_keys.reserve(roots_.size());
   std::vector<std::optional<std::size_t>> root_routing;
@@ -1862,7 +1894,7 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
   }
   auto task = [pipeline = pipeline_, part_ctx = PartContext(ctx), keys_of = std::move(root_keys),
                routing = std::move(root_routing), aggregates = aggregates_, width = input_width_,
-               rollup = !shape_.rollup.empty(),
+               shard, rollup = !shape_.rollup.empty(),
                profile = profile()](int64_t part, const std::atomic<bool>& stop,
                                     PartReads& reads) -> arrow::Result<PartRoots> {
     const ProfileTimer part_time(profile, "part_time");
@@ -1872,7 +1904,7 @@ arrow::Status PartGroupingSetsOperator::Open(ExecContext& ctx) {
       ARROW_ASSIGN_OR_RAISE(PartGrouper grouper,
                             PartGrouper::Make(keys, aggregates, width, part_ctx,
                                               LocalGroupLayout::kAdaptive, nullptr, profile));
-      grouper.SetRoutingKey(routing[groupers.size()]);
+      grouper.SetRoutingKey(routing[groupers.size()], shard);
       groupers.push_back(std::move(grouper));
     }
     ARROW_RETURN_NOT_OK(RunPart(
@@ -2013,12 +2045,13 @@ arrow::Status PartGroupingSetsOperator::DecodeGroups(GroupTable& decoded, const 
 
 arrow::Status PartGroupingSetsOperator::Merge() {
   // Every root's partitions, made before the first part so that a run over no parts has them: a
-  // table without keys has one partition (GroupTable::Partition), any other kPartitions.
+  // table without keys has one partition (GroupTable::Partition).
   tables_.clear();
   tables_.resize(shape_.sets.size());
   std::size_t lanes_count = 1;
+  const auto buckets = sharded_ ? GroupTable::kRollupBuckets : GroupTable::kPartitions;
   for (const std::size_t r : roots_) {
-    const std::size_t partitions = shape_.sets[r].empty() ? 1 : GroupTable::kPartitions;
+    const std::size_t partitions = shape_.sets[r].empty() ? 1 : buckets;
     lanes_count = std::max(lanes_count, partitions);
     for (std::size_t p = 0; p < partitions; ++p) {
       ARROW_ASSIGN_OR_RAISE(
@@ -2050,26 +2083,41 @@ arrow::Status PartGroupingSetsOperator::Merge() {
         RecordGroupCounts(*profile(), root, LocalGroupLayout::kAdaptive);
       }
     }
-    status = lanes.Add(index, [this, roots = *std::move(part)](std::size_t p) -> arrow::Status {
-      for (std::size_t i = 0; i < roots_.size(); ++i) {
-        std::vector<std::unique_ptr<GroupTable>>& tables = tables_[roots_[i]];
-        if (p >= tables.size()) {
-          continue;
-        }
-        const PartGroups& groups = *(*roots)[i];
-        {
-          const ProfileTimer merging(profile(), "local_path");
-          ARROW_RETURN_NOT_OK(tables[p]->MergePartition(*groups.table, p));
-        }
-        if (p < groups.rows.size()) {  // the part's routed rows follow its local groups
-          const ProfileTimer merging(profile(), "routed_path");
-          for (const auto& rows : groups.rows[p]) {
-            ARROW_RETURN_NOT_OK(tables[p]->Consume(*rows));
-          }
-        }
+    // A sharded rollup has one root and can have many empty lanes. Avoid
+    // submitting a task for each empty lane on every part.
+    std::array<bool, GroupTable::kRollupBuckets> active{};
+    std::span<const bool> mask;
+    if (sharded_) {
+      const auto& groups = *(**part).front();
+      for (std::size_t p = 0; p < lanes_count; ++p) {
+        active[p] = !groups.table->partition_groups(p).empty() ||
+                    (p < groups.rows.size() && !groups.rows[p].empty());
       }
-      return arrow::Status::OK();
-    });
+      mask = active;
+    }
+    status = lanes.Add(
+        index,
+        [this, roots = *std::move(part)](std::size_t p) -> arrow::Status {
+          for (std::size_t i = 0; i < roots_.size(); ++i) {
+            std::vector<std::unique_ptr<GroupTable>>& tables = tables_[roots_[i]];
+            if (p >= tables.size()) {
+              continue;
+            }
+            const PartGroups& groups = *(*roots)[i];
+            {
+              const ProfileTimer merging(profile(), "local_path");
+              ARROW_RETURN_NOT_OK(tables[p]->MergePartition(*groups.table, p));
+            }
+            if (p < groups.rows.size()) {  // the part's routed rows follow its local groups
+              const ProfileTimer merging(profile(), "routed_path");
+              for (const auto& rows : groups.rows[p]) {
+                ARROW_RETURN_NOT_OK(tables[p]->Consume(*rows));
+              }
+            }
+          }
+          return arrow::Status::OK();
+        },
+        mask);
     if (!status.ok()) {
       break;
     }
@@ -2134,7 +2182,7 @@ arrow::Status PartGroupingSetsOperator::SplitFirstSubtotal(std::span<const std::
                                                            std::span<std::size_t> counts) {
   const auto& first = shape_.rollup.front();
   const auto& root = tables_[first.parent];
-  constexpr auto kBuckets = GroupTable::kPartitions;
+  constexpr auto kBuckets = GroupTable::kRollupBuckets;
   std::array<std::array<std::unique_ptr<GroupTable>, kMaxSubtotalRanges>, kBuckets> ranges;
   std::array<std::size_t, kBuckets> split{};
   std::size_t candidates = 0;
@@ -2244,14 +2292,15 @@ arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::TryParallelRol
       !std::ranges::all_of(
           shape_.rollup,
           [&](const auto& level) {
-            return shape_.sets[level.set].empty() || derivation_[level.set] == Derivation::kLocal;
+            const auto& set = shape_.sets[level.set];
+            return set.empty() || SetRoutingKey(set, routing_key_).has_value();
           })) {
     return std::vector<std::size_t>{};
   }
   const auto& first = shape_.rollup.front();
   const auto& root = tables_[first.parent];
-  std::array<std::size_t, GroupTable::kPartitions> weights{};
-  std::array<std::size_t, GroupTable::kPartitions> counts{};
+  std::array<std::size_t, GroupTable::kRollupBuckets> weights{};
+  std::array<std::size_t, GroupTable::kRollupBuckets> counts{};
   std::vector<std::size_t> active;
   for (std::size_t p = 0; p < root.size(); ++p) {
     weights[p] = root[p]->num_groups();
@@ -2346,8 +2395,8 @@ arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::Probe() {
   std::vector<std::size_t> probes;  // the other sets whose way the probe decides
   for (std::size_t s = 0; s < sets; ++s) {
     if (!shape.root(s)) {
-      // A set retaining the routing key is complete within each root bucket.
-      if (SetRoutingKey(shape.sets[s], routing_key_).has_value()) {
+      // Only sets retaining the entire distribution key are complete locally.
+      if (SetRoutingKey(shape.sets[s], routing_key_) && (!sharded_ || shape.sets[s].size() >= 2)) {
         derivation_[s] = Derivation::kLocal;
       }
       partial_[s].resize(tables_[shape.sources[s]].size());
@@ -2383,17 +2432,17 @@ arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::Probe() {
     estimate_[s] =
         std::min<int64_t>(root_groups[r], Int128ToInt64(scaled).value_or(root_groups[r]));
     const bool reduces = groups * 4 <= int64_t{root.num_groups()};
-    if (derivation_[s] == Derivation::kLocal) {
-      // A non-reducing probe can be as large as its root. Under a limit keep its estimate
-      // and build the table once its batch is admitted.
-      if (!limited || reduces) {
-        partial_[s][largest[r]] = std::move(table);
-      }
-    } else if (reduces) {
-      ARROW_RETURN_NOT_OK(table->Partition());
-      partial_[s][largest[r]] = std::move(table);  // the probe is that partition's first merge
-    } else {
+    // A sharded singleton always follows the parallel rollup's reduction
+    // order, even when this particular bucket does not reduce.
+    if (!reduces && !sharded_ && derivation_[s] != Derivation::kLocal) {
       derivation_[s] = Derivation::kSplit;
+    } else if (!limited || reduces) {
+      // Under a limit keep only the estimate of a non-reducing probe.
+      // Build the table once its batch is admitted.
+      if (derivation_[s] != Derivation::kLocal) {
+        ARROW_RETURN_NOT_OK(table->Partition());
+      }
+      partial_[s][largest[r]] = std::move(table);
     }
     return arrow::Status::OK();
   };
@@ -2727,7 +2776,7 @@ arrow::Result<Batch> PartGroupingSetsOperator::Next() {
         if (routing_key_) {
           partition_.bucket =
               SetRoutingKey(shape.sets[s], routing_key_).has_value()
-                  ? next_partition_
+                  ? next_partition_ % partition_.count
                   : FinishGroupKeyHash(MixGroupKeyHash(kGroupKeySeed, kNullGroupKeyHash)) &
                         (GroupTable::kPartitions - 1);
         }
@@ -2761,7 +2810,7 @@ arrow::Status PartGroupingSetsOperator::BuildRows(std::size_t set) {
   // Sparse routed rollups can fit in one wave even when their physical bucket IDs
   // span several waves. Keep the IDs for emission, but give empty slots to real work.
   const bool routed = routing_key_.has_value() && !shape_.rollup.empty();
-  std::array<std::size_t, GroupTable::kPartitions> active;
+  std::array<std::size_t, GroupTable::kRollupBuckets> active;
   std::size_t count = 0;
   while (built_ < tables_[set].size() && count < wave) {
     const auto p = built_++;

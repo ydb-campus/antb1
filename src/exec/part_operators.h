@@ -212,7 +212,10 @@ class PartGrouper {
                                          const RoutedSums* routed_sums = nullptr,
                                          ProfileNode* profile = nullptr,
                                          bool first_seen_order = false);
-  void SetRoutingKey(std::optional<std::size_t> key) { groups_->table->set_routing_key(key); }
+  void SetRoutingKey(std::optional<std::size_t> key,
+                     std::optional<std::size_t> shard = std::nullopt) {
+    groups_->table->SetRoutingKey(key, shard);
+  }
   void DecideRouting(bool route);
   void AllowDeferredDistinct() {
     ANTB1_CHECK(groups_->partitioned != nullptr);
@@ -411,6 +414,8 @@ class PartGroupingSetsOperator final : public PartSink {
  private:
   std::optional<std::size_t> routing_key_;
   BatchPartition partition_{.count = GroupTable::kPartitions};
+
+  bool sharded_ = false;  // The finest levels have two tables per downstream bucket.
 
   // A part's groups, per root (in roots_ order).
   using PartRoots = std::shared_ptr<std::vector<std::shared_ptr<PartGroups>>>;

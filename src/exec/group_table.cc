@@ -130,10 +130,23 @@ arrow::Status HashGroupRows(const arrow::compute::ExecBatch& keys, const RowAt& 
   return arrow::Status::OK();
 }
 
-arrow::Result<std::vector<std::uint64_t>> RoutingHashes(const arrow::compute::ExecBatch& keys,
-                                                        std::optional<std::size_t> key) {
+arrow::Result<std::vector<std::uint64_t>> RoutingHashes(
+    const arrow::compute::ExecBatch& keys, std::optional<std::size_t> key,
+    std::optional<std::size_t> shard = std::nullopt) {
   if (key && keys.values.size() > 1) {
-    return KeyHashes(arrow::compute::ExecBatch({keys.values.at(*key)}, keys.length));
+    ARROW_ASSIGN_OR_RAISE(
+        auto hashes, KeyHashes(arrow::compute::ExecBatch({keys.values.at(*key)}, keys.length)));
+    if (shard) {
+      ARROW_ASSIGN_OR_RAISE(const auto extra, KeyHashes(arrow::compute::ExecBatch(
+                                                  {keys.values.at(*shard)}, keys.length)));
+      // The low bits are the bucket advertised to the consumer. Only the
+      // additional bit used by the root and finer subtotals comes from shard.
+      constexpr auto kBuckets = GroupTable::kPartitions;
+      for (std::size_t i = 0; i < hashes.size(); ++i) {
+        hashes[i] = (hashes[i] & (kBuckets - 1)) | ((extra[i] & 1U) * kBuckets);
+      }
+    }
+    return hashes;
   }
   return KeyHashes(keys);
 }
@@ -770,7 +783,7 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> GroupTable::Rout
     const arrow::RecordBatch& rows) const {
   ANTB1_CHECK(!keys_.empty());
   ARROW_ASSIGN_OR_RAISE(const auto keys, InputKeys(rows));
-  ARROW_ASSIGN_OR_RAISE(const auto hashes, RoutingHashes(keys, routing_key_));
+  ARROW_ASSIGN_OR_RAISE(const auto hashes, RoutingHashes(keys, routing_key_, shard_key_));
   // The rows in partition order (a stable counting sort), one Take, then a slice per partition.
   std::vector<std::int64_t> start(partitions_ + 1, 0);
   for (const std::uint64_t hash : hashes) {
@@ -836,7 +849,7 @@ arrow::Status GroupTable::Partition(std::size_t prefix, std::span<const std::uin
   arrow::compute::ExecBatch prefix_keys = uniques;
   prefix_keys.values.resize(prefix);
   ARROW_ASSIGN_OR_RAISE(std::vector<std::uint64_t> hashes,
-                        RoutingHashes(prefix_keys, routing_key_));
+                        RoutingHashes(prefix_keys, routing_key_, shard_key_));
   if (prefix < keys_.size() && !heavy.empty()) {
     ARROW_ASSIGN_OR_RAISE(const std::vector<std::uint64_t> all, KeyHashes(uniques));
     for (std::size_t g = 0; g < hashes.size(); ++g) {
@@ -870,6 +883,11 @@ arrow::Status GroupTable::Partition(std::size_t prefix, std::span<const std::uin
   for (const std::vector<std::uint32_t>& groups : partition_groups_) {
     const auto length = static_cast<std::int64_t>(groups.size());
     std::vector<arrow::Datum> values;
+    if (groups.empty()) {
+      // MergePartition checks for an empty group list before reading the keys.
+      partition_uniques_.emplace_back();
+      continue;
+    }
     values.reserve(columns.size());
     for (const std::shared_ptr<arrow::Array>& column : columns) {
       values.emplace_back(column->Slice(offset, length));
