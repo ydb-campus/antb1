@@ -1130,8 +1130,10 @@ every nonempty level retains the requested column. To spread the cost of the ext
 the rollup needs at least 64 parts, a known scan bound of at least 64 × 65,536 rows and
 two levels finer than a two-key subtotal. One hash
 bit from the other key of that subtotal selects the lane. A part skips lanes with neither
-local groups nor routed rows. The pair and all finer levels finish within each lane.
-The single-key subtotal, if present, merges across lanes using the requested column alone.
+local groups nor routed rows. Unused destinations share one empty batch per routing call.
+The pair and all finer levels finish within each lane. Each single-key subtotal bucket
+reads its two lanes in order, without building and repartitioning intermediate tables.
+It reads the two-key subtotal in a complete chain and the root groups otherwise.
 Emission drops the extra bit so the consumer still sees one bucket per key, including NULL.
 The split is independent of worker count and memory pressure to keep group order stable.
 

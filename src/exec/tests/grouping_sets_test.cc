@@ -1370,6 +1370,27 @@ void CheckShardedRollup(arrow::internal::Executor* executor) {
   ASSERT_TRUE(built.ok()) << built.status();
   EXPECT_GT(direct.parallel_rollup_buckets, 0);
   EXPECT_TRUE((*probed)->Equals(**built));
+
+  // Limiting the run to its serial peak splits the subtotals into batches.
+  // After emitting the root, project both sibling shards into each singleton
+  // bucket directly, preserving the order of the repeated singleton.
+  ASSERT_EQ(deferred.batches, 1);
+  MemoryBudget tight(limited.max_memory());
+  ProfileNode split;
+  BatchCounts batched;
+  {
+    const auto result = RunUnder(table, unique, tight, nullptr, batched, keys, 0, &split);
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_TRUE((*result)->Equals(**built));
+  }
+  EXPECT_EQ(tight.bytes_allocated(), 0);
+  EXPECT_GT(batched.batches, 1);
+  EXPECT_TRUE(std::ranges::any_of(split.metrics(), [](const auto& metric) {
+    return metric.name == "rollup_shards_per_bucket" && metric.value == 2;
+  }));
+  EXPECT_TRUE(std::ranges::any_of(split.metrics(), [](const auto& metric) {
+    return metric.name == "rollup_singleton_buckets" && metric.value > 0;
+  }));
 }
 
 void CheckParallelRollup(arrow::internal::Executor* executor) {

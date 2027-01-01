@@ -784,7 +784,7 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> GroupTable::Rout
   ANTB1_CHECK(!keys_.empty());
   ARROW_ASSIGN_OR_RAISE(const auto keys, InputKeys(rows));
   ARROW_ASSIGN_OR_RAISE(const auto hashes, RoutingHashes(keys, routing_key_, shard_key_));
-  // The rows in partition order (a stable counting sort), one Take, then a slice per partition.
+  // Stable counting sort into partition order, one Take, then a slice per active partition.
   std::vector<std::int64_t> start(partitions_ + 1, 0);
   for (const std::uint64_t hash : hashes) {
     ++start[PartitionOf(hash) + 1];
@@ -813,8 +813,19 @@ arrow::Result<std::vector<std::shared_ptr<arrow::RecordBatch>>> GroupTable::Rout
       arrow::RecordBatch::Make(rows.schema(), rows.num_rows(), std::move(columns));
   std::vector<std::shared_ptr<arrow::RecordBatch>> out;
   out.reserve(partitions_);
+  // A sparse rollup can route an entire batch to one lane. Share the empty
+  // batch so each unused lane does not allocate a view of every column.
+  std::shared_ptr<arrow::RecordBatch> empty;
   for (std::size_t p = 0; p < partitions_; ++p) {
-    out.push_back(sorted->Slice(start[p], start[p + 1] - start[p]));
+    const auto length = start[p + 1] - start[p];
+    if (length == 0) {
+      if (!empty) {
+        empty = sorted->Slice(0, 0);
+      }
+      out.push_back(empty);
+    } else {
+      out.push_back(sorted->Slice(start[p], length));
+    }
   }
   return out;
 }

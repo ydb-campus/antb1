@@ -436,12 +436,14 @@ class PartGroupingSetsOperator final : public PartSink {
   arrow::Result<std::vector<std::size_t>> TryParallelRollup(int64_t groups, std::size_t largest);
   arrow::Status SplitFirstSubtotal(std::span<const std::size_t> active,
                                    std::span<std::size_t> counts);
-  arrow::Result<std::unique_ptr<GroupTable>> MakeSubtotal(std::size_t set, bool partial) const;
+  arrow::Result<std::unique_ptr<GroupTable>> MakeSubtotal(std::size_t set, bool ordered) const;
   // The other sets to merge next, by their entries from `from_entry` on: as many as fit half of the
   // budget's free bytes by their estimates, at least one; all of them without a limit.
   [[nodiscard]] std::vector<std::size_t> NextBatch(std::size_t from_entry) const;
   // Builds partial tables per bucket, then combines them for sets spanning multiple buckets.
   arrow::Status DeriveBatch(const std::vector<std::size_t>& batch);
+  // Project the two shards of one routing bucket straight into its single-key subtotal.
+  arrow::Status MergeRollupSingleton(std::size_t set, std::size_t bucket, bool chained);
   // A root partition's groups projected to `set`'s keys.
   [[nodiscard]] arrow::compute::ExecBatch Projected(const std::optional<KeySnapshot>& uniques,
                                                     std::size_t set, std::size_t groups) const;
@@ -475,7 +477,7 @@ class PartGroupingSetsOperator final : public PartSink {
   // The second level's state (Probe, DeriveBatch), per distinct set: its merge strategy,
   // its estimated groups, its probe's first merge until merged, whether merged, and per root the
   // sets left to merge from it.
-  enum class Derivation : std::uint8_t { kReduce, kSplit, kLocal };
+  enum class Derivation : std::uint8_t { kReduce, kSplit, kLocal, kSibling };
   bool chain_rollup_ = false;  // the first subtotal reduced the sampled root bucket at least 4:1
   std::vector<Derivation> derivation_;
   std::vector<int64_t> estimate_;

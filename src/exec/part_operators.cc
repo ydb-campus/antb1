@@ -2161,11 +2161,11 @@ arrow::compute::ExecBatch PartGroupingSetsOperator::Projected(
 }
 
 arrow::Result<std::unique_ptr<GroupTable>> PartGroupingSetsOperator::MakeSubtotal(
-    std::size_t set, bool partial) const {
+    std::size_t set, bool ordered) const {
   return GroupTable::Make(
       SetKeys(keys_, shape_.sets[set]), aggregates_, input_width_, pool_, budget_,
       /*first_keys=*/true, GroupTable::kPartitions,
-      {.estimate = false, .first_seen_order = partial && !shape_.rollup.empty()},
+      {.estimate = false, .first_seen_order = ordered && !shape_.rollup.empty()},
       GroupTableMode::kSeparate, profile());
 }
 
@@ -2395,9 +2395,10 @@ arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::Probe() {
   std::vector<std::size_t> probes;  // the other sets whose way the probe decides
   for (std::size_t s = 0; s < sets; ++s) {
     if (!shape.root(s)) {
-      // Only sets retaining the entire distribution key are complete locally.
-      if (SetRoutingKey(shape.sets[s], routing_key_) && (!sharded_ || shape.sets[s].size() >= 2)) {
-        derivation_[s] = Derivation::kLocal;
+      // Only the singleton loses the shard key while keeping the routing key.
+      if (SetRoutingKey(shape.sets[s], routing_key_)) {
+        derivation_[s] =
+            sharded_ && shape.sets[s].size() == 1 ? Derivation::kSibling : Derivation::kLocal;
       }
       partial_[s].resize(tables_[shape.sources[s]].size());
       ++pending_[shape.sources[s]];
@@ -2431,10 +2432,11 @@ arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::Probe() {
     const Int128 scaled = Int128{groups} * root_groups[r] / std::max<int64_t>(root.num_groups(), 1);
     estimate_[s] =
         std::min<int64_t>(root_groups[r], Int128ToInt64(scaled).value_or(root_groups[r]));
+    if (derivation_[s] == Derivation::kSibling) {
+      return arrow::Status::OK();  // Only the estimate is needed for batch admission.
+    }
     const bool reduces = groups * 4 <= int64_t{root.num_groups()};
-    // A sharded singleton always follows the parallel rollup's reduction
-    // order, even when this particular bucket does not reduce.
-    if (!reduces && !sharded_ && derivation_[s] != Derivation::kLocal) {
+    if (!reduces && derivation_[s] == Derivation::kReduce) {
       derivation_[s] = Derivation::kSplit;
     } else if (!limited || reduces) {
       // Under a limit keep only the estimate of a non-reducing probe.
@@ -2512,6 +2514,39 @@ std::vector<std::size_t> PartGroupingSetsOperator::NextBatch(std::size_t from_en
   return batch;
 }
 
+arrow::Status PartGroupingSetsOperator::MergeRollupSingleton(std::size_t set, std::size_t bucket,
+                                                             bool chained) {
+  // A complete chain keeps the two-key level alive. In a later batch only the
+  // root is guaranteed to remain, and emitting it consumes its key chunks.
+  std::size_t source = shape_.sources[set];
+  std::span<const std::size_t> columns = shape_.columns[set];
+  if (chained) {
+    const auto level = std::ranges::find(shape_.rollup, set, &GroupingSetsShape::RollupLevel::set);
+    ANTB1_CHECK(level != shape_.rollup.end());
+    source = level->parent;
+    columns = level->columns;
+  }
+  ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(set, true));
+  for (std::size_t p = bucket; p < tables_[source].size(); p += GroupTable::kPartitions) {
+    const auto& groups = *tables_[source][p];
+    if (groups.num_groups() == 0) {
+      continue;
+    }
+    if (emitted_[source]) {
+      ARROW_ASSIGN_OR_RAISE(const auto snapshot, groups.uniques());
+      ARROW_RETURN_NOT_OK(table->MergeProjected(
+          groups, ProjectKeys(snapshot.batch, shape_.columns[set]), EveryGroup(groups)));
+    } else {
+      ARROW_RETURN_NOT_OK(table->MergeProjectedChunks(groups, columns));
+    }
+  }
+  if (profile() != nullptr && table->num_groups() != 0) {
+    profile()->Add("rollup_singleton_buckets", MetricUnit::kCount, 1);
+  }
+  tables_[set][bucket] = std::move(table);
+  return arrow::Status::OK();
+}
+
 arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_t>& batch) {
   const GroupingSetsShape& shape = shape_;
   const std::size_t sets = shape.sets.size();
@@ -2528,7 +2563,8 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
   for (std::size_t p = 0; p < partitions; ++p) {
     const auto pending = std::ranges::count_if(batch, [&](std::size_t s) {
       const auto& root = tables_[shape.sources[s]];
-      return p < root.size() && root[p]->num_groups() != 0 && partial_[s][p] == nullptr;
+      return derivation_[s] != Derivation::kSibling && p < root.size() &&
+             root[p]->num_groups() != 0 && partial_[s][p] == nullptr;
     });
     if (pending > 0) {
       active.push_back(p);
@@ -2569,7 +2605,8 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
           std::optional<KeySnapshot> uniques;
           for (std::size_t i = task % lanes; i < batch.size(); i += lanes) {
             const auto s = complete_rollup ? shape.rollup[i].set : batch[i];
-            if (shape.sources[s] != r || partial_[s][p] != nullptr) {
+            if (shape.sources[s] != r || derivation_[s] == Derivation::kSibling ||
+                partial_[s][p] != nullptr) {
               continue;
             }
             if (!uniques.has_value() && (emitted_[r] || derivation_[s] == Derivation::kSplit)) {
@@ -2585,8 +2622,12 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
             ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(s, true));
             if (chained && i > 0) {
               const auto& level = shape.rollup[i];
-              ARROW_RETURN_NOT_OK(
-                  table->MergeProjectedChunks(*partial_[level.parent][p], level.columns));
+              // The grand total can still reduce locally from the pair. The
+              // singleton has no shard-local table and runs after the barrier.
+              const auto parent = derivation_[level.parent] == Derivation::kSibling
+                                      ? shape.rollup[i - 1].parent
+                                      : level.parent;
+              ARROW_RETURN_NOT_OK(table->MergeProjectedChunks(*partial_[parent][p], level.columns));
             } else if (emitted_[r]) {
               ARROW_RETURN_NOT_OK(table->MergeProjected(
                   root, Projected(uniques, s, root.num_groups()), EveryGroup(root)));
@@ -2626,6 +2667,9 @@ arrow::Status PartGroupingSetsOperator::DeriveBatch(const std::vector<std::size_
   }
   ARROW_RETURN_NOT_OK(ForEach(executor_, finals.size(), [&](std::size_t i) -> arrow::Status {
     const auto [s, q] = finals[i];
+    if (derivation_[s] == Derivation::kSibling) {
+      return MergeRollupSingleton(s, q, chained);
+    }
     const std::vector<std::unique_ptr<GroupTable>>& roots = tables_[shape.sources[s]];
     ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(s, false));
     for (std::size_t p = 0; p < roots.size(); ++p) {
