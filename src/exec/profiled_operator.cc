@@ -17,6 +17,7 @@ using Clock = std::chrono::steady_clock;
 }  // namespace
 
 arrow::Status ProfiledOperator::Open(ExecContext& ctx) {
+  const CpuScope cpu(node_);
   const auto start = Clock::now();
   arrow::Status status = input_->Open(ctx);
   node_->AddTime(Clock::now() - start);
@@ -31,6 +32,7 @@ arrow::Status ProfiledOperator::Open(ExecContext& ctx) {
 }
 
 arrow::Result<Batch> ProfiledOperator::Next() {
+  const CpuScope cpu(node_);
   const auto start = Clock::now();
   arrow::Result<Batch> batch = input_->Next();
   node_->AddTime(Clock::now() - start);
@@ -51,6 +53,7 @@ arrow::Result<Batch> ProfiledOperator::Next() {
 }
 
 arrow::Status ProfiledOperator::Close() {
+  const CpuScope cpu(node_);
   const auto start = Clock::now();
   arrow::Status status = input_->Close();
   if (!status.ok() && node_->choices() != nullptr) {

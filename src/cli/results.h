@@ -46,7 +46,8 @@ class Results {
   bool searching() const { return text_.searching(); }
   Position DrawSearch(Frame& frame, Size size) const { return text_.DrawSearch(frame, size); }
   std::size_t error_line() const { return error_line_; }
-  std::string Title(Tab tab, std::string_view name, int width) const;
+  // Lay out the heading and choose the matching summary line for Draw.
+  std::string LayoutTitle(Tab tab, std::string_view name, int width);
   std::string SelectionLabel() const;
   void Draw(Frame& frame, Position origin, Size area, bool focused = false);
   std::optional<CellView> Handle(const Event& event);
@@ -63,7 +64,9 @@ class Results {
   bool stale_ = false;
   std::size_t error_line_ = 0;
   std::string summary_;
-  std::array<std::string, 3> totals_;  // Full, compact and narrow Analyze headings.
+  std::array<std::string, 4> totals_;  // Full and compact, then two widths with CPU in the summary.
+  std::string split_summary_;
+  bool split_totals_ = false;
   TextView text_;
   bool failed_ = false;
 };

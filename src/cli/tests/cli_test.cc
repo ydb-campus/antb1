@@ -174,7 +174,8 @@ TEST_F(CliTest, DryExplainFormatsAgreeWithoutExecutingTheQuery) {
     EXPECT_EQ(std::ranges::count(json.out, '\n'), 1);
     EXPECT_TRUE(json.out.contains(R"("detail":"Scan table=t )"));
     EXPECT_EQ(json.out.contains(R"("per_part":)"), physical);
-    for (const auto* key : {"address", "runs", "rows", "time_ns", "metrics"}) {
+    for (const auto* key :
+         {"address", "runs", "rows", "time_ns", "cpu_time_ns", "self_cpu_time_ns", "metrics"}) {
       EXPECT_FALSE(json.out.contains(std::format(R"("{}":)", key))) << key;
     }
   }

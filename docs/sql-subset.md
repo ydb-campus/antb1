@@ -258,8 +258,9 @@ registrations mark previous output stale. F6, F8 and F10 preserve the grid. F5 a
 execution, even if the query fails. Analyze discards the rows it produces. Press F5 to populate Results again.
 
 Explain, Physical and Analyze use color to distinguish operators, details and runtime statistics
-unless `NO_COLOR` is set to a nonempty value. Analyze shows total time, rows, peak memory and thread
-count once in the pane heading. The heading stays visible as the plan scrolls and is excluded from search.
+unless `NO_COLOR` is set to a nonempty value. Analyze shows elapsed time, CPU time, rows, peak memory and
+thread count in the pane heading. When they do not all fit, CPU time moves to the summary below the plan.
+Both lines stay visible as the plan scrolls and are excluded from search.
 When space is tight, `Σ` marks the totals, `r` and `t` label rows and threads, and `Analyze*` marks stale output.
 
 Tab cycles focus from the editor to the active output tab, then to the schema sidebar when visible and
@@ -1926,12 +1927,13 @@ With SQL supplied by `-c` or `-f`, every `antb1 explain` mode accepts `--format 
 | --- | --- | --- |
 | `antb1 explain` | Optimized logical plan | `name`, `detail`, optional `notes`, optional `address` with `--addresses`, `inputs` |
 | `antb1 explain --physical` | Physical operators | `name`, `detail`, `per_part`, `inputs` |
-| `antb1 explain --analyze` | Physical operators with measurements | Physical fields plus `runs`, `rows`, `batches`, `time_ns`, `self_time_ns`, `has_timed_inputs` and `metrics` |
+| `antb1 explain --analyze` | Physical operators with measurements | Physical fields plus `runs`, `rows`, `batches`, `time_ns`, `self_time_ns`, `cpu_time_ns`, `self_cpu_time_ns`, `has_timed_inputs` and `metrics` |
 
 JSON output is one object on stdout. Its `output` string contains the `Output:` line with result names and
 types. Start at `plan`, the root node, and follow each node's `inputs` array in order. A leaf has
 `"inputs":[]`. The boolean `per_part` identifies operators that run once per part. An analyzed document
-also has top-level `time_ns`, `rows`, `peak_memory_bytes` and `threads`. For [errors](#exit-codes), read stderr.
+also has top-level `time_ns`, `cpu_time_ns`, `rows`, `peak_memory_bytes` and `threads`.
+For [errors](#exit-codes), read stderr.
 When combining `--format json` with `--trace`, specify `--trace-out` for the trace.
 
 Logical nodes with annotations include a `notes` array of plain strings in display order. A shared
@@ -1948,11 +1950,24 @@ In `metrics`, keys ending in `_ns` measure nanoseconds and keys ending in `_byte
 Other values are counts. A count whose name already ends in `_ns`, `_bytes` or `_count` gets an extra
 `_count` suffix so its key stays distinct from a measurement.
 
-Every analyzed node now includes the boolean `has_timed_inputs`. It is true when the operator's timer
+Both `time_ns` and `self_time_ns` measure wall time, including waits.
+Every analyzed node includes the boolean `has_timed_inputs`. It is true when the operator's timer
 covers at least one input on the same thread. The text view then shows `self`. To compute `self_time_ns`,
 the engine subtracts the time spent on those inputs from `time_ns`. Use this value directly in scripts.
 Subtracting the times of all displayed children can give a wrong answer because a pipeline can prepare
 a build outside the join or run parts on other threads.
+
+`self_cpu_time_ns` measures the user and system CPU time spent on the operator itself, summed over
+the calling thread and its workers. A blocked thread consumes no CPU while it waits. Several threads
+working at once can consume more CPU time than the elapsed wall time.
+
+`cpu_time_ns` adds the operator's own CPU time to the inclusive CPU times of all its displayed inputs.
+This includes each build under its join and each shared producer under its first consumer only.
+The top-level CPU time equals the root's `cpu_time_ns`. To break it down by operator, sum
+`self_cpu_time_ns` across the tree. The total includes work repeated on a displayed operator, such as a
+retried part. It excludes planning, attempts replaced in the displayed plan and work outside the profiled
+operators. If a thread clock fails, the affected measurements and totals that depend on them are
+`null` in JSON and `n/a` in text.
 
 ### Reading a logical plan
 
@@ -2245,12 +2260,14 @@ with none of them beside it is a filter the run declined.
 ([ADR 0015](adr/0015-query-profiles.md)). It takes `--threads`, `--batch-size`, `--memory-limit` and
 [`--format text|json`](#explain-formats). Its errors and exit codes are those of `antb1 query`.
 
-- The text starts with the `Output:` line and a `Total:` line (time, result rows, peak memory, threads).
+- The text starts with the `Output:` line and a `Total:` line (wall time, CPU time, result rows, peak memory, threads).
 - Then comes one line per physical operator, root first, linked as EXPLAIN: its name, its logical node's EXPLAIN
   text (without a first word that repeats the name), and in brackets:
   - `rows` and `batches` it returned;
-  - its `time`, or for an operator of a part pipeline, `parts=N` and its time summed over the parts;
-  - `self`, its time without the inputs that ran inside it;
+  - its wall `time`, or for an operator of a part pipeline, `parts=N` and its time summed over the parts;
+  - `self`, its wall time without the inputs that ran inside it;
+  - `cpu`, the CPU time of the displayed subtree, and `self_cpu`, the operator's own CPU time.
+    A leaf shows just `cpu` because both values are equal. See [EXPLAIN formats](#explain-formats);
   - its metrics.
 - A `Scan` that applies predicates of the `Filter` above it while it reads (filter pushdown,
   [ADR 0020](adr/0020-filter-pushdown.md)) says so after its EXPLAIN text, `, N pushed predicates`; its `rows` are
@@ -2551,15 +2568,18 @@ with none of them beside it is a filter the run declined.
 
 ```text
 Output: RegionID:INTEGER c:BIGINT
-Total: time=39.106ms rows=3 peak_memory=4.59 MB threads=1
-Project RegionID, c  [rows=3 batches=1 time=38.946ms self=0.007ms]
-  TopN Sort c DESC NULLS LAST, RegionID ASC NULLS LAST Limit 3  [rows=3 batches=1 time=38.939ms self=11.831ms
-  sort=0.011ms]
-    PartGroupAggregate GroupAggregate keys=[RegionID] COUNT(*)  [rows=4357 batches=698 time=27.108ms parts=11 skipped=0
-    part_time=6.161ms wait=6.185ms lanes_tail=0.001ms build=2.297ms groups=4357]
-      Filter IsMobile = 1  [rows=5064 batches=11 parts=11 time=2.075ms (summed over parts) self=0.288ms]
-        Scan table=t source=parquet(files=4, rows=10000) columns=[RegionID, IsMobile]  [rows=10000 batches=11 parts=11
-        time=1.787ms (summed over parts)]
+Total: time=52.243ms cpu=39.390ms rows=3 peak_memory=2.94 MB threads=4
+Project RegionID, c  [rows=3 batches=1 time=50.255ms self=0.017ms cpu=39.390ms self_cpu=0.016ms]
+└─TopN Sort c DESC NULLS LAST, RegionID ASC NULLS LAST Limit 3  [rows=3 batches=1 time=50.238ms self=0.679ms
+  cpu=39.374ms self_cpu=0.643ms sort=0.406ms]
+  └─PartGroupAggregate GroupAggregate keys=[RegionID] COUNT(*) top-N per partition keep=3  [rows=96 batches=32
+    time=49.559ms cpu=38.731ms self_cpu=32.295ms parts=11 skipped=0 part_time=37.740ms wait=13.795ms
+    lanes_tail=14.926ms build=8.250ms groups=4357 local_groups=4854 local_path=16.833ms local_rows=5064
+    narrow_scan_parts=1 wide_scan_parts=10]
+    └─Filter IsMobile = 1  [rows=5064 batches=11 parts=11 time=24.072ms (summed over parts) self=0.108ms
+      cpu=6.436ms self_cpu=0.095ms]
+      └─Scan table=t source=parquet(files=4, rows=10000) columns=[RegionID, IsMobile], 1 pushed predicate
+        [rows=5064 batches=11 parts=11 time=23.964ms (summed over parts) cpu=6.341ms cols_filter_only=1]
 ```
 
 ## Types

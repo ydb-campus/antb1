@@ -3,6 +3,7 @@
 
 #include "antb1/exec/profile.h"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -64,10 +65,18 @@ plan::LogicalPlan PlanOf(plan::LogicalNodePtr root, std::size_t width) {
   return plan;
 }
 
+// One tick per boundary on each executing thread. A leaf call costs one tick,
+// regardless of the order in which the thread pool processes the parts.
+std::optional<int64_t> Tick() noexcept {
+  static thread_local int64_t tick = 0;
+  return ++tick;
+}
+
 // Runs `plan` profiled, on `executor` (nullptr: one thread).
 std::unique_ptr<ProfileNode> Profile(const plan::LogicalPlan& plan,
                                      arrow::internal::Executor* executor) {
   auto root = std::make_unique<ProfileNode>();
+  root->set_cpu_clock(&Tick);
   auto op = BuildPhysicalPlan(plan, root.get());
   EXPECT_TRUE(op.ok()) << op.status().ToString();
   ExecContext ctx{.pool = arrow::default_memory_pool(),
@@ -306,6 +315,12 @@ TEST_F(ProfileTest, JoinsShowBuildAndProbeLines) {
     ASSERT_EQ(probed->children().size(), 2U);
     const ProfileNode& probe = *probed->children()[0];
     const ProfileNode& build = *probed->children()[1];
+    EXPECT_GT(build.self_cpu_time(), std::chrono::nanoseconds(0));
+    EXPECT_GT(probe.self_cpu_time(), std::chrono::nanoseconds(0));
+    const ProfileNode& scan = *probe.children().front();
+    // Each part opens, produces batches, returns end of stream and closes.
+    EXPECT_EQ(scan.self_cpu_time(),
+              std::chrono::nanoseconds((3 * scan.instances()) + scan.batches()));
     EXPECT_EQ(probe.detail(), plan::ExplainNode(*join));
     EXPECT_EQ(build.detail(), plan::ExplainNode(*join));
     for (const char* metric : {"find", "gather", "window_rows"}) {
@@ -591,6 +606,7 @@ TEST_F(ProfileTest, TraceDistinguishesFailedOpenFromFailedCloseAfterExhaustion) 
 
   for (const bool fail_open : {true, false}) {
     ProfileNode profile(true);
+    profile.set_cpu_clock(&Tick);
     ProfiledOperator op(std::make_unique<FailingOperator>(fail_open), &profile);
     const auto result = Drain(op, {});
     ASSERT_FALSE(result.ok());
@@ -601,7 +617,61 @@ TEST_F(ProfileTest, TraceDistinguishesFailedOpenFromFailedCloseAfterExhaustion) 
     EXPECT_EQ(profile.choices()->failed.load(), 1);
     EXPECT_EQ(profile.choices()->exhausted.load(), fail_open ? 0 : 1);
     EXPECT_EQ(profile.instances(), 1);
+    EXPECT_EQ(profile.self_cpu_time(), std::chrono::nanoseconds(fail_open ? 1 : 3));
+    EXPECT_EQ(CpuScope::Current(), nullptr);
   }
+}
+
+TEST_F(ProfileTest, CpuBelongsOnlyToTheInnermostOperator) {
+  ProfileNode root;
+  root.set_cpu_clock(&Tick);
+  ProfileNode* producer = root.Park();
+  ProfileNode* input = producer->Child(0);
+  {
+    const CpuScope outer(&root);
+    {
+      const CpuScope nested(producer);
+      for (int i = 0; i < 3; ++i) {
+        const CpuScope batch(input);
+        const CpuScope same_owner(input);
+        EXPECT_EQ(CpuScope::Current(), input);
+      }
+      EXPECT_EQ(CpuScope::Current(), producer);
+    }
+    EXPECT_EQ(CpuScope::Current(), &root);
+  }
+  EXPECT_EQ(CpuScope::Current(), nullptr);
+  EXPECT_EQ(input->self_cpu_time(), std::chrono::nanoseconds(3));
+  EXPECT_EQ(producer->self_cpu_time(), std::chrono::nanoseconds(4));
+  EXPECT_EQ(root.self_cpu_time(), std::chrono::nanoseconds(2));
+}
+
+TEST_F(ProfileTest, CpuClockFailureInvalidatesAffectedIntervalsAndRestoresTheCaller) {
+  static thread_local std::optional<int64_t> now;
+  ProfileNode root;
+  root.set_cpu_clock([] noexcept { return now; });
+  ProfileNode* input = root.Child(0);
+  now = 10;
+  {
+    const CpuScope outer(&root);
+    {
+      const CpuScope inner(input);
+      now.reset();
+    }
+    EXPECT_EQ(CpuScope::Current(), &root);
+    now = 30;
+  }
+  EXPECT_FALSE(input->self_cpu_time());
+  EXPECT_FALSE(root.self_cpu_time());
+  EXPECT_EQ(CpuScope::Current(), nullptr);
+  {
+    const CpuScope backwards(root.Child(1));
+    now = 20;
+  }
+  EXPECT_FALSE(root.Child(1)->self_cpu_time());
+  ProfileNode trace_only(true);
+  const CpuScope disabled(&trace_only);
+  EXPECT_EQ(CpuScope::Current(), nullptr);
 }
 
 TEST_F(ProfileTest, UnmappedFieldKeepsThePartUntilAnotherPredicateExcludesIt) {

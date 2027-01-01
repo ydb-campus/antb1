@@ -20,18 +20,23 @@ namespace {
 
 // Keep the formatter's exact Total line when it fits. Shorter labels use the
 // original counters, so resizing never has to parse rounded values or rerun SQL.
-std::array<std::string, 3> TakeTotals(const Json& document, std::string& plan) {
+std::array<std::string, 4> TakeTotals(const Json& document, std::string& plan,
+                                      std::string& split_summary) {
   const auto begin = document.at("output").text().size() + 1;
   const auto end = plan.find('\n', begin);
   auto total = plan.substr(begin, end - begin);
   plan.erase(begin, end - begin + 1);
   const auto time = CompactDuration(document.at("time_ns").integer());
+  const auto& cpu_time = document.at("cpu_time_ns");
+  const auto cpu = cpu_time.is_null() ? "n/a" : CompactDuration(cpu_time.integer());
   const auto rows = document.at("rows").integer();
   const auto memory = CompactBytes(document.at("peak_memory_bytes").integer());
   const auto threads = document.at("threads").integer();
-  return {std::move(total),
-          std::format("Total: {}  {} row{}  peak {}  {} thread{}", time, rows, rows == 1 ? "" : "s",
-                      memory, threads, threads == 1 ? "" : "s"),
+  const auto counts = std::format("{} row{}  peak {}  {} thread{}", rows, rows == 1 ? "" : "s",
+                                  memory, threads, threads == 1 ? "" : "s");
+  split_summary = std::format("Rows discarded. F5  CPU {}", cpu);
+  return {std::move(total), std::format("Total: {}  CPU {}  {}", time, cpu, counts),
+          std::format("Total: {}  {}", time, counts),
           std::format("Total: {} {}r {} {}t", time, CompactCount(rows), memory, threads)};
 }
 
@@ -90,7 +95,7 @@ arrow::Status Results::Execute(engine::Session& session, Tab tab,
       auto document, session.ExplainJson(sql_, mode, nullptr, tab == Tab::kExplain && addresses));
   auto plan = engine::FormatPlan(document);
   if (tab == Tab::kAnalyze) {
-    totals_ = TakeTotals(document, plan);
+    totals_ = TakeTotals(document, plan, split_summary_);
     summary_ = "Rows discarded. F5 runs for results";
   }
   auto spans = PlanColors(plan, tab == Tab::kAnalyze);
@@ -159,7 +164,7 @@ std::string Results::SelectionLabel() const {
   return showing_grid() ? grid_->SelectionLabel() : std::string{};
 }
 
-std::string Results::Title(Tab tab, std::string_view name, int width) const {
+std::string Results::LayoutTitle(Tab tab, std::string_view name, int width) {
   std::string title(name);
   if (!empty()) {
     if (stale_) {
@@ -175,12 +180,15 @@ std::string Results::Title(Tab tab, std::string_view name, int width) const {
       title += "  " + SqlPreview(sql_, width);
     } else if (tab == Tab::kAnalyze && !failed_) {
       title += "  ";
-      for (const auto& total : totals_) {
+      for (std::size_t i = 0; i < totals_.size(); ++i) {
+        const auto& total = totals_[i];
         if (Narrow<int>(title.size() + total.size()) <= width) {
+          split_totals_ = i >= 2;
           return title + total;
         }
       }
-      // Even at the minimum width, keep all four measurements and a stale marker.
+      // Move CPU to the pinned summary and keep the stale marker at minimum width.
+      split_totals_ = true;
       constexpr std::string_view kLabel = "Total: ";
       title = std::format("{}{} Σ {}", name, stale_ ? "*" : "",
                           std::string_view(totals_.back()).substr(kLabel.size()));
@@ -195,7 +203,8 @@ void Results::Draw(Frame& frame, Position origin, Size area, bool focused) {
   }
   if (!summary_.empty() && area.rows > 0 && area.columns > 0) {
     --area.rows;
-    frame.Put({.row = origin.row + area.rows, .column = origin.column}, summary_, Style::kAccent);
+    frame.Put({.row = origin.row + area.rows, .column = origin.column},
+              split_totals_ ? split_summary_ : summary_, Style::kAccent);
   }
   if (showing_grid()) {
     grid_->Draw(frame, origin, area, focused);

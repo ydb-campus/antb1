@@ -1679,26 +1679,27 @@ set(_split "t=${_f}/hits_like_split/part-*.parquet")
 string(
   CONCAT _explain_analyze
   "^Output: RegionID:INTEGER c:BIGINT\n"
-  "Total: time=${_d} rows=3 peak_memory=${_mem} threads=4\n"
-  "Project RegionID, c  [[]rows=3 batches=1 time=${_d} self=${_d}[]]\n"
+  "Total: time=${_d} cpu=${_d} rows=3 peak_memory=${_mem} threads=4\n"
+  "Project RegionID, c  [[]rows=3 batches=1 time=${_d} self=${_d} cpu=${_d} self_cpu=${_d}[]]\n"
   "└─TopN Sort c DESC NULLS LAST, RegionID ASC NULLS LAST Limit 3  "
-  "[[]rows=3 batches=1 time=${_d} self=${_d} sort=${_d}[]]\n"
+  "[[]rows=3 batches=1 time=${_d} self=${_d} cpu=${_d} self_cpu=${_d} sort=${_d}[]]\n"
   "  └─PartGroupAggregate GroupAggregate keys=[[]RegionID[]] COUNT[(][*][)] top-N per partition keep=3  "
   # rows is keep=3 per partition, so it tracks GroupTable::kPartitions: 96 at 32, 192 at 64.
-  "[[]rows=96 batches=[0-9]+ time=${_d} parts=11 skipped=0 part_time=${_d} wait=${_d} "
+  "[[]rows=96 batches=[0-9]+ time=${_d} cpu=${_d} self_cpu=${_d} "
+  "parts=11 skipped=0 part_time=${_d} wait=${_d} "
   # local_groups is each part's own group count summed, so it exceeds `groups`, the distinct
   # count over the whole table: the parts hold the same key in more than one of their tables.
   # routed_path is absent here because no part of this fixture routes (no raw_parts either).
   "lanes_tail=${_d} build=${_d} groups=4357 local_groups=[0-9]+ local_path=${_d} "
   "local_rows=[0-9]+ narrow_scan_parts=1 wide_scan_parts=10[]]\n"
   "    └─Filter IsMobile = 1  [[]rows=5064 batches=11 parts=11 time=${_d} [(]summed over parts[)] "
-  "self=${_d}[]]\n"
+  "self=${_d} cpu=${_d} self_cpu=${_d}[]]\n"
   # cols_filter_only: IsMobile is read so that the pushed predicate can be applied and by nothing
   # above the scan, so no batch carries it (ADR 0020). Asserted here rather than read by hand,
   # because a scan that stops doing it answers exactly the same.
   "      └─Scan table=t source=parquet[(]files=4, rows=10000[)] columns=[[]RegionID, IsMobile[]], "
   "1 pushed predicate  [[]rows=5064 batches=11 parts=11 time=${_d} [(]summed over parts[)] "
-  "cols_filter_only=1[]]$"
+  "cpu=${_d} cols_filter_only=1[]]$"
 )
 antb1_add_cli_golden(
   explain_analyze
@@ -1723,21 +1724,23 @@ antb1_add_cli_golden(
 set(_n "[0-9]+")
 string(
   CONCAT _explain_analyze_json
-  "^[{]\"output\":\"Output: count_star[(][)]:BIGINT\",\"time_ns\":${_n},\"rows\":1,"
+  "^[{]\"output\":\"Output: count_star[(][)]:BIGINT\",\"time_ns\":${_n},\"cpu_time_ns\":${_n},\"rows\":1,"
   "\"peak_memory_bytes\":${_n},\"threads\":1,\"plan\":"
   "[{]\"name\":\"PartAggregate\",\"detail\":\"Aggregate COUNT[(][*][)]\",\"per_part\":false,"
   "\"runs\":1,\"rows\":1,\"batches\":1,\"time_ns\":${_n},\"self_time_ns\":${_n},"
-  "\"has_timed_inputs\":false,"
+  "\"cpu_time_ns\":${_n},\"self_cpu_time_ns\":${_n},\"has_timed_inputs\":false,"
   "\"metrics\":[{]\"parts\":11,\"skipped\":0,\"part_time_ns\":${_n},\"wait_ns\":${_n},"
   "\"merge_ns\":${_n}[}],\"inputs\":[[]"
   "[{]\"name\":\"Filter\",\"detail\":\"Filter RegionID > 100\",\"per_part\":true,\"runs\":11,"
   "\"rows\":9640,\"batches\":11,\"time_ns\":${_n},\"self_time_ns\":${_n},"
-  "\"has_timed_inputs\":true,\"metrics\":[{][}],\"inputs\":[[]"
+  "\"cpu_time_ns\":${_n},\"self_cpu_time_ns\":${_n},\"has_timed_inputs\":true,"
+  "\"metrics\":[{][}],\"inputs\":[[]"
   "[{]\"name\":\"Scan\",\"detail\":\"Scan table=t source=parquet[(]files=4, rows=10000[)] "
   "columns=[[]RegionID[]], 1 pushed predicate\",\"per_part\":true,\"runs\":11,\"rows\":9640,\"batches\":11,"
   # COUNT(*) reads nothing above the Filter, so every column the scan reads is read to be compared
   # and for nothing else -- the case an empty `needed_above` names, and the most valuable one.
-  "\"time_ns\":${_n},\"self_time_ns\":${_n},\"has_timed_inputs\":false,"
+  "\"time_ns\":${_n},\"self_time_ns\":${_n},"
+  "\"cpu_time_ns\":${_n},\"self_cpu_time_ns\":${_n},\"has_timed_inputs\":false,"
   "\"metrics\":[{]\"cols_filter_only\":1[}],\"inputs\":[[][]]"
   "[}][]][}][]][}][}]$"
 )

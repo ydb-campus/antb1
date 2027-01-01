@@ -2853,6 +2853,7 @@ TEST_F(SessionTest, ExplainAnalyzeProfilesTheQuery) {
     EXPECT_EQ(profile->rows, result->table->num_rows());
     EXPECT_EQ(profile->threads, threads);
     EXPECT_GT(profile->peak_memory, 0);
+    EXPECT_EQ(profile->root->cpu_clock(), &exec::ThreadCpuTime);
     EXPECT_EQ(profile->output, "Output: AdvEngineID:SMALLINT count_star():BIGINT");
 
     const std::string text = FormatProfile(*profile, ProfileFormat::kText);
@@ -2865,10 +2866,12 @@ TEST_F(SessionTest, ExplainAnalyzeProfilesTheQuery) {
     ASSERT_GE(lines.size(), 5U) << text;
     EXPECT_EQ(lines[0], profile->output);
     EXPECT_TRUE(lines[1].starts_with("Total: time=")) << lines[1];
+    EXPECT_TRUE(lines[1].contains(" cpu=")) << lines[1];
     EXPECT_NE(lines[1].find(std::format(" rows=5 peak_memory=")), std::string::npos) << lines[1];
     std::string these;
     for (std::size_t i = 2; i < lines.size(); ++i) {
       EXPECT_NE(lines[i].find("  [rows="), std::string::npos) << lines[i];
+      EXPECT_TRUE(lines[i].contains(" cpu=")) << lines[i];
       EXPECT_TRUE(lines[i].ends_with(']')) << lines[i];
       // The operator and its rows, which do not depend on the threads.
       const std::size_t rows = lines[i].find("[rows=");

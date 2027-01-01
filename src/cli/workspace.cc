@@ -682,8 +682,9 @@ Screen Workspace::DrawContent(Size size, bool color) {
     const int width = size.columns - left - 1;
     const auto& spec = kTabs[active_];
     const bool debug = ShowingDebugger();
-    heading(Pane::kOutput, row, left,
-            debug ? debugger_->Title(width - 2) : output().Title(spec.tab, spec.name, width - 2));
+    heading(
+        Pane::kOutput, row, left,
+        debug ? debugger_->Title(width - 2) : output().LayoutTitle(spec.tab, spec.name, width - 2));
     const Position origin{.row = row + 1, .column = left + 1};
     const Size area{.rows = size.rows - row - 2, .columns = width};
     if (OutputEmpty()) {
