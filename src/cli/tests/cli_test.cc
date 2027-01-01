@@ -1608,13 +1608,18 @@ TEST_F(CliTest, WorkspaceRejectsInvalidStartupTablesAndOptions) {
   EXPECT_EQ(opened, 2);  // Only duplicate and missing files require opening the session.
 }
 
-TEST_F(CliTest, WorkspaceStartsOnTheRequestedTabOnlyWhenSqlIsAbsent) {
+TEST_F(CliTest, WorkspaceStartsOnTheRequestedTabWithoutSubmittingSql) {
   constexpr tui::Size kWide{.rows = 24, .columns = 120};
   std::string screen;
+  std::string loaded;
   CliHooks hooks;
+  hooks.seconds = [] {
+    ADD_FAILURE() << "opening the workspace must not submit SQL";
+    return 0.0;
+  };
   hooks.workspace = [&](const WorkspaceFactory& start) -> arrow::Status {
     ARROW_ASSIGN_OR_RAISE(auto ui, start());
-    EXPECT_TRUE(ui->editor().text().empty());
+    loaded = ui->editor().text();
     screen = ui->Draw(kWide, false).frame.Render();
     if (ui->registering()) {
       EXPECT_TRUE(ui->Handle({.key = tui::Key::kEscape}, kWide));
@@ -1622,12 +1627,14 @@ TEST_F(CliTest, WorkspaceStartsOnTheRequestedTabOnlyWhenSqlIsAbsent) {
     }
     return arrow::Status::OK();
   };
-  const auto launch = [&](std::vector<std::string> args, std::string_view hint) {
+  const auto launch = [&](std::vector<std::string> args, std::string_view hint,
+                          std::string_view sql = "") {
     screen.clear();
     const auto run = Invoke(std::move(args), "reserved for keys", hooks);
     EXPECT_EQ(run.code, kExitOk) << run.err;
     EXPECT_TRUE(run.out.empty());
     EXPECT_TRUE(run.err.empty());
+    EXPECT_EQ(loaded, sql);
     EXPECT_TRUE(screen.contains(hint)) << screen;
   };
   launch({}, "F5 Run SQL or selection");
@@ -1637,6 +1644,17 @@ TEST_F(CliTest, WorkspaceStartsOnTheRequestedTabOnlyWhenSqlIsAbsent) {
   launch({"explain", "--physical"}, "F8 Show physical plan");
   launch({"explain", "--analyze"}, "F7 Run SQL and show profile");
   launch({"schema"}, "Add Parquet table");
+
+  const std::string sql = "SELECT EventDate\nFROM t\n";
+  const auto file = WriteFile("query.sql", sql);
+  launch({"query", "-i"}, "F5 Run SQL or selection");
+  launch({"query", "--interactive", "--table", "t=" + path_, "-c", sql}, "F5 Run SQL or selection",
+         sql);
+  launch({"query", "-i", "-f", file}, "F5 Run SQL or selection", sql);
+  launch({"explain", "-i", "-c", "unfinished SQL"}, "F6 Show logical plan", "unfinished SQL");
+  launch({"explain", "--physical", "-i", "-f", file}, "F8 Show physical plan", sql);
+  launch({"explain", "--analyze", "--interactive", "--file", file}, "F7 Run SQL and show profile",
+         sql);
 }
 
 TEST_F(CliTest, WorkspaceNoMouseAppliesToAllInteractiveEntriesOnly) {
@@ -1761,6 +1779,13 @@ TEST_F(CliTest, WorkspaceRejectsInvalidAndOneShotOptionsBeforeTerminalSetup) {
       {"explain", "-f"},
       {"query", "-c", "", "-f", file},
       {"explain", "-c", "x", "-f", file},
+      {"query", "-i", "-c", "x", "-f", file},
+      {"query", "-i", "-c", ""},
+      {"explain", "-i", "-f", ""},
+      {"query", "-i", "-c", "-"},
+      {"explain", "--interactive", "-c", "x", "--format", "json"},
+      {"query", "-i", "-f", file, "--timing"},
+      {"query", "-i", "-f", file, "--trace", "summary", "--trace-out", trace},
       {"query", "--threads", "0"},
       {"query", "--table", "bad"},
       {"explain", "--set", "bad"},
@@ -1781,6 +1806,7 @@ TEST_F(CliTest, WorkspaceRejectsInvalidAndOneShotOptionsBeforeTerminalSetup) {
     EXPECT_EQ(Invoke(args, "", hooks).code, kExitUsage);
   }
   EXPECT_FALSE(fs::exists(trace));
+  EXPECT_EQ(Invoke({"query", "-i", "-f", file + ".missing"}, "", hooks).code, kExitIo);
 }
 
 TEST_F(CliTest, WorkspaceRejectsOneShotExplainOptionsBeforeCheckingSettings) {
