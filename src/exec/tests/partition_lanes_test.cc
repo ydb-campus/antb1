@@ -58,6 +58,29 @@ TEST(WorkSplitsTest, UsesOnlySpareSlotsThatShortenTheLongestTask) {
   check({std::numeric_limits<std::size_t>::max()}, 16, {4});
 }
 
+TEST(WorkSplitsTest, ChargesTheSharedSampleBeforeSplittingTheRemainingWork) {
+  constexpr std::size_t kSample = 65'536;
+  const auto check = [](const std::vector<std::size_t>& weights,
+                        const std::vector<std::size_t>& expected, std::size_t target) {
+    ProfileNode profile(true);
+    std::vector<std::size_t> counts(weights.size());
+    const auto work = PlanWorkSplits(weights, counts, 3, false, &profile, kSample, 4, kSample);
+    EXPECT_EQ(counts, expected);
+    testing::ExpectRuntimeChoice(
+        profile, "work_split", work.extra == 0 ? "no_reduction" : "spare_workers",
+        work.extra == 0 ? plan::TraceOutcome::kRejected : plan::TraceOutcome::kApplied,
+        {{"target", target}});
+  };
+  // Two chunks leave only one chunk to schedule after the sample.
+  check({2 * kSample}, {1}, 2 * kSample);
+  check({2 * kSample, 100'000}, {1, 1}, 2 * kSample);
+  check({(3 * kSample) - 1}, {1}, (3 * kSample) - 1);
+  check({(3 * kSample) + 1, 0, 1}, {2, 0, 1}, (2 * kSample) + 1);
+  // Both buckets start together. The unsplit second bucket limits the gain.
+  check({5 * kSample, 4 * kSample}, {2, 1}, 4 * kSample);
+  check({5 * kSample, (4 * kSample) + 1}, {1, 1}, 5 * kSample);
+}
+
 TEST(WorkSplitsTest, MeasuresSkewEvenWhenEveryWorkerIsBusy) {
   ProfileNode profile(true);
   const std::vector<std::size_t> weights{0, 1, 2, 600000};

@@ -29,7 +29,7 @@ bool ReducesLongestTask(std::size_t largest, std::size_t target) {
 
 WorkSplitPlan PlanWorkSplits(std::span<const std::size_t> weights, std::span<std::size_t> counts,
                              std::size_t workers, bool pressure, ProfileNode* profile,
-                             std::size_t minimum, std::size_t max_splits) {
+                             std::size_t minimum, std::size_t max_splits, std::size_t prefix) {
   ANTB1_CHECK(weights.size() == counts.size());
   ANTB1_CHECK(minimum > 0);
   ANTB1_CHECK(max_splits > 0);
@@ -48,18 +48,21 @@ WorkSplitPlan PlanWorkSplits(std::span<const std::size_t> weights, std::span<std
   // Always split the current longest range, breaking ties in input order. If even
   // one longest range cannot shrink, splitting shorter ranges cannot help either.
   std::size_t longest = plan.largest;
-  if (!pressure && plan.active > 0 && plan.active < workers) {
+  if (!pressure && plan.largest > prefix && plan.active < workers) {
+    const auto remaining = [weights, prefix](std::size_t i) {
+      return weights[i] - std::min(weights[i], prefix);
+    };
     for (std::size_t slots = plan.active;; ++slots) {
       std::size_t at = 0;
-      longest = 0;
+      longest = prefix;
       for (std::size_t i = 0; i < weights.size(); ++i) {
-        const auto size = Ceiling(weights[i], counts[i]);
+        const auto size = prefix + Ceiling(remaining(i), counts[i]);
         if (size > longest) {
           longest = size;
           at = i;
         }
       }
-      if (slots == workers || counts[at] >= max_splits || weights[at] / minimum <= counts[at]) {
+      if (slots == workers || counts[at] >= max_splits || remaining(at) / minimum <= counts[at]) {
         break;
       }
       ++counts[at];
@@ -68,11 +71,13 @@ WorkSplitPlan PlanWorkSplits(std::span<const std::size_t> weights, std::span<std
       longest = plan.largest;
     }
     // Drop redundant tasks when several ranges tie and only some could be split.
+    // Items completed in the first phase keep their original slot.
     for (std::size_t i = 0; i < weights.size(); ++i) {
-      counts[i] = Ceiling(weights[i], longest);
-      plan.extra += counts[i];
+      if (weights[i] > prefix) {
+        counts[i] = Ceiling(remaining(i), longest - prefix);
+        plan.extra += counts[i] - 1;
+      }
     }
-    plan.extra -= plan.active;
   }
   if (profile != nullptr) {
     const auto metric = [](std::size_t n) {

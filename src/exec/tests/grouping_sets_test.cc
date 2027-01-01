@@ -1206,10 +1206,11 @@ class RefuseRollupCombine final : public arrow::ProxyMemoryPool {
   std::atomic<bool> refused_{false};
 };
 
-// Route every root group to the same NULL bucket. The first subtotal drops a
+// The large NULL bucket has two full ranges left after sampling. An optional
+// one-row date bucket finishes during the sample. The first subtotal drops a
 // unique key or keeps it. The split cuts a key chunk and its ranges share groups.
 void CheckSplitSubtotal(arrow::internal::Executor* executor) {
-  constexpr int64_t kRows = (2 * 65'536) + 71;
+  constexpr int64_t kRows = (3 * 65'536) + 71;
   const auto schema = Table(false, 1)->schema();
   arrow::Int64Builder a;
   arrow::Int64Builder v;
@@ -1229,14 +1230,22 @@ void CheckSplitSubtotal(arrow::internal::Executor* executor) {
   const auto empty = [&](int field) {
     return arrow::MakeArrayOfNull(schema->field(field)->type(), kRows).ValueOrDie();
   };
+  arrow::Date32Builder d;
+  ASSERT_TRUE(d.AppendNulls(kRows - 1).ok());
+  ASSERT_TRUE(d.Append(1).ok());
   const auto batch = arrow::RecordBatch::Make(
       schema, kRows,
-      {a.Finish().ValueOrDie(), empty(1), empty(2), testing::Decimals(ColM().type, m), empty(4),
-       v.Finish().ValueOrDie()});
-  const auto table = std::make_shared<MemoryTable>(
-      schema, arrow::RecordBatchVector{batch->Slice(0, 50423), batch->Slice(50423)}, true);
+      {a.Finish().ValueOrDie(), empty(1), d.Finish().ValueOrDie(),
+       testing::Decimals(ColM().type, m), empty(4), v.Finish().ValueOrDie()});
   const std::vector<plan::BoundColumn> keys{ColD(), ColA(), ColV()};
-  for (const bool reduces : {true, false}) {
+  for (const auto& [reduces, tiny] :
+       {std::pair{true, false}, std::pair{true, true}, std::pair{false, false}}) {
+    SCOPED_TRACE(::testing::Message() << "reduces=" << reduces << ", tiny=" << tiny);
+    constexpr int64_t kCut = 50423;
+    const auto rows = tiny ? kRows : kRows - 1;
+    const auto table = std::make_shared<MemoryTable>(
+        schema, arrow::RecordBatchVector{batch->Slice(0, kCut), batch->Slice(kCut, rows - kCut)},
+        true);
     const std::size_t second = reduces ? 1 : 2;
     const Sets sets{{0, second}, {0, 1, 2}, {0}, {}, {0, second}};
     MemoryBudget serial(std::nullopt);
@@ -1249,12 +1258,13 @@ void CheckSplitSubtotal(arrow::internal::Executor* executor) {
       const auto actual = RunUnder(table, sets, budget, executor, counts, keys, 0);
       ASSERT_TRUE(actual.ok()) << actual.status();
       EXPECT_TRUE((*actual)->Equals(**expected));
+      EXPECT_EQ(counts.parallel_rollup_buckets, tiny ? 2 : 1);
       EXPECT_EQ(counts.extra, reduces ? 1 : 0);
       EXPECT_EQ(counts.chained, one.chained);
       EXPECT_EQ(counts.build_waves, 4);  // One per distinct set, preserving the repeated entry.
     }
     EXPECT_EQ(budget.bytes_allocated(), 0);
-    if (reduces) {
+    if (reduces && !tiny) {
       MemoryBudget tight(2 * serial.max_memory());
       BatchCounts limited;
       {

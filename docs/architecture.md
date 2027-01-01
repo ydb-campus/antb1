@@ -1135,13 +1135,16 @@ one fifth to justify the extra merge. Under memory pressure or with every worker
 the original schedule stands. The consumer submits each phase to the same executor and waits
 for it to finish. Worker tasks never wait for work they submitted.
 
-For an exact nested rollup, each candidate bucket first projects 65,536 root groups.
-The operator keeps that prefix and splits the remaining work only when the prefix reduces
-fourfold or its duplicate frequency predicts fourfold reduction within one piece. The latter
-estimate assumes uniform sampling and only affects scheduling. If a rejected bucket prevents
-the required one-fifth reduction, all buckets continue unsplit. Each task reads a contiguous
-range of the immutable key chunks into a private subtotal. Merging their states in range order
-preserves the first occurrence of each key. The complete bucket determines whether to chain
+For an exact nested rollup, the planner includes a shared sampling phase in its estimate.
+Each bucket projects up to 65,536 root groups concurrently, including buckets that will stay
+unsplit. Only the remaining groups count toward the minimum size of each parallel piece.
+The operator keeps each prefix and divides the rest evenly among the proposed tasks only
+when the prefix reduces fourfold or its duplicate frequency predicts fourfold reduction
+within one piece. This estimate assumes uniform sampling and only affects scheduling.
+If a rejected bucket prevents the required one-fifth reduction, all buckets continue
+unsplit. Each task reads a contiguous range of the immutable key chunks into a private
+subtotal. Merging the subtotals in range order preserves the first occurrence of each
+key. The complete bucket determines whether to chain
 later levels. The batch allowance includes an extra root-sized subtotal for the temporary
 tables. If allocation fails, the operator releases them and retries from the original roots.
 When building output from a routed rollup, empty buckets leave slots for later nonempty

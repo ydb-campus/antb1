@@ -2415,7 +2415,8 @@ with none of them beside it is a filter the run declined.
     assigning spare workers. Sizes count rows for ranking and root groups for rollups. Each
     metric keeps its maximum across scheduling decisions. The `work_split` trace records the
     predicted largest task and the number of proposed extra tasks even when the schedule stays
-    unchanged.
+    unchanged. For rollups the prediction includes the common sampling phase before
+    the remaining groups are divided among workers.
   - For a routed `Window`, `rank_bucket_splits` counts splits between complete partitions.
     `rank_fill_tasks` counts tasks filling the initial row references in parallel.
     `rank_extra_runs` counts additional sort runs within the remaining ranges. `rank_merge`

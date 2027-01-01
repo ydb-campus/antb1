@@ -2143,14 +2143,18 @@ arrow::Status PartGroupingSetsOperator::SplitFirstSubtotal(std::span<const std::
       split[candidates++] = p;
     }
   }
-  // Avoid merging nearly all groups twice for a fine-grained subtotal. Keep the sample
-  // as the start of the first range even if it rules out a split.
-  ARROW_RETURN_NOT_OK(ForEach(executor_, candidates, [&](std::size_t i) -> arrow::Status {
-    const auto p = split[i];
+  // Start every bucket together so that unsplit buckets also make progress while
+  // we sample. Keep each prefix even if the sample rules out a split.
+  ARROW_RETURN_NOT_OK(ForEach(executor_, active.size(), [&](std::size_t i) -> arrow::Status {
+    const auto p = active[i];
     auto& prefix = ranges[p][0];
     ARROW_ASSIGN_OR_RAISE(prefix, MakeSubtotal(first.set, true));
-    ARROW_RETURN_NOT_OK(prefix->MergeProjectedRange(*root[p], first.columns, 0, kSubtotalSample));
-    const auto size = root[p]->num_groups() / counts[p];
+    const auto end = std::min(kSubtotalSample, root[p]->num_groups());
+    ARROW_RETURN_NOT_OK(prefix->MergeProjectedRange(*root[p], first.columns, 0, end));
+    if (counts[p] == 1) {
+      return arrow::Status::OK();
+    }
+    const auto size = (root[p]->num_groups() - end) / counts[p];
     if (profile() != nullptr) {
       profile()->Max("rollup_sample_groups", MetricUnit::kCount, prefix->num_groups());
     }
@@ -2172,9 +2176,14 @@ arrow::Status PartGroupingSetsOperator::SplitFirstSubtotal(std::span<const std::
   std::array<std::pair<std::size_t, std::size_t>, kBuckets * kMaxSubtotalRanges> tasks{};
   std::size_t total = 0;
   std::size_t admitted = 0;
+  std::size_t extra = 0;
   for (const auto p : active) {
+    if (root[p]->num_groups() <= kSubtotalSample) {
+      continue;
+    }
     if (counts[p] > 1) {
       split[admitted++] = p;
+      extra += counts[p] - 1;
     }
     for (std::size_t i = 0; i < counts[p]; ++i) {
       tasks[total++] = {p, i};
@@ -2189,14 +2198,14 @@ arrow::Status PartGroupingSetsOperator::SplitFirstSubtotal(std::span<const std::
     ARROW_RETURN_NOT_OK(ForEach(executor_, total, [&](std::size_t task) -> arrow::Status {
       const auto [p, i] = tasks[task];
       auto& table = ranges[p][i];
+      const auto remaining = root[p]->num_groups() - kSubtotalSample;
       const auto boundary = [&](std::size_t j) {
-        return Narrow<std::uint32_t>(std::uint64_t{root[p]->num_groups()} * j / counts[p]);
+        return kSubtotalSample + Narrow<std::uint32_t>(std::uint64_t{remaining} * j / counts[p]);
       };
-      const auto begin = table ? kSubtotalSample : boundary(i);
       if (!table) {
         ARROW_ASSIGN_OR_RAISE(table, MakeSubtotal(first.set, true));
       }
-      return table->MergeProjectedRange(*root[p], first.columns, begin, boundary(i + 1));
+      return table->MergeProjectedRange(*root[p], first.columns, boundary(i), boundary(i + 1));
     }));
   }
   if (admitted > 0) {
@@ -2214,8 +2223,7 @@ arrow::Status PartGroupingSetsOperator::SplitFirstSubtotal(std::span<const std::
       return arrow::Status::OK();
     }));
     if (profile() != nullptr) {
-      profile()->Add("rollup_extra_tasks", MetricUnit::kCount,
-                     Narrow<int64_t>(total - active.size()));
+      profile()->Add("rollup_extra_tasks", MetricUnit::kCount, Narrow<int64_t>(extra));
     }
   }
   // Publish only after all merges succeed. On allocation failure the caller can retry
@@ -2253,7 +2261,7 @@ arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::TryParallelRol
   }
   const auto work =
       PlanWorkSplits(weights, counts, threads_, budget_ != nullptr && budget_->under_pressure(),
-                     profile(), kSubtotalSample, kMaxSubtotalRanges);
+                     profile(), kSubtotalSample, kMaxSubtotalRanges, /*prefix=*/kSubtotalSample);
   if (active.size() < 2 && work.extra == 0) {
     return std::vector<std::size_t>{};
   }
