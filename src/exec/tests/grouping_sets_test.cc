@@ -761,10 +761,45 @@ TEST_F(GroupingSetsTest, SerialRowsAreEachSetsGroupBy) {
   }
 }
 
+// Each date has 1,050 distinct V values. Repeating the set gives each routed bucket
+// 131,250 rows, with peers (including NULLs) from both runs. The two merges share
+// the scratch allocation and must scatter ranks back to the original batch order.
+void CheckRoutedRank(arrow::internal::Executor* executor) {
+  const auto table = Table(/*split=*/true, /*parts=*/56, /*key_period=*/7, /*date_period=*/2);
+  const auto grouped =
+      GroupingSets(Scan(table), {ColA(), ColV(), ColD()}, Sets(125, {0, 1, 2}),
+                   {{.kind = AggKind::kCountStar, .arg = {}, .type = LogicalType::kBigInt}});
+  const plan::WindowCall rank{.kind = plan::WindowCall::Kind::kRank,
+                              .partition_by = {ColD()},
+                              .order_by = {{.column = ColA()}},
+                              .name = "rank"};
+  const plan::LogicalPlan plan{.root = Node(plan::WindowNode{.input = grouped, .calls = {rank}}),
+                               .output = {{.name = "a"},
+                                          {.name = "v"},
+                                          {.name = "d", .type = LogicalType::kDate},
+                                          {.name = "n"},
+                                          {.name = "rank"}}};
+  ProfileNode profile;
+  auto op = BuildPhysicalPlan(plan, &profile);
+  ASSERT_TRUE(op.ok()) << op.status();
+  const auto parallel = Drain(**op, {.executor = executor, .threads = kThreads});
+  ASSERT_TRUE(parallel.ok()) << parallel.status();
+  const auto metrics = profile.metrics();
+  for (const auto* name : {"rank_buckets", "rank_extra_runs"}) {
+    const auto metric = std::ranges::find(metrics, name, &ProfileMetric::name);
+    ASSERT_NE(metric, metrics.end()) << name;
+    EXPECT_EQ(metric->value, 2) << name;
+  }
+  const auto serial = Drain(**op, {});
+  ASSERT_TRUE(serial.ok()) << serial.status();
+  EXPECT_TRUE((*parallel)->Equals(**serial));
+}
+
 // The parallel operator gives every set's own partitioned GROUP BY, padded; the same rows in the
 // same order on one thread and on four; and, where the calls merge exactly, the serial rows.
 TEST_F(GroupingSetsTest, ParallelRowsAreEachSetsGroupByOnAnyThreads) {
   const auto pool = Pool();
+  CheckRoutedRank(pool.get());
   for (const Case& c : Cases()) {
     const auto table = Table(/*split=*/true);
     const auto expected =
