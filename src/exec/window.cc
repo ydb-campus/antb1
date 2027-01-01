@@ -37,6 +37,7 @@
 #include "rank_neighbors.h"
 #include "slice.h"
 #include "window_prefix.h"
+#include "work_splits.h"
 
 namespace antb1::exec {
 namespace {
@@ -291,6 +292,106 @@ std::size_t SplitRankBuckets(std::span<RowRef> rows, std::span<std::size_t> ends
   return tasks;
 }
 
+// A split never changes the logical bucket. Its runs initially own disjoint spans of
+// the permutation and later own the same spans of the merged output. Only split
+// buckets need a second array of references.
+struct RankRun {
+  std::size_t begin;
+  std::size_t end;
+  std::size_t first;   // index of the first run in this bucket
+  std::size_t count;   // runs in this bucket
+  std::size_t buffer;  // start of this bucket in the scratch array
+  std::size_t first_key = 0;
+};
+
+arrow::Status PrepareRankRuns(std::span<const std::size_t> ends, const ExecContext& ctx,
+                              PoolVector<RankRun>& runs, PoolVector<RowRef>& buffer,
+                              ProfileNode* profile) {
+  constexpr auto kBuckets = GroupTable::kPartitions;
+  if (ends.size() > kBuckets) {
+    return arrow::Status::OK();
+  }
+  std::array<std::size_t, kBuckets> weights{};
+  std::array<std::size_t, kBuckets> counts{};
+  std::adjacent_difference(ends.begin(), ends.end(), weights.begin());
+  const auto plan = PlanWorkSplits(
+      std::span(weights).first(ends.size()), std::span(counts).first(ends.size()),
+      Narrow<std::size_t>(ctx.threads), ctx.budget != nullptr && ctx.budget->under_pressure(),
+      profile, kChunkRows, /*max_splits=*/4);
+  if (plan.extra == 0) {
+    return arrow::Status::OK();
+  }
+  // Reserve everything before sorting. A refusal leaves the original ranges intact.
+  ARROW_RETURN_NOT_OK(runs.Reserve(ends.size() + plan.extra));
+  std::size_t scratch = 0;
+  for (std::size_t i = 0; i < ends.size(); ++i) {
+    const auto first = runs.size();
+    auto begin = ends[i] - weights[i];
+    for (std::size_t r = 0; r < counts[i]; ++r) {
+      const auto end = begin + (weights[i] / counts[i]) + (r < weights[i] % counts[i] ? 1 : 0);
+      runs.push_back(
+          {.begin = begin, .end = end, .first = first, .count = counts[i], .buffer = scratch});
+      begin = end;
+    }
+    if (counts[i] > 1) {
+      scratch += weights[i];
+    }
+  }
+  ARROW_RETURN_NOT_OK(buffer.Resize(scratch));
+  if (profile != nullptr) {
+    profile->Add("rank_extra_runs", MetricUnit::kCount, Narrow<int64_t>(plan.extra));
+    profile->Max("rank_merge_buffer", MetricUnit::kBytes, buffer.memory_usage());
+  }
+  return arrow::Status::OK();
+}
+
+// How many references from the left run precede output position n? The identity
+// tie-breaker makes the cut unique, even if a single peer group spans both runs.
+template <class Less>
+std::size_t LeftPrefix(std::span<const RowRef> left, std::span<const RowRef> right, std::size_t n,
+                       const Less& less) {
+  std::size_t lo = n > right.size() ? n - right.size() : 0;
+  std::size_t hi = std::min(n, left.size());
+  while (lo < hi) {
+    const auto mid = std::midpoint(lo, hi);
+    if (less(left[mid], right[n - mid - 1])) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+// The same number of tasks can share the last merge as the first. Each task
+// binary-searches its two boundaries in the immutable input runs.
+template <class Less>
+void MergeRankSlice(std::span<const RankRun> runs, std::size_t index, std::size_t width,
+                    RowRef* permutation, RowRef* buffer, const Less& less) {
+  const auto& run = runs[index];
+  if (run.count <= width) {
+    return;
+  }
+  const auto pair = run.first + (((index - run.first) / (2 * width)) * (2 * width));
+  const auto end = std::min(pair + (2 * width), run.first + run.count);
+  const auto begin = runs[pair].begin;
+  const auto middle = runs[std::min(pair + width, end) - 1].end;
+  auto* scratch = buffer + run.buffer + (begin - runs[run.first].begin);
+  auto* result = permutation + begin;
+  // Alternating destinations put the last pass back in the permutation.
+  if (run.count > 2 * width) {
+    std::swap(scratch, result);
+  }
+  const std::span<const RowRef> left(scratch, middle - begin);
+  const std::span<const RowRef> right(scratch + left.size(), runs[end - 1].end - middle);
+  const auto from = run.begin - begin;
+  const auto to = run.end - begin;
+  const auto a = LeftPrefix(left, right, from, less);
+  const auto b = LeftPrefix(left, right, to, less);
+  std::ranges::merge(left.subspan(a, b - a), right.subspan(from - a, (to - b) - (from - a)),
+                     result + from, less);
+}
+
 arrow::Result<std::unique_ptr<arrow::Buffer>> AllocateOrdinalValues(std::size_t rows,
                                                                     arrow::MemoryPool* pool) {
   if (rows > static_cast<std::size_t>(std::numeric_limits<int64_t>::max()) / sizeof(int64_t)) {
@@ -421,17 +522,31 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
       buckets.source != nullptr ? buckets.source->count : local_buckets;
   PoolVector<std::size_t> ends(ctx.pool);
   ARROW_RETURN_NOT_OK(ends.Assign(count_buckets, 0));
+  std::size_t fill_tasks = 1;
   if (buckets.source != nullptr) {
     for (std::size_t i = 0; i < input.size(); ++i) {
       ends[buckets.chunks[i]] += static_cast<std::size_t>(input[i]->num_rows());
     }
+    std::size_t populated = 0;
     std::size_t start = 0;
     for (std::size_t b = 0; b < count_buckets; ++b) {
       const std::size_t length = ends[b];
+      populated += length != 0 ? 1U : 0U;
       ends[b] = start;
       start += length;
     }
+    if (rank && ctx.executor != nullptr && ctx.threads > 1 && rows >= std::size_t{2} * kChunkRows &&
+        populated < Narrow<std::size_t>(ctx.threads) &&
+        (ctx.budget == nullptr || !ctx.budget->under_pressure())) {
+      fill_tasks = std::min({Narrow<std::size_t>(ctx.threads), input.size(), rows / kChunkRows});
+    }
   }
+  const auto fill = [&](std::size_t chunk, std::size_t start, std::size_t count) {
+    const auto id = Narrow<std::uint32_t>(chunk);
+    for (std::size_t row = 0; row < count; ++row) {
+      layout.permutation[start + row] = {.chunk = id, .row = Narrow<std::uint32_t>(row)};
+    }
+  };
   std::size_t offset = 0;
   for (std::size_t chunk = 0; chunk < input.size(); ++chunk) {
     const auto count = static_cast<std::size_t>(input[chunk]->num_rows());
@@ -447,33 +562,68 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
     }
     if (!local) {
       auto& cursor = ends[buckets.source != nullptr ? buckets.chunks[chunk] : 0];
-      for (std::size_t row = 0; row < count; ++row) {
-        layout.permutation[cursor++] = {.chunk = *chunk_id, .row = Narrow<std::uint32_t>(row)};
+      if (fill_tasks > 1) {
+        // Borrow offsets for disjoint destinations assigned in input order.
+        layout.offsets[chunk] = cursor;
+      } else {
+        fill(chunk, cursor, count);
       }
+      cursor += count;
     }
     offset += count;
   }
-  if (local) {
+  if (fill_tasks > 1) {
+    ARROW_RETURN_NOT_OK(ForEach(ctx.executor, fill_tasks, [&](std::size_t task) {
+      for (auto chunk = task; chunk < input.size(); chunk += fill_tasks) {
+        fill(chunk, layout.offsets[chunk], static_cast<std::size_t>(input[chunk]->num_rows()));
+      }
+      return arrow::Status::OK();
+    }));
+    offset = 0;
+    for (std::size_t chunk = 0; chunk < input.size(); ++chunk) {
+      layout.offsets[chunk] = offset;
+      offset += static_cast<std::size_t>(input[chunk]->num_rows());
+    }
+    if (profile != nullptr) {
+      profile->Add("rank_fill_tasks", MetricUnit::kCount, Narrow<int64_t>(fill_tasks));
+    }
+  } else if (local) {
     ARROW_RETURN_NOT_OK(
         PrepareLocalBuckets(input, call.partition_by.front().index, ctx, layout, ends, profile));
   }
   std::size_t tasks = count_buckets;
+  PoolVector<RankRun> runs(ctx.pool);
+  PoolVector<RowRef> merge_buffer(ctx.pool);
   if (rank && buckets.source != nullptr && ctx.executor != nullptr && ctx.threads > 1) {
     tasks =
         SplitRankBuckets({layout.permutation.data(), rows}, {ends.data(), ends.size()}, partition,
                          arrays, Narrow<std::size_t>(ctx.threads), layout.rank_splits, profile);
+    const auto status = KeyTableNoBadAlloc(
+        [&] { return PrepareRankRuns({ends.data(), tasks}, ctx, runs, merge_buffer, profile); });
+    if (status.IsOutOfMemory()) {
+      runs.Reset();
+      merge_buffer.Reset();
+      TraceChoice(profile, "runtime", "rank_merge", plan::TraceOutcome::kRejected, "memory");
+      if (profile != nullptr) {
+        profile->Add("rank_merge_fallbacks", MetricUnit::kCount, 1);
+      }
+    } else {
+      ARROW_RETURN_NOT_OK(status);
+    }
   }
   // Each bucket owns a disjoint range of the permutation and disjoint result rows.
   // Compare actual partition keys inside it, since distinct SQL partitions can collide.
   std::atomic<int64_t> packed_rows{0};
   const PackedOrder all_keys(order, arrays);
   const PackedOrder within_partition(order, arrays, call.partition_by.size());
-  const auto order_bucket = [&](std::size_t bucket) -> arrow::Status {
-    const std::size_t begin = bucket == 0 ? 0 : ends[bucket - 1];
-    const std::size_t end = ends[bucket];
-    if (begin == end) {
-      return arrow::Status::OK();
+  const auto less = [&](RowRef a, RowRef b, std::size_t first_key) {
+    const int compare = order.Compare(arrays[a.chunk], a.row, arrays[b.chunk], b.row, first_key);
+    if (compare != 0) {
+      return compare < 0;
     }
+    return a.chunk < b.chunk || (a.chunk == b.chunk && a.row < b.row);
+  };
+  const auto sort_range = [&](std::size_t begin, std::size_t end) -> arrow::Result<std::size_t> {
     std::size_t first_key = 0;
     if (buckets.source != nullptr) {
       const RowRef first = layout.permutation[begin];
@@ -495,20 +645,33 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
     }
     if (!packed && !keys.empty()) {
       std::sort(layout.permutation.data() + begin, layout.permutation.data() + end,
-                [&](RowRef a, RowRef b) {
-                  const int compare =
-                      order.Compare(arrays[a.chunk], a.row, arrays[b.chunk], b.row, first_key);
-                  if (compare != 0) {
-                    return compare < 0;
-                  }
-                  return a.chunk < b.chunk || (a.chunk == b.chunk && a.row < b.row);
-                });
+                [&](RowRef a, RowRef b) { return less(a, b, first_key); });
     }
+    return first_key;
+  };
+  const auto scatter = [&](std::size_t begin, std::size_t end, std::size_t bucket_begin,
+                           std::size_t first_key) -> arrow::Status {
     std::size_t partition_start = begin;
     int64_t current_rank = 1;
+    if (begin != bucket_begin) {
+      // The completed merge is immutable. Locate the first row's partition and
+      // peer group in the sorted prefix, without waiting for the preceding task.
+      const auto* base = layout.permutation.data();
+      const auto current = base[begin];
+      const auto* start =
+          std::lower_bound(base + bucket_begin, base + begin, current, [&](RowRef a, RowRef b) {
+            return partition.Compare(arrays[a.chunk], a.row, arrays[b.chunk], b.row) < 0;
+          });
+      const auto* peer = std::lower_bound(start, base + begin, current, [&](RowRef a, RowRef b) {
+        return order.Compare(arrays[a.chunk], a.row, arrays[b.chunk], b.row,
+                             call.partition_by.size()) < 0;
+      });
+      partition_start = Narrow<std::size_t>(start - base);
+      current_rank = Narrow<int64_t>(peer - start + 1);
+    }
     for (std::size_t i = begin; i < end; ++i) {
       const RowRef current = layout.permutation[i];
-      bool start = i == begin;
+      bool start = i == bucket_begin;
       if (!start) {
         const RowRef previous = layout.permutation[i - 1];
         start = first_key == 0 && partition.Compare(arrays[previous.chunk], previous.row,
@@ -541,8 +704,63 @@ arrow::Result<OrderedLayout> OrderRows(const plan::WindowCall& call,
     }
     return arrow::Status::OK();
   };
-  auto* executor = tasks > 1 && rows >= kChunkRows ? ctx.executor : nullptr;
-  ARROW_RETURN_NOT_OK(ForEach(executor, tasks, order_bucket));
+  const auto sort_task = [&](std::size_t i) -> arrow::Status {
+    const auto end_at = [&](std::size_t at) { return runs.empty() ? ends[at] : runs[at].end; };
+    const auto begin = i == 0 ? 0 : end_at(i - 1);
+    const auto end = end_at(i);
+    if (begin == end) {
+      return arrow::Status::OK();
+    }
+    ARROW_ASSIGN_OR_RAISE(const auto first_key, sort_range(begin, end));
+    if (runs.empty() || runs[i].count == 1) {
+      return scatter(begin, end, begin, first_key);
+    }
+    auto& run = runs[i];
+    run.first_key = first_key;
+    if (run.count == 2) {
+      // A single merge reads scratch and writes the final permutation.
+      std::copy_n(layout.permutation.data() + begin, end - begin,
+                  merge_buffer.data() + run.buffer + (begin - runs[run.first].begin));
+    }
+    return arrow::Status::OK();
+  };
+  auto* executor = rows >= kChunkRows ? ctx.executor : nullptr;
+  ARROW_RETURN_NOT_OK(ForEach(executor, runs.empty() ? tasks : runs.size(), sort_task));
+  if (!runs.empty()) {
+    std::size_t widest = 0;
+    std::span<RankRun> groups(runs.data(), runs.size());
+    while (!groups.empty()) {
+      auto group = groups.first(groups.front().count);
+      widest = std::max(widest, group.size());
+      // A key constant within each run can still differ between two runs.
+      const auto first = layout.permutation[group.front().begin];
+      if (group.size() > 1 && !std::ranges::all_of(group, [&](const RankRun& run) {
+            const auto row = layout.permutation[run.begin];
+            return run.first_key != 0 && partition.Compare(arrays[first.chunk], first.row,
+                                                           arrays[row.chunk], row.row) == 0;
+          })) {
+        for (auto& run : group) {
+          run.first_key = 0;
+        }
+      }
+      groups = groups.subspan(group.size());
+    }
+    for (std::size_t width = 1; width < widest; width *= 2) {
+      const ProfileTimer timer(profile, "rank_merge");
+      ARROW_RETURN_NOT_OK(ForEach(executor, runs.size(), [&](std::size_t i) {
+        MergeRankSlice({runs.data(), runs.size()}, i, width, layout.permutation.data(),
+                       merge_buffer.data(),
+                       [&](RowRef a, RowRef b) { return less(a, b, runs[i].first_key); });
+        return arrow::Status::OK();
+      }));
+    }
+    merge_buffer.Reset();
+    ARROW_RETURN_NOT_OK(ForEach(executor, runs.size(), [&](std::size_t i) {
+      const auto& run = runs[i];
+      return run.count == 1 ? arrow::Status::OK()
+                            : scatter(run.begin, run.end, runs[run.first].begin, run.first_key);
+    }));
+  }
   layout.packed_rows = packed_rows.load(std::memory_order_relaxed);
   return layout;
 }

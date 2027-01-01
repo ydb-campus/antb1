@@ -2410,12 +2410,17 @@ with none of them beside it is a filter the run declined.
     partition keys and distributing row references, including attempts that run out of memory.
     `parallel_bucket_chunks` counts the input ranges prepared in parallel for successful layouts.
     A range can cover several input batches or part of a single batch.
-  - For a parallel nested rollup, `work_active`, `work_largest` and
+  - For a routed rank window or a parallel nested rollup, `work_active`, `work_largest` and
     `work_mean` report the number of nonempty ranges and their largest and mean sizes before
-    assigning spare workers. Sizes count root groups. Each
+    assigning spare workers. Sizes count rows for ranking and root groups for rollups. Each
     metric keeps its maximum across scheduling decisions. The `work_split` trace records the
     predicted largest task and the number of proposed extra tasks even when the schedule stays
     unchanged.
+  - For a routed `Window`, `rank_bucket_splits` counts splits between complete partitions.
+    `rank_fill_tasks` counts tasks filling the initial row references in parallel.
+    `rank_extra_runs` counts additional sort runs within the remaining ranges. `rank_merge`
+    measures elapsed merge time, `rank_merge_buffer` records peak merge buffer size and
+    `rank_merge_fallbacks` counts refusals of optional scratch.
   - `PartGroupingSets` records `derive` for time spent deriving coarser sets. `colocated_sets` counts sets
     completed inside their root buckets. `direct_sets` counts sets that split root groups across destination
     buckets for a single merge. `set_batches` counts batches of derived sets. A memory limit can require
