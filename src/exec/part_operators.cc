@@ -47,6 +47,7 @@
 #include "tuple_id_bitmap.h"
 #include "union_distinct.h"
 #include "variance.h"
+#include "work_splits.h"
 
 namespace antb1::exec {
 
@@ -2084,6 +2085,9 @@ arrow::Status PartGroupingSetsOperator::Merge() {
 
 namespace {
 
+constexpr std::size_t kMaxSubtotalRanges = 4;
+constexpr std::uint32_t kSubtotalSample = 65'536;
+
 // Estimate the cost of a group from the budget's current charge, with a floor for keys
 // and aggregate states so even a small root contributes to the batch allowance.
 int64_t EstimatedGroupBytes(const MemoryBudget* budget, int64_t groups) {
@@ -2117,6 +2121,111 @@ arrow::Result<std::unique_ptr<GroupTable>> PartGroupingSetsOperator::MakeSubtota
       GroupTableMode::kSeparate, profile());
 }
 
+bool ReducingSubtotalSample(std::uint32_t sample_groups, std::size_t range_size) {
+  // A small prefix of a large bucket can still be filling its key domain. Under
+  // uniform sampling the first n rows collide about n*(n-1)/(2*domain) times.
+  // Admit only if we expect at least four rows per key in a single range.
+  const auto duplicates = kSubtotalSample - sample_groups;
+  return sample_groups <= kSubtotalSample / 4 ||
+         std::uint64_t{duplicates} * range_size >= 2ULL * kSubtotalSample * (kSubtotalSample - 1);
+}
+
+arrow::Status PartGroupingSetsOperator::SplitFirstSubtotal(std::span<const std::size_t> active,
+                                                           std::span<std::size_t> counts) {
+  const auto& first = shape_.rollup.front();
+  const auto& root = tables_[first.parent];
+  constexpr auto kBuckets = GroupTable::kPartitions;
+  std::array<std::array<std::unique_ptr<GroupTable>, kMaxSubtotalRanges>, kBuckets> ranges;
+  std::array<std::size_t, kBuckets> split{};
+  std::size_t candidates = 0;
+  for (const auto p : active) {
+    if (counts[p] > 1) {
+      split[candidates++] = p;
+    }
+  }
+  // Avoid merging nearly all groups twice for a fine-grained subtotal. Keep the sample
+  // as the start of the first range even if it rules out a split.
+  ARROW_RETURN_NOT_OK(ForEach(executor_, candidates, [&](std::size_t i) -> arrow::Status {
+    const auto p = split[i];
+    auto& prefix = ranges[p][0];
+    ARROW_ASSIGN_OR_RAISE(prefix, MakeSubtotal(first.set, true));
+    ARROW_RETURN_NOT_OK(prefix->MergeProjectedRange(*root[p], first.columns, 0, kSubtotalSample));
+    const auto size = root[p]->num_groups() / counts[p];
+    if (profile() != nullptr) {
+      profile()->Max("rollup_sample_groups", MetricUnit::kCount, prefix->num_groups());
+    }
+    if (!ReducingSubtotalSample(prefix->num_groups(), size)) {
+      counts[p] = 1;
+    }
+    return arrow::Status::OK();
+  }));
+  // A rejected bucket can now dominate the whole phase. In that case keep
+  // every prefix, but don't pay to split and recombine the smaller buckets.
+  const auto largest = root[active.front()]->num_groups();
+  if (std::ranges::any_of(std::span(split).first(candidates), [&](auto p) {
+        return counts[p] == 1 && !ReducesLongestTask(largest, root[p]->num_groups());
+      })) {
+    for (const auto p : active) {
+      counts[p] = 1;
+    }
+  }
+  std::array<std::pair<std::size_t, std::size_t>, kBuckets * kMaxSubtotalRanges> tasks{};
+  std::size_t total = 0;
+  std::size_t admitted = 0;
+  for (const auto p : active) {
+    if (counts[p] > 1) {
+      split[admitted++] = p;
+    }
+    for (std::size_t i = 0; i < counts[p]; ++i) {
+      tasks[total++] = {p, i};
+    }
+  }
+  TraceChoice(profile(), "runtime", "rollup_split",
+              admitted > 0 ? plan::TraceOutcome::kApplied : plan::TraceOutcome::kRejected,
+              admitted > 0 ? "reducing" : "low_reduction",
+              {{"candidates", candidates}, {"buckets", admitted}, {"tasks", total}});
+  {
+    const ProfileTimer timer(profile(), "rollup_split");
+    ARROW_RETURN_NOT_OK(ForEach(executor_, total, [&](std::size_t task) -> arrow::Status {
+      const auto [p, i] = tasks[task];
+      auto& table = ranges[p][i];
+      const auto boundary = [&](std::size_t j) {
+        return Narrow<std::uint32_t>(std::uint64_t{root[p]->num_groups()} * j / counts[p]);
+      };
+      const auto begin = table ? kSubtotalSample : boundary(i);
+      if (!table) {
+        ARROW_ASSIGN_OR_RAISE(table, MakeSubtotal(first.set, true));
+      }
+      return table->MergeProjectedRange(*root[p], first.columns, begin, boundary(i + 1));
+    }));
+  }
+  if (admitted > 0) {
+    // Both sides are already projected. The root's column map is the identity.
+    // Combining in range order preserves the first-seen IDs of the unsplit bucket.
+    const auto identity = std::span(shape_.columns[first.parent]).first(first.columns.size());
+    const ProfileTimer timer(profile(), "rollup_combine");
+    ARROW_RETURN_NOT_OK(ForEach(executor_, admitted, [&](std::size_t i) -> arrow::Status {
+      const auto p = split[i];
+      auto& tables = ranges[p];
+      for (std::size_t j = 1; j < counts[p]; ++j) {
+        ARROW_RETURN_NOT_OK(tables[0]->MergeProjectedChunks(*tables[j], identity));
+        tables[j].reset();
+      }
+      return arrow::Status::OK();
+    }));
+    if (profile() != nullptr) {
+      profile()->Add("rollup_extra_tasks", MetricUnit::kCount,
+                     Narrow<int64_t>(total - active.size()));
+    }
+  }
+  // Publish only after all merges succeed. On allocation failure the caller can retry
+  // from the immutable root with the usual single writer per bucket.
+  for (const auto p : active) {
+    partial_[first.set][p] = std::move(ranges[p][0]);
+  }
+  return arrow::Status::OK();
+}
+
 arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::TryParallelRollup(
     int64_t groups, std::size_t largest) {
   // When every nonempty subtotal keeps the routing key, the probe only has to decide
@@ -2133,13 +2242,19 @@ arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::TryParallelRol
   }
   const auto& first = shape_.rollup.front();
   const auto& root = tables_[first.parent];
+  std::array<std::size_t, GroupTable::kPartitions> weights{};
+  std::array<std::size_t, GroupTable::kPartitions> counts{};
   std::vector<std::size_t> active;
   for (std::size_t p = 0; p < root.size(); ++p) {
-    if (root[p]->num_groups() != 0) {
+    weights[p] = root[p]->num_groups();
+    if (weights[p] != 0) {
       active.push_back(p);
     }
   }
-  if (active.size() < 2) {
+  const auto work =
+      PlanWorkSplits(weights, counts, threads_, budget_ != nullptr && budget_->under_pressure(),
+                     profile(), kSubtotalSample, kMaxSubtotalRanges);
+  if (active.size() < 2 && work.extra == 0) {
     return std::vector<std::size_t>{};
   }
   // Admit the entire batch before allocating any partials. Even a non-reducing
@@ -2154,16 +2269,48 @@ arrow::Result<std::vector<std::size_t>> PartGroupingSetsOperator::TryParallelRol
     return std::vector<std::size_t>{};
   }
   std::ranges::sort(active, std::greater{}, [&](auto p) { return root[p]->num_groups(); });
-  ARROW_RETURN_NOT_OK(ForEach(executor_, active.size(), [&](std::size_t i) -> arrow::Status {
-    const auto p = active[i];
-    ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(first.set, true));
-    ARROW_RETURN_NOT_OK(table->MergeProjectedChunks(*root[p], first.columns));
-    partial_[first.set][p] = std::move(table);
-    return arrow::Status::OK();
-  }));
+  bool built = false;
+  if (work.extra > 0) {
+    // A provisional set of ranges can hold as many groups as the root in addition to
+    // the complete batch. Use the same half-free allowance as NextBatch.
+    Int128 bytes = Int128{groups} * group_bytes_;
+    for (const auto s : batch) {
+      bytes += Int128{estimate_[s]} * group_bytes_;
+    }
+    const auto limit = budget_ == nullptr ? std::nullopt : budget_->limit();
+    const bool fits = !limit || bytes <= (*limit - budget_->bytes_allocated()) / 2;
+    if (fits) {
+      const auto status = KeyTableNoBadAlloc([&] { return SplitFirstSubtotal(active, counts); });
+      if (!status.IsOutOfMemory()) {
+        ARROW_RETURN_NOT_OK(status);
+        built = true;
+      }
+    }
+    if (!built) {
+      TraceChoice(profile(), "runtime", "rollup_split", plan::TraceOutcome::kRejected,
+                  fits ? "retry_memory" : "budget");
+      if (profile() != nullptr) {
+        profile()->Add("rollup_split_fallbacks", MetricUnit::kCount, 1);
+      }
+    }
+  }
+  if (!built) {
+    if (active.size() < 2) {
+      return std::vector<std::size_t>{};
+    }
+    ARROW_RETURN_NOT_OK(ForEach(executor_, active.size(), [&](std::size_t i) -> arrow::Status {
+      const auto p = active[i];
+      ARROW_ASSIGN_OR_RAISE(auto table, MakeSubtotal(first.set, true));
+      ARROW_RETURN_NOT_OK(table->MergeProjectedChunks(*root[p], first.columns));
+      partial_[first.set][p] = std::move(table);
+      return arrow::Status::OK();
+    }));
+  }
   chain_rollup_ =
       int64_t{partial_[first.set][largest]->num_groups()} * 4 <= root[largest]->num_groups();
   if (profile() != nullptr) {
+    profile()->Max("rollup_first_groups", MetricUnit::kCount,
+                   partial_[first.set][largest]->num_groups());
     profile()->Add("parallel_rollup_buckets", MetricUnit::kCount, Narrow<int64_t>(active.size()));
   }
   return batch;
@@ -2602,12 +2749,27 @@ arrow::Status PartGroupingSetsOperator::BuildRows(std::size_t set) {
   // from it is (its NextChunk moves out its first-seen keys alone: its key table and states stay).
   const bool pressure = budget_ != nullptr && budget_->under_pressure();
   const std::size_t wave = pressure ? 1 : std::max<std::size_t>(1, threads_);
-  const std::size_t first = built_;
-  const std::size_t count = std::min(wave, tables_[set].size() - first);
-  built_ += count;
   const bool keep = shape_.root(set) && pending_[set] > 0;
-  return ForEach(executor_, count, [this, set, first, keep](std::size_t i) -> arrow::Status {
-    const std::size_t p = first + i;
+  // Sparse routed rollups can fit in one wave even when their physical bucket IDs
+  // span several waves. Keep the IDs for emission, but give empty slots to real work.
+  const bool routed = routing_key_.has_value() && !shape_.rollup.empty();
+  std::array<std::size_t, GroupTable::kPartitions> active;
+  std::size_t count = 0;
+  while (built_ < tables_[set].size() && count < wave) {
+    const auto p = built_++;
+    if (routed && wave > 1 && tables_[set][p]->num_groups() == 0) {
+      if (!keep) {
+        tables_[set][p].reset();
+      }
+    } else {
+      active[count++] = p;
+    }
+  }
+  if (routed && count > 0 && profile() != nullptr) {
+    profile()->Add("rollup_build_waves", MetricUnit::kCount, 1);
+  }
+  return ForEach(executor_, count, [this, set, &active, keep](std::size_t i) -> arrow::Status {
+    const std::size_t p = active[i];
     while (true) {
       ARROW_ASSIGN_OR_RAISE(auto chunk, tables_[set][p]->NextChunk(set_schemas_[set]));
       if (chunk == nullptr) {

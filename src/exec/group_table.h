@@ -190,6 +190,10 @@ class GroupTable {
   // columns must have exact grouping semantics (no DOUBLE). Borrows the existing key arrays.
   arrow::Status MergeProjectedChunks(const GroupTable& source,
                                      std::span<const std::size_t> columns);
+  // As MergeProjectedChunks for source group IDs in [begin, end). Disjoint ranges can
+  // feed separate tables concurrently, including when a boundary falls inside a key chunk.
+  arrow::Status MergeProjectedRange(const GroupTable& source, std::span<const std::size_t> columns,
+                                    std::uint32_t begin, std::uint32_t end);
   // Adds the one group of a table without keys if it has none: the empty grouping set has a row
   // even over no input, as a global aggregation does.
   arrow::Status EnsureGroup();

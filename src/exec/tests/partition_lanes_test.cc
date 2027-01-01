@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -19,12 +20,57 @@
 #include "antb1/exec/memory_budget.h"
 #include "antb1/exec/profile.h"
 
+#include "../work_splits.h"
 #include "exec_test_util.h"
+#include "runtime_choice.h"
 
 namespace antb1::exec {
 namespace {
 
 constexpr int kThreads = 4;
+
+TEST(WorkSplitsTest, UsesOnlySpareSlotsThatShortenTheLongestTask) {
+  const auto check = [](const std::vector<std::size_t>& weights, std::size_t workers,
+                        const std::vector<std::size_t>& expected, bool pressure = false) {
+    std::vector<std::size_t> counts(weights.size(), 99);
+    const auto work = PlanWorkSplits(weights, counts, workers, pressure, nullptr);
+    EXPECT_EQ(counts, expected);
+    std::size_t total = 0;
+    for (const auto count : expected) {
+      total += count;
+    }
+    EXPECT_EQ(work.active + work.extra, total);
+  };
+  constexpr std::size_t kChunk = 65'536;
+  check({}, 4, {});
+  check({0, 0}, 4, {0, 0});
+  check({(2 * kChunk) - 1}, 4, {1});
+  check({2 * kChunk}, 4, {2});
+  check({2 * kChunk, 2 * kChunk}, 3, {1, 1});
+  check({(2 * kChunk) + 1, 2 * kChunk}, 3, {1, 1});
+  check({5 * kChunk, 4 * kChunk}, 3, {2, 1});
+  check({5 * kChunk, (4 * kChunk) + 1}, 3, {1, 1});
+  check({2 * kChunk, 2 * kChunk}, 4, {2, 2});
+  check({2 * kChunk, 0, 6 * kChunk}, 4, {1, 0, 3});
+  check({2 * kChunk, 0, 6 * kChunk}, 16, {2, 0, 4});
+  check({2 * kChunk, 0, 6 * kChunk}, 16, {1, 0, 1}, true);
+  check({2 * kChunk, 0, 6 * kChunk}, 1, {1, 0, 1});
+  check({std::numeric_limits<std::size_t>::max()}, 16, {4});
+}
+
+TEST(WorkSplitsTest, MeasuresSkewEvenWhenEveryWorkerIsBusy) {
+  ProfileNode profile(true);
+  const std::vector<std::size_t> weights{0, 1, 2, 600000};
+  std::vector<std::size_t> counts(weights.size());
+  const auto work = PlanWorkSplits(weights, counts, 3, false, &profile);
+  EXPECT_EQ(work.active, 3U);
+  EXPECT_EQ(work.extra, 0U);
+  EXPECT_EQ(work.largest, 600000U);
+  EXPECT_EQ(work.mean, 200001U);
+  testing::ExpectRuntimeChoice(profile, "work_split", "no_spare_workers",
+                               plan::TraceOutcome::kRejected,
+                               {{"largest", 600000}, {"mean", 200001}, {"extra", 0}});
+}
 
 std::shared_ptr<arrow::internal::ThreadPool> Pool() {
   auto pool = arrow::internal::ThreadPool::Make(kThreads);

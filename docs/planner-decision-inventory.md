@@ -30,7 +30,7 @@ can miss a covered site because its inputs never reached that decision.
 | cost | 15 | 0 | 0 |
 | search | 35 | 0 | 0 |
 | physical | 31 | 0 | 0 |
-| run | 38 | 0 | 0 |
+| run | 40 | 0 | 0 |
 | io | 9 | 0 | 0 |
 
 ### Coverage roadmap
@@ -451,6 +451,8 @@ survived. In particular, check `sharing.trial` and `planning.attempt` before ass
 | run.group_tasks | exec/part_operators.cc#CanGroupMultipleParts | runtime.group_tasks | covered | Reports task size, sample reduction and capacity or memory failures that restore per-part grouping. |
 | run.group_promotion | exec/group_table_dispatch.cc#CardinalityLocalGroups | runtime.group_promotion | covered | Reports the local cardinality threshold and whether promotion to partitions can transfer the states. |
 | run.raw_groups | exec/part_operators.cc#MayRouteRows | runtime.raw_groups | covered | Reports the safety and observed reduction gates for routing raw parts to merge lanes. |
+| run.work_split | exec/work_splits.cc#PlanWorkSplits | runtime.work_split | covered | Compares the largest range with its predicted size after splitting and reports active tasks, pressure and available workers. |
+| run.rollup_split | exec/part_operators.cc#SplitFirstSubtotal | runtime.rollup_split | covered | Records how many first-subtotal buckets pass the reduction probe and whether memory limits require the original schedule. |
 | run.distinct_skew | exec/part_operators.cc#PartTwoLevelAggregateOperator | runtime.distinct_skew | covered | Reports sample size and heavy key classification for distributing distinct work. |
 | run.set_strategy | exec/set_operation.cc#SetOperationOperator | runtime.set_strategy | covered | Reports tuple bitmaps, parallel membership, distinct accumulation or counted sets and their prerequisites. |
 | run.distinct_lanes | exec/union_distinct.cc#DistinctSet | runtime.distinct_lanes | covered | Reports the serial distinct prefix and the switch to partitioned indexes, including the group threshold and executor restrictions. |

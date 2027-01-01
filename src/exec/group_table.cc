@@ -33,6 +33,7 @@
 #include "group_vector.h"
 #include "grouped_sum_alias.h"
 #include "key_routing_hash.h"
+#include "slice.h"
 
 namespace antb1::exec {
 namespace {
@@ -655,24 +656,41 @@ arrow::Status GroupTable::MergeProjected(const GroupTable& source,
 
 arrow::Status GroupTable::MergeProjectedChunks(const GroupTable& source,
                                                std::span<const std::size_t> columns) {
+  return MergeProjectedRange(source, columns, 0, source.num_groups());
+}
+
+arrow::Status GroupTable::MergeProjectedRange(const GroupTable& source,
+                                              std::span<const std::size_t> columns,
+                                              std::uint32_t begin, std::uint32_t end) {
   ANTB1_CHECK(source.KeepsKeyChunks());
   ANTB1_CHECK(source.next_group_ == 0);
+  ANTB1_CHECK(begin <= end);
+  ANTB1_CHECK(end <= source.num_groups());
   PoolVector<std::uint32_t> ids(pool_);
   arrow::compute::ExecBatch keys;
   keys.values.reserve(columns.size());
-  std::uint32_t first = 0;
-  for (std::size_t chunk = 0; chunk < source.chunk_ends_.size(); ++chunk) {
-    const std::uint32_t end = source.chunk_ends_[chunk];
-    ARROW_RETURN_NOT_OK(ids.Resize(end - first));
+  const auto& ends = source.chunk_ends_;
+  auto chunk =
+      begin == 0 ? 0U : Narrow<std::size_t>(std::ranges::upper_bound(ends, begin) - ends.begin());
+  for (; begin < end; ++chunk) {
+    const auto offset = begin - (chunk == 0 ? 0U : ends[chunk - 1]);
+    const auto limit = std::min(end, ends[chunk]);
+    ARROW_RETURN_NOT_OK(ids.Resize(limit - begin));
     const std::span groups(ids.data(), ids.size());
-    std::ranges::iota(groups, first);
-    keys.length = end - first;
+    std::ranges::iota(groups, begin);
+    keys.length = limit - begin;
     keys.values.clear();
     for (const auto column : columns) {
-      keys.values.emplace_back(source.first_keys_[column][chunk]);
+      const auto& values = source.first_keys_[column][chunk];
+      if (offset == 0 && limit == ends[chunk]) {
+        keys.values.emplace_back(values);
+      } else {
+        ARROW_ASSIGN_OR_RAISE(auto slice, SliceColumn(*values, offset, keys.length));
+        keys.values.emplace_back(std::move(slice));
+      }
     }
     ARROW_RETURN_NOT_OK(MergeProjected(source, keys, groups));
-    first = end;
+    begin = limit;
   }
   return arrow::Status::OK();
 }

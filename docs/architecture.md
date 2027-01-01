@@ -1115,7 +1115,8 @@ part operator measures the first subtotal in the largest root bucket. If every n
 keeps the routing key, it can first estimate a batch assuming each subtotal is as large as the root.
 When the entire rollup fits that estimate and at least two buckets share 4,096 or more groups,
 workers build the first subtotal across buckets in parallel, starting with the largest buckets.
-Otherwise the operator probes the largest bucket for tighter estimates. Under a memory limit,
+One bucket can also use this path if it qualifies for splitting below. Otherwise the operator
+probes the largest bucket for tighter estimates. Under a memory limit,
 those probes discard non-reducing colocated tables until their batch is selected.
 When the first subtotal reduces the largest bucket at least fourfold and all levels fit in one
 batch, each bucket builds the remaining levels in dependency order. Other batches read their
@@ -1125,6 +1126,26 @@ writer. Batches that need a shared key snapshot keep one task per bucket. A set 
 routing column completes its normal aggregation and sends its result batches to the bucket for
 NULL. Projections remap a requested column and filters preserve the distribution. Unsupported
 operators decline the request.
+
+The first subtotal uses `PlanWorkSplits` when the existing ranges leave workers free.
+It assigns spare slots to the longest predicted task, breaking ties by input
+position. It keeps at least 65,536 groups or rows per piece and at most four pieces per range.
+It drops splits that do not lower the maximum task size and requires a reduction of at least
+one fifth to justify the extra merge. Under memory pressure or with every worker occupied,
+the original schedule stands. The consumer submits each phase to the same executor and waits
+for it to finish. Worker tasks never wait for work they submitted.
+
+For an exact nested rollup, each candidate bucket first projects 65,536 root groups.
+The operator keeps that prefix and splits the remaining work only when the prefix reduces
+fourfold or its duplicate frequency predicts fourfold reduction within one piece. The latter
+estimate assumes uniform sampling and only affects scheduling. If a rejected bucket prevents
+the required one-fifth reduction, all buckets continue unsplit. Each task reads a contiguous
+range of the immutable key chunks into a private subtotal. Merging their states in range order
+preserves the first occurrence of each key. The complete bucket determines whether to chain
+later levels. The batch allowance includes an extra root-sized subtotal for the temporary
+tables. If allocation fails, the operator releases them and retries from the original roots.
+When building output from a routed rollup, empty buckets leave slots for later nonempty
+buckets in the same wave. The operator still emits rows in physical bucket order.
 
 An ordered rank window can reuse this layout when all its calls partition on that column.
 It sorts disjoint ranges of row references on the query executor, compares the actual window
