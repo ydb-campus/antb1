@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798765579993,
+  "lastUpdate": 1798803386604,
   "repoUrl": "https://github.com/ydb-campus/antb1",
   "entries": {
     "antb1 micro benchmarks (static build)": [
@@ -688110,6 +688110,2682 @@ window.BENCHMARK_DATA = {
             "value": 131.47486759999083,
             "unit": "ms/iter",
             "extra": "iterations: 5\ncpu: 131.45146520000708 ms\nthreads: 1"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "49699333+dependabot[bot]@users.noreply.github.com",
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "50b53e6094f51a35b9758da8d77ea50a2745d59e",
+          "message": "ci(deps): bump the github-actions group with 8 updates (#637)\n\nBumps the github-actions group with 8 updates:\n\n| Package | From | To |\n| --- | --- | --- |\n| [prefix-dev/setup-pixi](https://github.com/prefix-dev/setup-pixi) |\n`0.11.3` | `0.11.4` |\n|\n[marocchino/sticky-pull-request-comment](https://github.com/marocchino/sticky-pull-request-comment)\n| `4.0.0` | `4.0.2` |\n| [github/codeql-action/init](https://github.com/github/codeql-action) |\n`4.39.6` | `4.39.7` |\n|\n[github/codeql-action/analyze](https://github.com/github/codeql-action)\n| `4.39.6` | `4.39.7` |\n|\n[github/codeql-action/upload-sarif](https://github.com/github/codeql-action)\n| `4.39.6` | `4.39.7` |\n| [openai/codex-action](https://github.com/openai/codex-action) | `1.15`\n| `1.16` |\n|\n[actions/create-github-app-token](https://github.com/actions/create-github-app-token)\n| `3.4.0` | `3.5.0` |\n|\n[peter-evans/create-pull-request](https://github.com/peter-evans/create-pull-request)\n| `8.1.3` | `8.1.4` |\n\nUpdates `prefix-dev/setup-pixi` from 0.11.3 to 0.11.4\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/prefix-dev/setup-pixi/releases\">prefix-dev/setup-pixi's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v0.11.4</h2>\n<!-- raw HTML omitted -->\n<h2>What's Changed</h2>\n<h3>✨ New features</h3>\n<ul>\n<li>feat: Include PATHs in error message when environment activation\nfails by <a href=\"https://github.com/pavelzw\"><code>@​pavelzw</code></a>\nin <a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/pull/241\">prefix-dev/setup-pixi#241</a></li>\n</ul>\n<h3>📝 Documentation</h3>\n<ul>\n<li>docs: Fix instructions for enabling debug logging by <a\nhref=\"https://github.com/pavelzw\"><code>@​pavelzw</code></a> in <a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/pull/303\">prefix-dev/setup-pixi#303</a></li>\n<li>fix: Use working PowerShell custom shell invocation by <a\nhref=\"https://github.com/pavelzw\"><code>@​pavelzw</code></a> in <a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/pull/305\">prefix-dev/setup-pixi#305</a></li>\n</ul>\n<h3>⬆️ Dependency updates</h3>\n<ul>\n<li>chore(deps): bump the gh-actions group with 3 updates by <a\nhref=\"https://github.com/dependabot\"><code>@​dependabot</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/pull/311\">prefix-dev/setup-pixi#311</a></li>\n<li>chore(deps-dev): bump the nodejs group with 4 updates by <a\nhref=\"https://github.com/dependabot\"><code>@​dependabot</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/pull/312\">prefix-dev/setup-pixi#312</a></li>\n</ul>\n<h3>🤷🏻 Other changes</h3>\n<ul>\n<li>fix: bump undici to 6.29.1 and fast-xml-parser to 5.12.1 by <a\nhref=\"https://github.com/wolfv\"><code>@​wolfv</code></a> in <a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/pull/309\">prefix-dev/setup-pixi#309</a></li>\n<li>fix: Retry pixi auth login with backoff by <a\nhref=\"https://github.com/xhochy\"><code>@​xhochy</code></a> in <a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/pull/313\">prefix-dev/setup-pixi#313</a></li>\n</ul>\n<h2>New Contributors</h2>\n<ul>\n<li><a href=\"https://github.com/xhochy\"><code>@​xhochy</code></a> made\ntheir first contribution in <a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/pull/313\">prefix-dev/setup-pixi#313</a></li>\n</ul>\n<p><strong>Full Changelog</strong>: <a\nhref=\"https://github.com/prefix-dev/setup-pixi/compare/v0.11.3...v0.11.4\">https://github.com/prefix-dev/setup-pixi/compare/v0.11.3...v0.11.4</a></p>\n</blockquote>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/prefix-dev/setup-pixi/commit/d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa\"><code>d1af373</code></a>\nfix: Retry pixi auth login with backoff (<a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/issues/313\">#313</a>)</li>\n<li><a\nhref=\"https://github.com/prefix-dev/setup-pixi/commit/c0fc44246a2cbec0d0614d5344eb066fc73312d6\"><code>c0fc442</code></a>\nfix: bump undici to 6.29.1 and fast-xml-parser to 5.12.1 (<a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/issues/309\">#309</a>)</li>\n<li><a\nhref=\"https://github.com/prefix-dev/setup-pixi/commit/a2b1eca0f9b4495ba9030adcc609deafd623ac5c\"><code>a2b1eca</code></a>\nchore(deps-dev): bump the nodejs group with 4 updates (<a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/issues/312\">#312</a>)</li>\n<li><a\nhref=\"https://github.com/prefix-dev/setup-pixi/commit/b5641c19130180d064d37259859eb537b7f507b7\"><code>b5641c1</code></a>\nchore(deps): bump the gh-actions group with 3 updates (<a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/issues/311\">#311</a>)</li>\n<li><a\nhref=\"https://github.com/prefix-dev/setup-pixi/commit/7c6c31c9dd8bb847bf7f595d2136ab6876c16874\"><code>7c6c31c</code></a>\nfix: Use working PowerShell custom shell invocation (<a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/issues/305\">#305</a>)</li>\n<li><a\nhref=\"https://github.com/prefix-dev/setup-pixi/commit/b9a488ae610e9f0de6e4f759affb9367896bd2f9\"><code>b9a488a</code></a>\ndocs: Fix instructions for enabling debug logging (<a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/issues/303\">#303</a>)</li>\n<li><a\nhref=\"https://github.com/prefix-dev/setup-pixi/commit/f7e876dc07b40142809d083d2d5b9de39196c532\"><code>f7e876d</code></a>\nfeat: Include PATHs in error message when environment activation fails\n(<a\nhref=\"https://redirect.github.com/prefix-dev/setup-pixi/issues/241\">#241</a>)</li>\n<li>See full diff in <a\nhref=\"https://github.com/prefix-dev/setup-pixi/compare/9936258fee697aff89b3fed6ca1f80a382ef694e...d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nUpdates `marocchino/sticky-pull-request-comment` from 4.0.0 to 4.0.2\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/releases\">marocchino/sticky-pull-request-comment's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v4.0.2</h2>\n<h2>What's Changed</h2>\n<ul>\n<li>fix: report HTTP status when API error message is empty by <a\nhref=\"https://github.com/marocchino\"><code>@​marocchino</code></a> in <a\nhref=\"https://redirect.github.com/marocchino/sticky-pull-request-comment/pull/1825\">marocchino/sticky-pull-request-comment#1825</a></li>\n</ul>\n<p><strong>Full Changelog</strong>: <a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/compare/v4.0.1...v4.0.2\">https://github.com/marocchino/sticky-pull-request-comment/compare/v4.0.1...v4.0.2</a></p>\n<h2>v4.0.1</h2>\n<h2>What's Changed</h2>\n<ul>\n<li>build(deps-dev): Bump the dev-dependencies group across 1 directory\nwith 4 updates by <a\nhref=\"https://github.com/dependabot\"><code>@​dependabot</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/marocchino/sticky-pull-request-comment/pull/1823\">marocchino/sticky-pull-request-comment#1823</a></li>\n<li>Replace <code>@​actions/glob</code> with node:fs glob by <a\nhref=\"https://github.com/marocchino\"><code>@​marocchino</code></a> in <a\nhref=\"https://redirect.github.com/marocchino/sticky-pull-request-comment/pull/1824\">marocchino/sticky-pull-request-comment#1824</a></li>\n</ul>\n<p><strong>Full Changelog</strong>: <a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/compare/v4.0.0...v4.0.1\">https://github.com/marocchino/sticky-pull-request-comment/compare/v4.0.0...v4.0.1</a></p>\n</blockquote>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/commit/c3e6139e1aa911ef0265c0fbefdcf036f68acdfe\"><code>c3e6139</code></a>\nchore: Release v4.0.2</li>\n<li><a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/commit/516d9fc95fb060b78e5b64b035edf3021d3d540e\"><code>516d9fc</code></a>\nfix: report HTTP status when API error message is empty (<a\nhref=\"https://redirect.github.com/marocchino/sticky-pull-request-comment/issues/1825\">#1825</a>)</li>\n<li><a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/commit/e5e8f66e33d5fcf6297e180ab98ceb6d2007e780\"><code>e5e8f66</code></a>\nchore: Release v4.0.1</li>\n<li><a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/commit/8df4b2c322bf723ac56ecaff511a3d7c9895d85f\"><code>8df4b2c</code></a>\nReplace <code>@​actions/glob</code> with node:fs glob (<a\nhref=\"https://redirect.github.com/marocchino/sticky-pull-request-comment/issues/1824\">#1824</a>)</li>\n<li><a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/commit/323408248306d202fe3e83d7458348ccaf5e80db\"><code>3234082</code></a>\nbuild(deps-dev): Bump the dev-dependencies group across 1 directory with\n4 up...</li>\n<li><a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/commit/7936f58fe47657f6f8c18b88437f9ca7a0cb059d\"><code>7936f58</code></a>\ndocs: Add v3 upgrade notes and fix leftover <a\nhref=\"https://github.com/v2\"><code>@​v2</code></a> example</li>\n<li>See full diff in <a\nhref=\"https://github.com/marocchino/sticky-pull-request-comment/compare/ce9fea08e4be7d9049893dc16adce10d344b6b2c...c3e6139e1aa911ef0265c0fbefdcf036f68acdfe\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nUpdates `github/codeql-action/init` from 4.39.6 to 4.39.7\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/github/codeql-action/releases\">github/codeql-action/init's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v4.39.7</h2>\n<ul>\n<li>This release of the CodeQL Action addresses the <a\nhref=\"https://github.com/github/codeql-action/security/advisories/GHSA-r4rr-x8p7-qv2x\">GHSA-r4rr-x8p7-qv2x</a>\nsecurity vulnerability, which allowed registry and external repository\ntokens provided to the <code>codeql-action/init</code> action to be\nexposed through later job steps, debug artifacts, or the Actions cache\nunder some circumstances. Default Setup will automatically use this\nversion of the CodeQL Action. For custom workflows, we recommend\nupgrading to this version of the CodeQL Action as soon as possible. See\nthe security advisory for more information.</li>\n<li>With this version of the CodeQL Action, debug artifacts and overlay\nanalysis (formerly known as improved incremental analysis) are only\navailable if CodeQL CLI 2.27.7, which addresses the corresponding <a\nhref=\"https://github.com/github/codeql-cli-binaries/security/advisories/GHSA-xxjw-29hm-5vc9\">GHSA-xxjw-29hm-5vc9</a>\nadvisory, or later is used. Default Setup and custom workflows which do\nnot set the <code>tools</code> input will automatically use this or a\nlater version. For custom workflows which set the <code>tools</code>\ninput, we recommend removing it to allow the CodeQL Action to\nautomatically select the latest release or ensuring that the input is\nconfigured so that at least CodeQL CLI 2.27.7 is used.</li>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.7\">2.27.7</a>.</li>\n</ul>\n</blockquote>\n</details>\n<details>\n<summary>Changelog</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/github/codeql-action/blob/main/CHANGELOG.md\">github/codeql-action/init's\nchangelog</a>.</em></p>\n<blockquote>\n<h1>CodeQL Action Changelog</h1>\n<p>See the <a\nhref=\"https://github.com/github/codeql-action/releases\">releases\npage</a> for the relevant changes to the CodeQL CLI and language\npacks.</p>\n<h2>[UNRELEASED]</h2>\n<p>No user facing changes.</p>\n<h2>4.39.7 - 14 Dec 2026</h2>\n<ul>\n<li>This release of the CodeQL Action addresses the <a\nhref=\"https://github.com/github/codeql-action/security/advisories/GHSA-r4rr-x8p7-qv2x\">GHSA-r4rr-x8p7-qv2x</a>\nsecurity vulnerability, which allowed registry and external repository\ntokens provided to the <code>codeql-action/init</code> action to be\nexposed through later job steps, debug artifacts, or the Actions cache\nunder some circumstances. Default Setup will automatically use this\nversion of the CodeQL Action. For custom workflows, we recommend\nupgrading to this version of the CodeQL Action as soon as possible. See\nthe security advisory for more information.</li>\n<li>With this version of the CodeQL Action, debug artifacts and overlay\nanalysis (formerly known as improved incremental analysis) are only\navailable if CodeQL CLI 2.27.7, which addresses the corresponding <a\nhref=\"https://github.com/github/codeql-cli-binaries/security/advisories/GHSA-xxjw-29hm-5vc9\">GHSA-xxjw-29hm-5vc9</a>\nadvisory, or later is used. Default Setup and custom workflows which do\nnot set the <code>tools</code> input will automatically use this or a\nlater version. For custom workflows which set the <code>tools</code>\ninput, we recommend removing it to allow the CodeQL Action to\nautomatically select the latest release or ensuring that the input is\nconfigured so that at least CodeQL CLI 2.27.7 is used.</li>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.7\">2.27.7</a>.</li>\n</ul>\n<h2>4.39.6 - 09 Dec 2026</h2>\n<p>No user facing changes.</p>\n<h2>4.39.5 - 24 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.6\">2.27.6</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4347\">#4347</a></li>\n</ul>\n<h2>4.39.4 - 20 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.5\">2.27.5</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4333\">#4333</a></li>\n</ul>\n<h2>4.39.3 - 04 Nov 2026</h2>\n<ul>\n<li>Fixed diff-informed alert filtering incorrectly removing alerts in\nchanged files whose paths contain spaces, special characters, or\nnon-ASCII characters. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4283\">#4283</a></li>\n</ul>\n<h2>4.39.2 - 03 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.4\">2.27.4</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4284\">#4284</a></li>\n<li><em>Upcoming breaking change</em>: CodeQL version 2.22.3 and earlier\nwere discontinued on 16 October 2026 alongside GitHub Enterprise Server\n3.18, and will be unsupported by the next minor release of the CodeQL\nAction. Added a deprecation warning for customers using these versions\nof CodeQL. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4266\">#4266</a></li>\n<li>Starting with macOS 27 and Xcode 27, traced analyses are\nunsupported. See <a\nhref=\"https://github.blog/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/\">this\nblog post for more information</a>. The CodeQL Action will now try to\nidentify if a workflow is about to perform a traced analysis on version\n27 or above of macOS or Xcode. If so, the CodeQL Action will emit a\ncorresponding warning that will also be visible on the <a\nhref=\"https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/use-the-tools-status-page-for-code-scanning\">Tool\nStatus Page</a>. This check will be rolled out following this release of\nthe CodeQL Action. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4221\">#4221</a></li>\n<li>The undocumented TRAP cache cleanup feature that could be enabled\nusing the <code>CODEQL_ACTION_CLEANUP_TRAP_CACHES</code> environment\nvariable has been removed, as announced in the release notes for CodeQL\nAction 4.35.2. The <code>analyze</code> Action now warns if this\nenvironment variable is set. If you used TRAP cache cleanup to limit\nActions cache usage, we recommend disabling TRAP caching by passing the\n<code>trap-caching: false</code> input to the <code>init</code> Action.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4243\">#4243</a></li>\n</ul>\n<h2>4.39.1 - 21 Oct 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.3\">2.27.3</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4256\">#4256</a></li>\n</ul>\n<h2>4.39.0 - 15 Oct 2026</h2>\n<ul>\n<li><em>Breaking change</em>: Bump the minimum required CodeQL bundle\nversion to 2.20.7. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4205\">#4205</a></li>\n<li>The <code>codeql-action/analyze</code> step now validates that a\ncorrect argument for the <code>checkout_path</code> input has been\nprovided. The <code>checkout_path</code> input must be set to the path\nwhere the repository that is being analyzed is checked out at on the\nrunner, if that path is something other than the workspace root. If the\npath does not point to a repository checkout or is different from the\npath that was used by <code>codeql-action/init</code>, then the CodeQL\nAction now produces a warning. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4148\">#4148</a></li>\n<li>Resolved an issue with third-party caching implementations that\nprevented caches from being restored correctly. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4206\">#4206</a></li>\n<li>The <code>codeql-action/start-proxy</code> step that is used in Code\nScanning Default Setup now finds CodeQL releases using the same logic as\n<code>codeql-action/init</code>. This primarily benefits customers who\nare using GitHub instances other than <code>github.com</code> where the\n<code>codeql-action/start-proxy</code> step may previously have been\nunable to locate recent releases and ended up using outdated versions of\nthe private registry authentication proxy as a result. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4198\">#4198</a></li>\n</ul>\n<h2>4.38.3 - 08 Oct 2026</h2>\n<!-- raw HTML omitted -->\n</blockquote>\n<p>... (truncated)</p>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/536ab0cf61cdc964bbc218ac93b5274e7c297b2c\"><code>536ab0c</code></a>\nMerge pull request from github/update-v4.39.7-9ddb178c1</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/aea2b5288f1b1200091eccee9506fc95d9220edd\"><code>aea2b52</code></a>\nUpdate changelog for v4.39.7</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/9ddb178c1f45144008cb8cd7089ba7f401e746ca\"><code>9ddb178</code></a>\nMerge pull request from\ngithub/henrymercer/update-default-bundle-2-27-7</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/f38ef6515c8367065effb3155eab964d2a953c85\"><code>f38ef65</code></a>\nMerge pull request from github/henrymercer/cli-credentials-warning</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/9cafc813e6ed8464c4a5107d6f6987d9fb57d817\"><code>9cafc81</code></a>\nPass the CLI credentials warning to the logger as an array</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/258d8c78bc21520af1b88ff9e8d46ebde6fac2fa\"><code>258d8c7</code></a>\nAdd the GHSA-r4rr-x8p7-qv2x advisory URL to DocUrl</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/e7fd651e744f21c6c47e8243ddf427d26eb3bd02\"><code>e7fd651</code></a>\nRemove the repository property from the CLI credentials warning</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/1125c5f0dce0da00c1bcdc43f48d22b04d50d805\"><code>1125c5f</code></a>\nKeep the overlay and debug artifact CLI version constants as\naliases</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/964d3517933635c7ce7131b398f35d68a73f5f8b\"><code>964d351</code></a>\nShare the 2.27.7 CLI version constant for overlay and debug\nartifacts</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/e8bf4e7df7c9ffab63f8b26d7736b806e32936f2\"><code>e8bf4e7</code></a>\nAdd an env var to suppress the CodeQL CLI credentials warning</li>\n<li>Additional commits viewable in <a\nhref=\"https://github.com/github/codeql-action/compare/819595899d1cfe1cc8699600736abce75d59edb3...536ab0cf61cdc964bbc218ac93b5274e7c297b2c\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nUpdates `github/codeql-action/analyze` from 4.39.6 to 4.39.7\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/github/codeql-action/releases\">github/codeql-action/analyze's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v4.39.7</h2>\n<ul>\n<li>This release of the CodeQL Action addresses the <a\nhref=\"https://github.com/github/codeql-action/security/advisories/GHSA-r4rr-x8p7-qv2x\">GHSA-r4rr-x8p7-qv2x</a>\nsecurity vulnerability, which allowed registry and external repository\ntokens provided to the <code>codeql-action/init</code> action to be\nexposed through later job steps, debug artifacts, or the Actions cache\nunder some circumstances. Default Setup will automatically use this\nversion of the CodeQL Action. For custom workflows, we recommend\nupgrading to this version of the CodeQL Action as soon as possible. See\nthe security advisory for more information.</li>\n<li>With this version of the CodeQL Action, debug artifacts and overlay\nanalysis (formerly known as improved incremental analysis) are only\navailable if CodeQL CLI 2.27.7, which addresses the corresponding <a\nhref=\"https://github.com/github/codeql-cli-binaries/security/advisories/GHSA-xxjw-29hm-5vc9\">GHSA-xxjw-29hm-5vc9</a>\nadvisory, or later is used. Default Setup and custom workflows which do\nnot set the <code>tools</code> input will automatically use this or a\nlater version. For custom workflows which set the <code>tools</code>\ninput, we recommend removing it to allow the CodeQL Action to\nautomatically select the latest release or ensuring that the input is\nconfigured so that at least CodeQL CLI 2.27.7 is used.</li>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.7\">2.27.7</a>.</li>\n</ul>\n</blockquote>\n</details>\n<details>\n<summary>Changelog</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/github/codeql-action/blob/main/CHANGELOG.md\">github/codeql-action/analyze's\nchangelog</a>.</em></p>\n<blockquote>\n<h1>CodeQL Action Changelog</h1>\n<p>See the <a\nhref=\"https://github.com/github/codeql-action/releases\">releases\npage</a> for the relevant changes to the CodeQL CLI and language\npacks.</p>\n<h2>[UNRELEASED]</h2>\n<p>No user facing changes.</p>\n<h2>4.39.7 - 14 Dec 2026</h2>\n<ul>\n<li>This release of the CodeQL Action addresses the <a\nhref=\"https://github.com/github/codeql-action/security/advisories/GHSA-r4rr-x8p7-qv2x\">GHSA-r4rr-x8p7-qv2x</a>\nsecurity vulnerability, which allowed registry and external repository\ntokens provided to the <code>codeql-action/init</code> action to be\nexposed through later job steps, debug artifacts, or the Actions cache\nunder some circumstances. Default Setup will automatically use this\nversion of the CodeQL Action. For custom workflows, we recommend\nupgrading to this version of the CodeQL Action as soon as possible. See\nthe security advisory for more information.</li>\n<li>With this version of the CodeQL Action, debug artifacts and overlay\nanalysis (formerly known as improved incremental analysis) are only\navailable if CodeQL CLI 2.27.7, which addresses the corresponding <a\nhref=\"https://github.com/github/codeql-cli-binaries/security/advisories/GHSA-xxjw-29hm-5vc9\">GHSA-xxjw-29hm-5vc9</a>\nadvisory, or later is used. Default Setup and custom workflows which do\nnot set the <code>tools</code> input will automatically use this or a\nlater version. For custom workflows which set the <code>tools</code>\ninput, we recommend removing it to allow the CodeQL Action to\nautomatically select the latest release or ensuring that the input is\nconfigured so that at least CodeQL CLI 2.27.7 is used.</li>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.7\">2.27.7</a>.</li>\n</ul>\n<h2>4.39.6 - 09 Dec 2026</h2>\n<p>No user facing changes.</p>\n<h2>4.39.5 - 24 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.6\">2.27.6</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4347\">#4347</a></li>\n</ul>\n<h2>4.39.4 - 20 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.5\">2.27.5</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4333\">#4333</a></li>\n</ul>\n<h2>4.39.3 - 04 Nov 2026</h2>\n<ul>\n<li>Fixed diff-informed alert filtering incorrectly removing alerts in\nchanged files whose paths contain spaces, special characters, or\nnon-ASCII characters. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4283\">#4283</a></li>\n</ul>\n<h2>4.39.2 - 03 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.4\">2.27.4</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4284\">#4284</a></li>\n<li><em>Upcoming breaking change</em>: CodeQL version 2.22.3 and earlier\nwere discontinued on 16 October 2026 alongside GitHub Enterprise Server\n3.18, and will be unsupported by the next minor release of the CodeQL\nAction. Added a deprecation warning for customers using these versions\nof CodeQL. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4266\">#4266</a></li>\n<li>Starting with macOS 27 and Xcode 27, traced analyses are\nunsupported. See <a\nhref=\"https://github.blog/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/\">this\nblog post for more information</a>. The CodeQL Action will now try to\nidentify if a workflow is about to perform a traced analysis on version\n27 or above of macOS or Xcode. If so, the CodeQL Action will emit a\ncorresponding warning that will also be visible on the <a\nhref=\"https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/use-the-tools-status-page-for-code-scanning\">Tool\nStatus Page</a>. This check will be rolled out following this release of\nthe CodeQL Action. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4221\">#4221</a></li>\n<li>The undocumented TRAP cache cleanup feature that could be enabled\nusing the <code>CODEQL_ACTION_CLEANUP_TRAP_CACHES</code> environment\nvariable has been removed, as announced in the release notes for CodeQL\nAction 4.35.2. The <code>analyze</code> Action now warns if this\nenvironment variable is set. If you used TRAP cache cleanup to limit\nActions cache usage, we recommend disabling TRAP caching by passing the\n<code>trap-caching: false</code> input to the <code>init</code> Action.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4243\">#4243</a></li>\n</ul>\n<h2>4.39.1 - 21 Oct 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.3\">2.27.3</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4256\">#4256</a></li>\n</ul>\n<h2>4.39.0 - 15 Oct 2026</h2>\n<ul>\n<li><em>Breaking change</em>: Bump the minimum required CodeQL bundle\nversion to 2.20.7. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4205\">#4205</a></li>\n<li>The <code>codeql-action/analyze</code> step now validates that a\ncorrect argument for the <code>checkout_path</code> input has been\nprovided. The <code>checkout_path</code> input must be set to the path\nwhere the repository that is being analyzed is checked out at on the\nrunner, if that path is something other than the workspace root. If the\npath does not point to a repository checkout or is different from the\npath that was used by <code>codeql-action/init</code>, then the CodeQL\nAction now produces a warning. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4148\">#4148</a></li>\n<li>Resolved an issue with third-party caching implementations that\nprevented caches from being restored correctly. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4206\">#4206</a></li>\n<li>The <code>codeql-action/start-proxy</code> step that is used in Code\nScanning Default Setup now finds CodeQL releases using the same logic as\n<code>codeql-action/init</code>. This primarily benefits customers who\nare using GitHub instances other than <code>github.com</code> where the\n<code>codeql-action/start-proxy</code> step may previously have been\nunable to locate recent releases and ended up using outdated versions of\nthe private registry authentication proxy as a result. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4198\">#4198</a></li>\n</ul>\n<h2>4.38.3 - 08 Oct 2026</h2>\n<!-- raw HTML omitted -->\n</blockquote>\n<p>... (truncated)</p>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/536ab0cf61cdc964bbc218ac93b5274e7c297b2c\"><code>536ab0c</code></a>\nMerge pull request from github/update-v4.39.7-9ddb178c1</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/aea2b5288f1b1200091eccee9506fc95d9220edd\"><code>aea2b52</code></a>\nUpdate changelog for v4.39.7</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/9ddb178c1f45144008cb8cd7089ba7f401e746ca\"><code>9ddb178</code></a>\nMerge pull request from\ngithub/henrymercer/update-default-bundle-2-27-7</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/f38ef6515c8367065effb3155eab964d2a953c85\"><code>f38ef65</code></a>\nMerge pull request from github/henrymercer/cli-credentials-warning</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/9cafc813e6ed8464c4a5107d6f6987d9fb57d817\"><code>9cafc81</code></a>\nPass the CLI credentials warning to the logger as an array</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/258d8c78bc21520af1b88ff9e8d46ebde6fac2fa\"><code>258d8c7</code></a>\nAdd the GHSA-r4rr-x8p7-qv2x advisory URL to DocUrl</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/e7fd651e744f21c6c47e8243ddf427d26eb3bd02\"><code>e7fd651</code></a>\nRemove the repository property from the CLI credentials warning</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/1125c5f0dce0da00c1bcdc43f48d22b04d50d805\"><code>1125c5f</code></a>\nKeep the overlay and debug artifact CLI version constants as\naliases</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/964d3517933635c7ce7131b398f35d68a73f5f8b\"><code>964d351</code></a>\nShare the 2.27.7 CLI version constant for overlay and debug\nartifacts</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/e8bf4e7df7c9ffab63f8b26d7736b806e32936f2\"><code>e8bf4e7</code></a>\nAdd an env var to suppress the CodeQL CLI credentials warning</li>\n<li>Additional commits viewable in <a\nhref=\"https://github.com/github/codeql-action/compare/819595899d1cfe1cc8699600736abce75d59edb3...536ab0cf61cdc964bbc218ac93b5274e7c297b2c\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nUpdates `github/codeql-action/upload-sarif` from 4.39.6 to 4.39.7\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/github/codeql-action/releases\">github/codeql-action/upload-sarif's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v4.39.7</h2>\n<ul>\n<li>This release of the CodeQL Action addresses the <a\nhref=\"https://github.com/github/codeql-action/security/advisories/GHSA-r4rr-x8p7-qv2x\">GHSA-r4rr-x8p7-qv2x</a>\nsecurity vulnerability, which allowed registry and external repository\ntokens provided to the <code>codeql-action/init</code> action to be\nexposed through later job steps, debug artifacts, or the Actions cache\nunder some circumstances. Default Setup will automatically use this\nversion of the CodeQL Action. For custom workflows, we recommend\nupgrading to this version of the CodeQL Action as soon as possible. See\nthe security advisory for more information.</li>\n<li>With this version of the CodeQL Action, debug artifacts and overlay\nanalysis (formerly known as improved incremental analysis) are only\navailable if CodeQL CLI 2.27.7, which addresses the corresponding <a\nhref=\"https://github.com/github/codeql-cli-binaries/security/advisories/GHSA-xxjw-29hm-5vc9\">GHSA-xxjw-29hm-5vc9</a>\nadvisory, or later is used. Default Setup and custom workflows which do\nnot set the <code>tools</code> input will automatically use this or a\nlater version. For custom workflows which set the <code>tools</code>\ninput, we recommend removing it to allow the CodeQL Action to\nautomatically select the latest release or ensuring that the input is\nconfigured so that at least CodeQL CLI 2.27.7 is used.</li>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.7\">2.27.7</a>.</li>\n</ul>\n</blockquote>\n</details>\n<details>\n<summary>Changelog</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/github/codeql-action/blob/main/CHANGELOG.md\">github/codeql-action/upload-sarif's\nchangelog</a>.</em></p>\n<blockquote>\n<h1>CodeQL Action Changelog</h1>\n<p>See the <a\nhref=\"https://github.com/github/codeql-action/releases\">releases\npage</a> for the relevant changes to the CodeQL CLI and language\npacks.</p>\n<h2>[UNRELEASED]</h2>\n<p>No user facing changes.</p>\n<h2>4.39.7 - 14 Dec 2026</h2>\n<ul>\n<li>This release of the CodeQL Action addresses the <a\nhref=\"https://github.com/github/codeql-action/security/advisories/GHSA-r4rr-x8p7-qv2x\">GHSA-r4rr-x8p7-qv2x</a>\nsecurity vulnerability, which allowed registry and external repository\ntokens provided to the <code>codeql-action/init</code> action to be\nexposed through later job steps, debug artifacts, or the Actions cache\nunder some circumstances. Default Setup will automatically use this\nversion of the CodeQL Action. For custom workflows, we recommend\nupgrading to this version of the CodeQL Action as soon as possible. See\nthe security advisory for more information.</li>\n<li>With this version of the CodeQL Action, debug artifacts and overlay\nanalysis (formerly known as improved incremental analysis) are only\navailable if CodeQL CLI 2.27.7, which addresses the corresponding <a\nhref=\"https://github.com/github/codeql-cli-binaries/security/advisories/GHSA-xxjw-29hm-5vc9\">GHSA-xxjw-29hm-5vc9</a>\nadvisory, or later is used. Default Setup and custom workflows which do\nnot set the <code>tools</code> input will automatically use this or a\nlater version. For custom workflows which set the <code>tools</code>\ninput, we recommend removing it to allow the CodeQL Action to\nautomatically select the latest release or ensuring that the input is\nconfigured so that at least CodeQL CLI 2.27.7 is used.</li>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.7\">2.27.7</a>.</li>\n</ul>\n<h2>4.39.6 - 09 Dec 2026</h2>\n<p>No user facing changes.</p>\n<h2>4.39.5 - 24 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.6\">2.27.6</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4347\">#4347</a></li>\n</ul>\n<h2>4.39.4 - 20 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.5\">2.27.5</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4333\">#4333</a></li>\n</ul>\n<h2>4.39.3 - 04 Nov 2026</h2>\n<ul>\n<li>Fixed diff-informed alert filtering incorrectly removing alerts in\nchanged files whose paths contain spaces, special characters, or\nnon-ASCII characters. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4283\">#4283</a></li>\n</ul>\n<h2>4.39.2 - 03 Nov 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.4\">2.27.4</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4284\">#4284</a></li>\n<li><em>Upcoming breaking change</em>: CodeQL version 2.22.3 and earlier\nwere discontinued on 16 October 2026 alongside GitHub Enterprise Server\n3.18, and will be unsupported by the next minor release of the CodeQL\nAction. Added a deprecation warning for customers using these versions\nof CodeQL. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4266\">#4266</a></li>\n<li>Starting with macOS 27 and Xcode 27, traced analyses are\nunsupported. See <a\nhref=\"https://github.blog/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/\">this\nblog post for more information</a>. The CodeQL Action will now try to\nidentify if a workflow is about to perform a traced analysis on version\n27 or above of macOS or Xcode. If so, the CodeQL Action will emit a\ncorresponding warning that will also be visible on the <a\nhref=\"https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/manage-your-configuration/use-the-tools-status-page-for-code-scanning\">Tool\nStatus Page</a>. This check will be rolled out following this release of\nthe CodeQL Action. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4221\">#4221</a></li>\n<li>The undocumented TRAP cache cleanup feature that could be enabled\nusing the <code>CODEQL_ACTION_CLEANUP_TRAP_CACHES</code> environment\nvariable has been removed, as announced in the release notes for CodeQL\nAction 4.35.2. The <code>analyze</code> Action now warns if this\nenvironment variable is set. If you used TRAP cache cleanup to limit\nActions cache usage, we recommend disabling TRAP caching by passing the\n<code>trap-caching: false</code> input to the <code>init</code> Action.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4243\">#4243</a></li>\n</ul>\n<h2>4.39.1 - 21 Oct 2026</h2>\n<ul>\n<li>Update default CodeQL bundle version to <a\nhref=\"https://github.com/github/codeql-action/releases/tag/codeql-bundle-v2.27.3\">2.27.3</a>.\n<a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4256\">#4256</a></li>\n</ul>\n<h2>4.39.0 - 15 Oct 2026</h2>\n<ul>\n<li><em>Breaking change</em>: Bump the minimum required CodeQL bundle\nversion to 2.20.7. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4205\">#4205</a></li>\n<li>The <code>codeql-action/analyze</code> step now validates that a\ncorrect argument for the <code>checkout_path</code> input has been\nprovided. The <code>checkout_path</code> input must be set to the path\nwhere the repository that is being analyzed is checked out at on the\nrunner, if that path is something other than the workspace root. If the\npath does not point to a repository checkout or is different from the\npath that was used by <code>codeql-action/init</code>, then the CodeQL\nAction now produces a warning. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4148\">#4148</a></li>\n<li>Resolved an issue with third-party caching implementations that\nprevented caches from being restored correctly. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4206\">#4206</a></li>\n<li>The <code>codeql-action/start-proxy</code> step that is used in Code\nScanning Default Setup now finds CodeQL releases using the same logic as\n<code>codeql-action/init</code>. This primarily benefits customers who\nare using GitHub instances other than <code>github.com</code> where the\n<code>codeql-action/start-proxy</code> step may previously have been\nunable to locate recent releases and ended up using outdated versions of\nthe private registry authentication proxy as a result. <a\nhref=\"https://redirect.github.com/github/codeql-action/pull/4198\">#4198</a></li>\n</ul>\n<h2>4.38.3 - 08 Oct 2026</h2>\n<!-- raw HTML omitted -->\n</blockquote>\n<p>... (truncated)</p>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/536ab0cf61cdc964bbc218ac93b5274e7c297b2c\"><code>536ab0c</code></a>\nMerge pull request from github/update-v4.39.7-9ddb178c1</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/aea2b5288f1b1200091eccee9506fc95d9220edd\"><code>aea2b52</code></a>\nUpdate changelog for v4.39.7</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/9ddb178c1f45144008cb8cd7089ba7f401e746ca\"><code>9ddb178</code></a>\nMerge pull request from\ngithub/henrymercer/update-default-bundle-2-27-7</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/f38ef6515c8367065effb3155eab964d2a953c85\"><code>f38ef65</code></a>\nMerge pull request from github/henrymercer/cli-credentials-warning</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/9cafc813e6ed8464c4a5107d6f6987d9fb57d817\"><code>9cafc81</code></a>\nPass the CLI credentials warning to the logger as an array</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/258d8c78bc21520af1b88ff9e8d46ebde6fac2fa\"><code>258d8c7</code></a>\nAdd the GHSA-r4rr-x8p7-qv2x advisory URL to DocUrl</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/e7fd651e744f21c6c47e8243ddf427d26eb3bd02\"><code>e7fd651</code></a>\nRemove the repository property from the CLI credentials warning</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/1125c5f0dce0da00c1bcdc43f48d22b04d50d805\"><code>1125c5f</code></a>\nKeep the overlay and debug artifact CLI version constants as\naliases</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/964d3517933635c7ce7131b398f35d68a73f5f8b\"><code>964d351</code></a>\nShare the 2.27.7 CLI version constant for overlay and debug\nartifacts</li>\n<li><a\nhref=\"https://github.com/github/codeql-action/commit/e8bf4e7df7c9ffab63f8b26d7736b806e32936f2\"><code>e8bf4e7</code></a>\nAdd an env var to suppress the CodeQL CLI credentials warning</li>\n<li>Additional commits viewable in <a\nhref=\"https://github.com/github/codeql-action/compare/819595899d1cfe1cc8699600736abce75d59edb3...536ab0cf61cdc964bbc218ac93b5274e7c297b2c\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nUpdates `openai/codex-action` from 1.15 to 1.16\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/openai/codex-action/releases\">openai/codex-action's\nreleases</a>.</em></p>\n<blockquote>\n<h2>OpenAI Codex GitHub Action v1.16</h2>\n<p>Updates the GitHub Marketplace name to <strong>OpenAI Codex GitHub\nAction</strong> and adds a clearer description and an action icon.</p>\n<p>The workflow reference is <code>openai/codex-action</code>.</p>\n</blockquote>\n</details>\n<details>\n<summary>Changelog</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/openai/codex-action/blob/main/CHANGELOG.md\">openai/codex-action's\nchangelog</a>.</em></p>\n<blockquote>\n<h1>codex-action Changelog</h1>\n<h2><a\nhref=\"https://github.com/openai/codex-action/tree/v1.16\">v1.16</a>\n(2026-12-18)</h2>\n<ul>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/212\">#212</a>\nrenames the Marketplace listing to OpenAI Codex GitHub Action and\nupdates its description and branding.</li>\n</ul>\n<h2><a\nhref=\"https://github.com/openai/codex-action/tree/v1.15\">v1.15</a>\n(2026-12-07)</h2>\n<ul>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/201\">#201</a>\nand <a\nhref=\"https://redirect.github.com/openai/codex-action/pull/202\">#202</a>\nadd <a\nhref=\"https://github.com/openai/codex-action/blob/main/README.md#github-actions-oidc\">GitHub\nActions OIDC</a> support so workflows can authenticate to OpenAI without\nstoring an API key.</li>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/197\">#197</a>\nand <a\nhref=\"https://redirect.github.com/openai/codex-action/pull/198\">#198</a>\nremove GitHub OIDC credentials from the Codex process environment and\nuse the runner’s Node.js and npm in jobs with <code>id-token:\nwrite</code>. Node.js 24 is recommended.</li>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/199\">#199</a>\nreject new credentials and endpoint overrides when reusing a Responses\nAPI proxy. Omit authentication inputs and\n<code>responses-api-endpoint</code> on subsequent calls in the same\njob.</li>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/200\">#200</a>\nreport proxy startup failures as soon as the proxy exits.</li>\n</ul>\n<h2><a\nhref=\"https://github.com/openai/codex-action/tree/v1.14\">v1.14</a>\n(2026-11-16)</h2>\n<ul>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/192\">#192</a>\nfix Linux <code>drop-sudo</code> socket ACL verification and preserve\nthe runner environment with <code>sudo-rs</code> on Ubuntu 26.04.</li>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/187\">#187</a>\nprevent Codex output from being interpreted as GitHub Actions workflow\ncommands.</li>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/186\">#186</a>\npreserve <code>TMPDIR</code> when dropping sudo privileges on\nLinux.</li>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/184\">#184</a>\npreserve UTF-8 characters split across subprocess output chunks,\nincluding non-ASCII executable paths.</li>\n</ul>\n<h2><a\nhref=\"https://github.com/openai/codex-action/tree/v1.13\">v1.13</a>\n(2026-10-05)</h2>\n<ul>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/183\">#183</a>\npreserve system service access when restricting runner sockets under\nLinux <code>drop-sudo</code>.</li>\n<li>Bound output draining to five seconds after Codex exits so\ndescendants retaining log streams cannot keep the action open.</li>\n<li>Linux <code>drop-sudo</code> now requires <code>setfacl</code> (the\n<code>acl</code> package) and ACL support on <code>/run</code>.</li>\n</ul>\n<h2><a\nhref=\"https://github.com/openai/codex-action/tree/v1.12\">v1.12</a>\n(2026-08-20)</h2>\n<ul>\n<li>Strengthen Linux runner privilege isolation and Responses API proxy\ncredential handling.</li>\n<li>Reject Codex arguments and configuration overrides that conflict\nwith protected execution settings.</li>\n<li>Require unprivileged user namespaces for Linux\n<code>drop-sudo</code>; run the action after steps that need\n<code>sudo</code>, Docker, or privileged service sockets.</li>\n<li>Document runner requirements, permission-profile behavior, and\ntrusted configuration boundaries.</li>\n</ul>\n<h2><a\nhref=\"https://github.com/openai/codex-action/tree/v1.11\">v1.11</a>\n(2026-07-04)</h2>\n<ul>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/116\">#116</a>\nkeep the permission profile helper backward compatible</li>\n</ul>\n<h2><a\nhref=\"https://github.com/openai/codex-action/tree/v1.10\">v1.10</a>\n(2026-07-02)</h2>\n<ul>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/113\">#113</a>\nadd Codex permission profile support</li>\n</ul>\n<h2><a href=\"https://github.com/openai/codex-action/tree/v1.9\">v1.9</a>\n(2026-06-22)</h2>\n<ul>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/85\">#85</a>\nupdate the internal <code>setup-node</code> pin to\n<code>v6.3.0</code></li>\n</ul>\n<h2><a href=\"https://github.com/openai/codex-action/tree/v1.8\">v1.8</a>\n(2026-04-29)</h2>\n<ul>\n<li><a\nhref=\"https://redirect.github.com/openai/codex-action/pull/91\">#91</a>\ntighten what bots are allowed</li>\n</ul>\n<h2><a href=\"https://github.com/openai/codex-action/tree/v1.7\">v1.7</a>\n(2026-04-24)</h2>\n<!-- raw HTML omitted -->\n</blockquote>\n<p>... (truncated)</p>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/openai/codex-action/commit/72a8252ca7bc8723ad872daa57b92783c378dc11\"><code>72a8252</code></a>\ndocs: prepare the Codex GitHub Action v1.16 release (<a\nhref=\"https://redirect.github.com/openai/codex-action/issues/213\">#213</a>)</li>\n<li><a\nhref=\"https://github.com/openai/codex-action/commit/6ede84785bf8e65db649a3a090e885797b3c632f\"><code>6ede847</code></a>\nchore: update Codex GitHub Action Marketplace metadata (<a\nhref=\"https://redirect.github.com/openai/codex-action/issues/212\">#212</a>)</li>\n<li>See full diff in <a\nhref=\"https://github.com/openai/codex-action/compare/7c536bb5d85a1862fb9196883f1e73ac7f857114...72a8252ca7bc8723ad872daa57b92783c378dc11\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nUpdates `actions/create-github-app-token` from 3.4.0 to 3.5.0\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/actions/create-github-app-token/releases\">actions/create-github-app-token's\nreleases</a>.</em></p>\n<blockquote>\n<h2>v3.5.0</h2>\n<h2>What's Changed</h2>\n<h3>Features</h3>\n<ul>\n<li>support GitHub Actions OIDC authentication by <a\nhref=\"https://github.com/aiqiaoy\"><code>@​aiqiaoy</code></a> in <a\nhref=\"https://redirect.github.com/actions/create-github-app-token/pull/434\">actions/create-github-app-token#434</a></li>\n</ul>\n<h3>Bug Fixes</h3>\n<ul>\n<li><strong>deps:</strong> bump <code>@​octokit/request</code> from\n10.0.16 to 10.0.19 in the production-dependencies group by <a\nhref=\"https://github.com/dependabot\"><code>@​dependabot</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/actions/create-github-app-token/pull/423\">actions/create-github-app-token#423</a></li>\n<li><strong>deps:</strong> bump p-retry from 8.0.1 to 9.0.0 by <a\nhref=\"https://github.com/dependabot\"><code>@​dependabot</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/actions/create-github-app-token/pull/418\">actions/create-github-app-token#418</a></li>\n</ul>\n<p><strong>Full Changelog</strong>: <a\nhref=\"https://github.com/actions/create-github-app-token/compare/v3.4.0...v3.5.0\">https://github.com/actions/create-github-app-token/compare/v3.4.0...v3.5.0</a></p>\n<h2>v3.5.0-beta</h2>\n<h2>What's Changed</h2>\n<h3>Bug Fixes</h3>\n<ul>\n<li><strong>deps:</strong> bump p-retry from 8.0.1 to 9.0.0 (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/418\">#418</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/b57684ac69cb6255df3cf2841189241f32fde3f0\">b57684a</a>)</li>\n<li><strong>deps:</strong> bump undici (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/406\">#406</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/b57684ac69cb6255df3cf2841189241f32fde3f0\">b57684a</a>)</li>\n<li>show OIDC token claims on authentication failure by <a\nhref=\"https://github.com/aiqiaoy\"><code>@​aiqiaoy</code></a> in <a\nhref=\"https://redirect.github.com/actions/create-github-app-token/pull/426\">actions/create-github-app-token#426</a></li>\n</ul>\n<p><strong>Full Changelog</strong>: <a\nhref=\"https://github.com/actions/create-github-app-token/compare/v3.4.0-beta...v3.5.0-beta\">https://github.com/actions/create-github-app-token/compare/v3.4.0-beta...v3.5.0-beta</a></p>\n</blockquote>\n</details>\n<details>\n<summary>Changelog</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/actions/create-github-app-token/blob/main/CHANGELOG.md\">actions/create-github-app-token's\nchangelog</a>.</em></p>\n<blockquote>\n<h1>Changelog</h1>\n<h2><a\nhref=\"https://github.com/actions/create-github-app-token/compare/v3.4.0...v3.5.0\">3.5.0</a>\n(2026-12-18)</h2>\n<h3>Features</h3>\n<ul>\n<li>support GitHub Actions OIDC authentication (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/434\">#434</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/65cdc59a021c1c0107a8408455c8858681b92033\">65cdc59</a>)</li>\n</ul>\n<h3>Bug Fixes</h3>\n<ul>\n<li><strong>deps:</strong> bump <code>@​octokit/request</code> from\n10.0.16 to 10.0.19 in the production-dependencies group (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/423\">#423</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/b683997c55463d62cfe7c114ee20ede9872fb447\">b683997</a>)</li>\n<li><strong>deps:</strong> bump p-retry from 8.0.1 to 9.0.0 (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/418\">#418</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/dfd707cab9acab8d10acd802f1cde7a30f17d644\">dfd707c</a>)</li>\n</ul>\n<h2><a\nhref=\"https://github.com/actions/create-github-app-token/compare/v3.3.0...v3.4.0\">3.4.0</a>\n(2026-11-18)</h2>\n<h3>Bug Fixes</h3>\n<ul>\n<li><strong>deps:</strong> bump undici (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/406\">#406</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/18e9994c8d13ac7c7e2bbcc3355a1a4f31d30de7\">18e9994</a>)</li>\n</ul>\n<h2><a\nhref=\"https://github.com/actions/create-github-app-token/compare/v3.2.0...v3.3.0\">3.3.0</a>\n(2026-10-12)</h2>\n<h3>Features</h3>\n<ul>\n<li>update permission inputs (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/399\">#399</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/a47236f79f79fcbc3532af49fe3a5ded89529b6e\">a47236f</a>)</li>\n</ul>\n<h3>Bug Fixes</h3>\n<ul>\n<li><strong>deps:</strong> bump nested undici from 6.24.0 to 6.29.0 (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/403\">#403</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/12461a3a794e67c032f1eff5bb95ece9427eb4fb\">12461a3</a>)</li>\n<li><strong>deps:</strong> bump the production-dependencies group across\n1 directory with 3 updates (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/395\">#395</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/a69c19ddfdf8e1ab093900e0064524ce9309c807\">a69c19d</a>)</li>\n</ul>\n<h2><a\nhref=\"https://github.com/actions/create-github-app-token/compare/v3.1.1...v3.2.0\">3.2.0</a>\n(2026-05-12)</h2>\n<h3>Features</h3>\n<ul>\n<li>add support for enterprise-level GitHub Apps (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/263\">#263</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/952a2a7073df6bfa5f49bc469ec895b6ec1acea4\">952a2a7</a>)</li>\n<li>support full repository names in <code>repositories</code> input (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/372\">#372</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/85eb8dd41472213aed25d1a126460e0069138ab6\">85eb8dd</a>)</li>\n</ul>\n<h3>Bug Fixes</h3>\n<ul>\n<li><strong>deps:</strong> bump <code>@​actions/core</code> from 3.0.0\nto 3.0.1 in the production-dependencies group (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/364\">#364</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/43e5c345bfd4d4f3ecea019ad0042001a09dd857\">43e5c34</a>)</li>\n<li>validate private-key input (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/376\">#376</a>)\n(<a\nhref=\"https://github.com/actions/create-github-app-token/commit/f24bbd89643991c0de27ae823c01791b2c6bafdd\">f24bbd8</a>)</li>\n</ul>\n</blockquote>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/acaece7d8da19e4b5d04e168913c70a76932682e\"><code>acaece7</code></a>\nchore(main): release 3.5.0 (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/420\">#420</a>)</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/7f5d335683fa3a4364dcdaeadc39832a08ef88a1\"><code>7f5d335</code></a>\nci(deps): bump the github-actions group with 2 updates (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/435\">#435</a>)</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/4c31e9d921d0e848fa7161c2277411420b42d2d3\"><code>4c31e9d</code></a>\nbuild(deps-dev): bump undici from 8.14.0 to 8.14.1 in the\ndevelopment-depende...</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/b683997c55463d62cfe7c114ee20ede9872fb447\"><code>b683997</code></a>\nfix(deps): bump <code>@​octokit/request</code> from 10.0.16 to 10.0.19\nin the production-de...</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/65cdc59a021c1c0107a8408455c8858681b92033\"><code>65cdc59</code></a>\nfeat: support GitHub Actions OIDC authentication (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/434\">#434</a>)</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/6db7dd62cb69551f7c0195f4ba9973f4da63ff8a\"><code>6db7dd6</code></a>\nchore: add Actions OSS maintainers to CODEOWNERS (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/432\">#432</a>)</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/edd4ce2ac6b91e8f3f0e74758a7cad6b0fd9d895\"><code>edd4ce2</code></a>\nchore: mark dist bundles as generated (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/427\">#427</a>)</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/c856a59e64afce91ad470510f7b8fcd85f59371e\"><code>c856a59</code></a>\nci: set Dependabot Actions prefix and clean up v3.4.0 changelog (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/422\">#422</a>)</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/c9d65411cd49ca19caaa0db23378dce98e9b0690\"><code>c9d6541</code></a>\nbuild(deps-dev): bump cross-spawn from 7.0.6 to 7.1.2 (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/421\">#421</a>)</li>\n<li><a\nhref=\"https://github.com/actions/create-github-app-token/commit/dfd707cab9acab8d10acd802f1cde7a30f17d644\"><code>dfd707c</code></a>\nfix(deps): bump p-retry from 8.0.1 to 9.0.0 (<a\nhref=\"https://redirect.github.com/actions/create-github-app-token/issues/418\">#418</a>)</li>\n<li>Additional commits viewable in <a\nhref=\"https://github.com/actions/create-github-app-token/compare/f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc...acaece7d8da19e4b5d04e168913c70a76932682e\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\nUpdates `peter-evans/create-pull-request` from 8.1.3 to 8.1.4\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a\nhref=\"https://github.com/peter-evans/create-pull-request/releases\">peter-evans/create-pull-request's\nreleases</a>.</em></p>\n<blockquote>\n<h2>Create Pull Request v8.1.4</h2>\n<h2>What's Changed</h2>\n<ul>\n<li>ci: harden update-major-version workflow inputs by <a\nhref=\"https://github.com/peter-evans\"><code>@​peter-evans</code></a> in\n<a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/pull/4535\">peter-evans/create-pull-request#4535</a></li>\n<li>build(deps-dev): bump prettier from 3.9.10 to 3.10.1 in the npm\ngroup by <a\nhref=\"https://github.com/dependabot\"><code>@​dependabot</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/pull/4541\">peter-evans/create-pull-request#4541</a></li>\n<li>build(deps): bump peter-evans/create-pull-request from 8.1.1 to\n8.1.3 in the github-actions group by <a\nhref=\"https://github.com/dependabot\"><code>@​dependabot</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/pull/4540\">peter-evans/create-pull-request#4540</a></li>\n<li>build(deps-dev): bump cross-spawn from 7.0.6 to 7.1.2 by <a\nhref=\"https://github.com/dependabot\"><code>@​dependabot</code></a>[bot]\nin <a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/pull/4546\">peter-evans/create-pull-request#4546</a></li>\n<li>feat: support sha-256 github repos by <a\nhref=\"https://github.com/BostjanBozic\"><code>@​BostjanBozic</code></a>\nin <a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/pull/4556\">peter-evans/create-pull-request#4556</a></li>\n<li>fix: handle type changes and unexpected diff entries when signing\ncommits by <a\nhref=\"https://github.com/peter-evans\"><code>@​peter-evans</code></a> in\n<a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/pull/4559\">peter-evans/create-pull-request#4559</a></li>\n</ul>\n<h2>New Contributors</h2>\n<ul>\n<li><a\nhref=\"https://github.com/BostjanBozic\"><code>@​BostjanBozic</code></a>\nmade their first contribution in <a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/pull/4556\">peter-evans/create-pull-request#4556</a></li>\n</ul>\n<p><strong>Full Changelog</strong>: <a\nhref=\"https://github.com/peter-evans/create-pull-request/compare/v8.1.3...v8.1.4\">https://github.com/peter-evans/create-pull-request/compare/v8.1.3...v8.1.4</a></p>\n</blockquote>\n</details>\n<details>\n<summary>Commits</summary>\n<ul>\n<li><a\nhref=\"https://github.com/peter-evans/create-pull-request/commit/197560e40247a4a511e4a792e6dbcfbcabd37b03\"><code>197560e</code></a>\nfix: handle type changes and unexpected diff entries when signing\ncommits (<a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/issues/4\">#4</a>...</li>\n<li><a\nhref=\"https://github.com/peter-evans/create-pull-request/commit/b4527017dbb5277366416c3f6158b1a93c80560a\"><code>b452701</code></a>\nfix: support sha-256 github repos (<a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/issues/4556\">#4556</a>)</li>\n<li><a\nhref=\"https://github.com/peter-evans/create-pull-request/commit/b7e12f4cd17744801df77793f3a957539f56fe2c\"><code>b7e12f4</code></a>\nbuild(deps-dev): bump cross-spawn from 7.0.6 to 7.1.2 (<a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/issues/4546\">#4546</a>)</li>\n<li><a\nhref=\"https://github.com/peter-evans/create-pull-request/commit/658c0d372401dc1929b6beea203c82cae2e2fdc3\"><code>658c0d3</code></a>\nbuild(deps): bump peter-evans/create-pull-request (<a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/issues/4540\">#4540</a>)</li>\n<li><a\nhref=\"https://github.com/peter-evans/create-pull-request/commit/2261dc5d7789d59bc854f1e992164212957440d2\"><code>2261dc5</code></a>\nbuild(deps-dev): bump prettier from 3.9.10 to 3.10.1 in the npm group\n(<a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/issues/4541\">#4541</a>)</li>\n<li><a\nhref=\"https://github.com/peter-evans/create-pull-request/commit/b457f7bfef24885a3205c897fbf83a4fbcb00605\"><code>b457f7b</code></a>\nci: harden update-major-version workflow inputs (<a\nhref=\"https://redirect.github.com/peter-evans/create-pull-request/issues/4535\">#4535</a>)</li>\n<li>See full diff in <a\nhref=\"https://github.com/peter-evans/create-pull-request/compare/3ffccacd46053766916f087ce41d627c0b8cf2d1...197560e40247a4a511e4a792e6dbcfbcabd37b03\">compare\nview</a></li>\n</ul>\n</details>\n<br />\n\n\nDependabot will resolve any conflicts with this PR as long as you don't\nalter it yourself. You can also trigger a rebase manually by commenting\n`@dependabot rebase`.\n\n[//]: # (dependabot-automerge-start)\n[//]: # (dependabot-automerge-end)\n\n---\n\n<details>\n<summary>Dependabot commands and options</summary>\n<br />\n\nYou can trigger Dependabot actions by commenting on this PR:\n- `@dependabot rebase` will rebase this PR\n- `@dependabot recreate` will recreate this PR, overwriting any edits\nthat have been made to it\n- `@dependabot show <dependency name> ignore conditions` will show all\nof the ignore conditions of the specified dependency\n- `@dependabot ignore <dependency name> major version` will close this\ngroup update PR and stop Dependabot creating any more for the specific\ndependency's major version (unless you unignore this specific\ndependency's major version or upgrade to it yourself)\n- `@dependabot ignore <dependency name> minor version` will close this\ngroup update PR and stop Dependabot creating any more for the specific\ndependency's minor version (unless you unignore this specific\ndependency's minor version or upgrade to it yourself)\n- `@dependabot ignore <dependency name>` will close this group update PR\nand stop Dependabot creating any more for the specific dependency\n(unless you unignore this specific dependency or upgrade to it yourself)\n- `@dependabot unignore <dependency name>` will remove all of the ignore\nconditions of the specified dependency\n- `@dependabot unignore <dependency name> <ignore condition>` will\nremove the ignore condition of the specified dependency and ignore\nconditions\n\n\n</details>\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2027-01-01T14:16:03+03:00",
+          "tree_id": "de15180b9dd94af216e734a96a505d303175066b",
+          "url": "https://github.com/ydb-campus/antb1/commit/50b53e6094f51a35b9758da8d77ea50a2745d59e"
+        },
+        "date": 1798803378584,
+        "tool": "googlecpp",
+        "benches": [
+          {
+            "name": "BM_ParseSmallAggQuery",
+            "value": 3796.5566144289305,
+            "unit": "ns/iter",
+            "extra": "iterations: 184158\ncpu: 3796.033444107776 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_SumInt16_Exact",
+            "value": 41218.18236437586,
+            "unit": "ns/iter",
+            "extra": "iterations: 16977\ncpu: 41209.232255404364 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_SumInt16_ArrowKernel",
+            "value": 76609.7660620617,
+            "unit": "ns/iter",
+            "extra": "iterations: 9152\ncpu: 76592.41684877619 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_NotEqualTrueCount",
+            "value": 202782.29713292792,
+            "unit": "ns/iter",
+            "extra": "iterations: 3453\ncpu: 202749.66782507967 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_Int128AvgAccumulate",
+            "value": 397086.91799543117,
+            "unit": "ns/iter",
+            "extra": "iterations: 1756\ncpu: 397039.4453302964 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_ScanColumn",
+            "value": 1060799.4500000558,
+            "unit": "ns/iter",
+            "extra": "iterations: 660\ncpu: 1060769.8136363642 ns\nthreads: 1"
+          },
+          {
+            "name": "BM_StringFilterAfterScan",
+            "value": 33.82545950000235,
+            "unit": "ms/iter",
+            "extra": "iterations: 20\ncpu: 33.825013100000014 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_StringFilterInScan",
+            "value": 35.06760024999949,
+            "unit": "ms/iter",
+            "extra": "iterations: 20\ncpu: 35.06561944999995 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_SortRows",
+            "value": 136.95174000000065,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 136.9125750000002 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_TopNRows",
+            "value": 10.078541347825754,
+            "unit": "ms/iter",
+            "extra": "iterations: 69\ncpu: 10.078405971014492 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_JoinTableBuild/0",
+            "value": 17.39788049999902,
+            "unit": "ms/iter",
+            "extra": "iterations: 40\ncpu: 17.397665274999998 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_JoinTableBuild/1",
+            "value": 29.512411458334498,
+            "unit": "ms/iter",
+            "extra": "iterations: 24\ncpu: 29.511026625000046 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_JoinTableProbe/0",
+            "value": 2.0172152406876207,
+            "unit": "ms/iter",
+            "extra": "iterations: 349\ncpu: 2.0171672750716323 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_JoinTableProbe/1",
+            "value": 32.42523845454509,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 32.42254104545457 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/1000",
+            "value": 9.095789519999471,
+            "unit": "ms/iter",
+            "extra": "iterations: 75\ncpu: 9.095327920000003 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/16384",
+            "value": 10.616399060606598,
+            "unit": "ms/iter",
+            "extra": "iterations: 66\ncpu: 10.616244242424244 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/262144",
+            "value": 32.45151927272745,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 32.45002936363648 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/1048576",
+            "value": 53.28351233333232,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 53.28224750000003 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/4194304",
+            "value": 152.68787624999902,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 152.6676032500003 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64/16777216",
+            "value": 817.5333329999717,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 817.4688170000018 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/1000",
+            "value": 11.725578824560918,
+            "unit": "ms/iter",
+            "extra": "iterations: 57\ncpu: 11.724390929824517 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/16384",
+            "value": 14.117265119999729,
+            "unit": "ms/iter",
+            "extra": "iterations: 50\ncpu: 14.11629038000001 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/262144",
+            "value": 33.27859290476183,
+            "unit": "ms/iter",
+            "extra": "iterations: 21\ncpu: 33.2753039047619 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/1048576",
+            "value": 62.80525679999869,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 62.79967830000004 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/4194304",
+            "value": 195.19625066667837,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 195.19256400000037 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32/16777216",
+            "value": 1046.3081309999893,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1046.1988959999999 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/1000",
+            "value": 38.49267955555686,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 38.48836838888896 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/16384",
+            "value": 39.28994577777998,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 39.28791977777774 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/262144",
+            "value": 66.84598239999673,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 66.84225300000008 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/1048576",
+            "value": 110.51234566666797,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 110.50840833333335 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/4194304",
+            "value": 297.62789350002095,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 297.6222755000002 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupString/16777216",
+            "value": 1512.342287000024,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1512.2645619999985 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/1000",
+            "value": 45.2759149999982,
+            "unit": "ms/iter",
+            "extra": "iterations: 15\ncpu: 45.274851599999984 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/16384",
+            "value": 48.385794846152606,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 48.38351576923117 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/262144",
+            "value": 82.45143487499718,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 82.44787037499978 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/1048576",
+            "value": 134.7557294000012,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 134.74503720000115 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/4194304",
+            "value": 342.5943889999985,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 342.5853614999994 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64String/16777216",
+            "value": 1813.4783590000438,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1813.0645750000056 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/1000",
+            "value": 9.242387973332976,
+            "unit": "ms/iter",
+            "extra": "iterations: 75\ncpu: 9.239615226666729 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/16384",
+            "value": 10.771744630770067,
+            "unit": "ms/iter",
+            "extra": "iterations: 65\ncpu: 10.771425307692411 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/262144",
+            "value": 32.857868238095094,
+            "unit": "ms/iter",
+            "extra": "iterations: 21\ncpu: 32.85689399999994 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/1048576",
+            "value": 55.87854089999951,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 55.8771757999999 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Budget/4194304",
+            "value": 159.12944500000492,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 159.12068425000035 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/1000",
+            "value": 11.92775480357154,
+            "unit": "ms/iter",
+            "extra": "iterations: 56\ncpu: 11.927560267857144 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/16384",
+            "value": 14.393990312499957,
+            "unit": "ms/iter",
+            "extra": "iterations: 48\ncpu: 14.393144208333375 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/262144",
+            "value": 34.32581215000141,
+            "unit": "ms/iter",
+            "extra": "iterations: 20\ncpu: 34.32428399999985 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/1048576",
+            "value": 64.76391077777382,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 64.7602866666672 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32Budget/4194304",
+            "value": 201.6901329999996,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 201.68630333333462 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/1000",
+            "value": 9.2402917260278,
+            "unit": "ms/iter",
+            "extra": "iterations: 73\ncpu: 9.239928027397259 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/16384",
+            "value": 10.799527546875076,
+            "unit": "ms/iter",
+            "extra": "iterations: 64\ncpu: 10.798978468749997 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/262144",
+            "value": 39.91650511111149,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 39.91516494444428 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/1048576",
+            "value": 63.69764820000228,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 63.69444390000041 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64BudgetRandom/4194304",
+            "value": 116.37900500000835,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 116.37702550000029 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/1000",
+            "value": 11.862180824560678,
+            "unit": "ms/iter",
+            "extra": "iterations: 57\ncpu: 11.861489964912296 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/16384",
+            "value": 15.487869488888212,
+            "unit": "ms/iter",
+            "extra": "iterations: 45\ncpu: 15.487473377777722 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/262144",
+            "value": 41.33161423529226,
+            "unit": "ms/iter",
+            "extra": "iterations: 17\ncpu: 41.3300500588237 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/1048576",
+            "value": 73.36547299999867,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 73.36347711111164 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupInt64Int32BudgetRandom/4194304",
+            "value": 133.408841749997,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 133.39947150000063 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/1000",
+            "value": 10.875883718750146,
+            "unit": "ms/iter",
+            "extra": "iterations: 64\ncpu: 10.875552296874979 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/16384",
+            "value": 12.333208280701433,
+            "unit": "ms/iter",
+            "extra": "iterations: 57\ncpu: 12.33281026315786 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/262144",
+            "value": 23.144014566666254,
+            "unit": "ms/iter",
+            "extra": "iterations: 30\ncpu: 23.14256523333332 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/1048576",
+            "value": 46.19784985714302,
+            "unit": "ms/iter",
+            "extra": "iterations: 14\ncpu: 46.196086285714195 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder/4194304",
+            "value": 115.81767583334113,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 115.81094749999939 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/1000",
+            "value": 10.886052765624044,
+            "unit": "ms/iter",
+            "extra": "iterations: 64\ncpu: 10.885820218749842 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/16384",
+            "value": 12.203948701753369,
+            "unit": "ms/iter",
+            "extra": "iterations: 57\ncpu: 12.203443543859592 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/262144",
+            "value": 21.442996757576278,
+            "unit": "ms/iter",
+            "extra": "iterations: 33\ncpu: 21.442679363636245 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/1048576",
+            "value": 38.80554911110797,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 38.80329961111073 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder/4194304",
+            "value": 97.5587044285768,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 97.55440428571254 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/1000",
+            "value": 10.761550276923186,
+            "unit": "ms/iter",
+            "extra": "iterations: 65\ncpu: 10.761134769230607 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/16384",
+            "value": 14.057589759997882,
+            "unit": "ms/iter",
+            "extra": "iterations: 50\ncpu: 14.057368100000076 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/262144",
+            "value": 34.25364899999836,
+            "unit": "ms/iter",
+            "extra": "iterations: 21\ncpu: 34.251908761905135 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/1048576",
+            "value": 46.93894992307763,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 46.93696015384538 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_SlotOrder_Random/4194304",
+            "value": 74.50938655555699,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 74.50684622222228 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/1000",
+            "value": 10.75786480000016,
+            "unit": "ms/iter",
+            "extra": "iterations: 65\ncpu: 10.757473723077082 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/16384",
+            "value": 13.928918540000268,
+            "unit": "ms/iter",
+            "extra": "iterations: 50\ncpu: 13.928653659999952 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/262144",
+            "value": 33.65408309524095,
+            "unit": "ms/iter",
+            "extra": "iterations: 21\ncpu: 33.65278761904733 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/1048576",
+            "value": 44.02488364286228,
+            "unit": "ms/iter",
+            "extra": "iterations: 14\ncpu: 44.0238475000001 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64_IdOrder_Random/4194304",
+            "value": 66.52626540000028,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 66.52258040000021 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/1000",
+            "value": 14.089797159999762,
+            "unit": "ms/iter",
+            "extra": "iterations: 50\ncpu: 14.089514259999874 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/16384",
+            "value": 15.291034956523282,
+            "unit": "ms/iter",
+            "extra": "iterations: 46\ncpu: 15.290224108695675 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/262144",
+            "value": 28.112741840000126,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 28.111880960000235 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/1048576",
+            "value": 52.55728233333912,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 52.55525500000028 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder/4194304",
+            "value": 132.32040400000642,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 132.31287959999918 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/1000",
+            "value": 14.111299836734323,
+            "unit": "ms/iter",
+            "extra": "iterations: 49\ncpu: 14.11076630612267 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/16384",
+            "value": 15.209794130436935,
+            "unit": "ms/iter",
+            "extra": "iterations: 46\ncpu: 15.20924893478267 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/262144",
+            "value": 26.492961518518616,
+            "unit": "ms/iter",
+            "extra": "iterations: 27\ncpu: 26.492283777777722 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/1048576",
+            "value": 46.93208907692154,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 46.93035384615358 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder/4194304",
+            "value": 117.66667639999469,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 117.66606799999977 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/1000",
+            "value": 14.42492583333177,
+            "unit": "ms/iter",
+            "extra": "iterations: 48\ncpu: 14.423969187500182 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/16384",
+            "value": 16.830754738096164,
+            "unit": "ms/iter",
+            "extra": "iterations: 42\ncpu: 16.830057214285432 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/262144",
+            "value": 40.10774576470473,
+            "unit": "ms/iter",
+            "extra": "iterations: 17\ncpu: 40.106020647058926 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/1048576",
+            "value": 51.974943181820976,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 51.974026000000215 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_SlotOrder_Random/4194304",
+            "value": 90.68960471428714,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 90.68477757142952 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/1000",
+            "value": 14.385534428572322,
+            "unit": "ms/iter",
+            "extra": "iterations: 49\ncpu: 14.384927244897918 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/16384",
+            "value": 16.70475673809538,
+            "unit": "ms/iter",
+            "extra": "iterations: 42\ncpu: 16.704175690476305 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/262144",
+            "value": 38.839841500002116,
+            "unit": "ms/iter",
+            "extra": "iterations: 18\ncpu: 38.8392292777774 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/1048576",
+            "value": 49.333547000003364,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 49.33186433333366 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32_IdOrder_Random/4194304",
+            "value": 83.04707624999708,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 83.04422787499988 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/1000",
+            "value": 29.342247541668105,
+            "unit": "ms/iter",
+            "extra": "iterations: 24\ncpu: 29.340936958333803 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/16384",
+            "value": 30.159660695655635,
+            "unit": "ms/iter",
+            "extra": "iterations: 23\ncpu: 30.158773565217267 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/262144",
+            "value": 50.7704693846143,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 50.76862761538446 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/1048576",
+            "value": 81.41389474999983,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 81.41065075000142 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper/4194304",
+            "value": 209.74385699999706,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 209.7378196666663 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/1000",
+            "value": 63.35183459999598,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 63.34922930000033 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/16384",
+            "value": 87.08566925000127,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 87.08369099999835 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/262144",
+            "value": 155.15980250000894,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 155.15092124999796 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/1048576",
+            "value": 193.07744966666482,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 193.0705846666664 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column/4194304",
+            "value": 344.1219955000179,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 344.10348099999766 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/1000",
+            "value": 29.77762434782404,
+            "unit": "ms/iter",
+            "extra": "iterations: 23\ncpu: 29.777397652173807 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/16384",
+            "value": 32.30442436363422,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 32.30309831818155 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/262144",
+            "value": 62.33728827272568,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 62.33606381818194 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/1048576",
+            "value": 104.69734766667216,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 104.69222516666576 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Grouper_Random/4194304",
+            "value": 184.02737150000803,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 184.0247049999988 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/1000",
+            "value": 106.45074100000329,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 106.44792350000169 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/16384",
+            "value": 116.6049791666713,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 116.6016076666665 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/262144",
+            "value": 222.71413966666387,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 222.70590300000018 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/1048576",
+            "value": 267.3740719999955,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 267.36787599999445 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTable_Int64Int32Bool_Column_Random/4194304",
+            "value": 344.98724700000594,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 344.9736919999964 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:1/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.8391209263158041,
+            "unit": "ms/iter",
+            "extra": "iterations: 380\ncpu: 1.8390631368420878 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:1/input_groups:8/batch:65536/shuffled/string",
+            "value": 0.6840265525292123,
+            "unit": "ms/iter",
+            "extra": "iterations: 1028\ncpu: 0.6839970321011768 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:1/input_groups:64/batch:65536/shuffled/string",
+            "value": 2.1154070303951413,
+            "unit": "ms/iter",
+            "extra": "iterations: 329\ncpu: 2.115366358662612 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:1/input_groups:64/batch:65536/shuffled/string",
+            "value": 0.8892121307106723,
+            "unit": "ms/iter",
+            "extra": "iterations: 788\ncpu: 0.8891733857867872 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.7663465843830517,
+            "unit": "ms/iter",
+            "extra": "iterations: 397\ncpu: 1.7660572871536375 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:65536/shuffled/string",
+            "value": 0.882475166246845,
+            "unit": "ms/iter",
+            "extra": "iterations: 794\ncpu: 0.8822996347607084 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:32768/batch:65536/shuffled/string",
+            "value": 3.881785155555109,
+            "unit": "ms/iter",
+            "extra": "iterations: 180\ncpu: 3.881697222222158 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:32768/batch:65536/shuffled/string",
+            "value": 2.250977459807122,
+            "unit": "ms/iter",
+            "extra": "iterations: 311\ncpu: 2.2508333536977427 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.7784973486005484,
+            "unit": "ms/iter",
+            "extra": "iterations: 393\ncpu: 1.77843670229007 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.2640174683544696,
+            "unit": "ms/iter",
+            "extra": "iterations: 553\ncpu: 1.2639667142856978 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:32768/batch:65536/shuffled/string",
+            "value": 3.915036870786776,
+            "unit": "ms/iter",
+            "extra": "iterations: 178\ncpu: 3.9148948258427 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:32768/batch:65536/shuffled/string",
+            "value": 2.6942441615386334,
+            "unit": "ms/iter",
+            "extra": "iterations: 260\ncpu: 2.694137488461588 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:8/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.7916633273656786,
+            "unit": "ms/iter",
+            "extra": "iterations: 391\ncpu: 1.7916180204603478 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:8/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.7976484884318493,
+            "unit": "ms/iter",
+            "extra": "iterations: 389\ncpu: 1.797597691516644 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:8/input_groups:32768/batch:65536/shuffled/string",
+            "value": 3.902449480447154,
+            "unit": "ms/iter",
+            "extra": "iterations: 179\ncpu: 3.902226122905014 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:8/input_groups:32768/batch:65536/shuffled/string",
+            "value": 3.8987683651688956,
+            "unit": "ms/iter",
+            "extra": "iterations: 178\ncpu: 3.8986545674157727 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:24/input_groups:8/batch:65536/shuffled/string",
+            "value": 2.0895906358208465,
+            "unit": "ms/iter",
+            "extra": "iterations: 335\ncpu: 2.089474516417883 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:24/input_groups:8/batch:65536/shuffled/string",
+            "value": 2.0924499194028505,
+            "unit": "ms/iter",
+            "extra": "iterations: 335\ncpu: 2.092421167164126 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:24/input_groups:32768/batch:65536/shuffled/string",
+            "value": 4.969948999999674,
+            "unit": "ms/iter",
+            "extra": "iterations: 142\ncpu: 4.969761422535277 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:24/input_groups:32768/batch:65536/shuffled/string",
+            "value": 4.9852471843973465,
+            "unit": "ms/iter",
+            "extra": "iterations: 141\ncpu: 4.984942645389951 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:1/input_groups:8/batch:65536/clustered/string",
+            "value": 2.1361644268292768,
+            "unit": "ms/iter",
+            "extra": "iterations: 328\ncpu: 2.136137963414706 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:1/input_groups:8/batch:65536/clustered/string",
+            "value": 0.7016886078234981,
+            "unit": "ms/iter",
+            "extra": "iterations: 997\ncpu: 0.7016489769307908 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:65536/clustered/string",
+            "value": 1.7881817723784708,
+            "unit": "ms/iter",
+            "extra": "iterations: 391\ncpu: 1.7881104731458135 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:65536/clustered/string",
+            "value": 0.8990748408215637,
+            "unit": "ms/iter",
+            "extra": "iterations: 779\ncpu: 0.8990470282413209 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:8/batch:65536/clustered/string",
+            "value": 2.0556096832845006,
+            "unit": "ms/iter",
+            "extra": "iterations: 341\ncpu: 2.0555587565981748 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:8/batch:65536/clustered/string",
+            "value": 1.2847102875458245,
+            "unit": "ms/iter",
+            "extra": "iterations: 546\ncpu: 1.2846658736263665 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:32768/batch:65536/clustered/string",
+            "value": 5.188787425373081,
+            "unit": "ms/iter",
+            "extra": "iterations: 134\ncpu: 5.188564410447815 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:32768/batch:65536/clustered/string",
+            "value": 4.001983857143126,
+            "unit": "ms/iter",
+            "extra": "iterations: 175\ncpu: 4.001849851428655 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:1/shuffled/string",
+            "value": 0.03253101999814551,
+            "unit": "ms/iter",
+            "extra": "iterations: 21552\ncpu: 0.03253028716592415 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:1/shuffled/string",
+            "value": 0.0408708265906123,
+            "unit": "ms/iter",
+            "extra": "iterations: 17006\ncpu: 0.04086882717864301 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:16/shuffled/string",
+            "value": 0.04898802780501405,
+            "unit": "ms/iter",
+            "extra": "iterations: 14278\ncpu: 0.048986739319232364 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:16/shuffled/string",
+            "value": 0.04495337269987826,
+            "unit": "ms/iter",
+            "extra": "iterations: 15597\ncpu: 0.04495210059626971 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:255/shuffled/string",
+            "value": 0.17254511009854706,
+            "unit": "ms/iter",
+            "extra": "iterations: 4060\ncpu: 0.17254306699507413 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:255/shuffled/string",
+            "value": 0.11842508943091103,
+            "unit": "ms/iter",
+            "extra": "iterations: 5904\ncpu: 0.11842137720189483 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:256/shuffled/string",
+            "value": 0.16551455411153357,
+            "unit": "ms/iter",
+            "extra": "iterations: 4232\ncpu: 0.16550848700378146 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:256/shuffled/string",
+            "value": 0.11068923425134629,
+            "unit": "ms/iter",
+            "extra": "iterations: 6318\ncpu: 0.11068604700854683 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:257/shuffled/string",
+            "value": 0.150410462018501,
+            "unit": "ms/iter",
+            "extra": "iterations: 4647\ncpu: 0.15040445642349504 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:257/shuffled/string",
+            "value": 0.10610010007569777,
+            "unit": "ms/iter",
+            "extra": "iterations: 6605\ncpu: 0.10609729008326765 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/string",
+            "value": 2.4746024275619054,
+            "unit": "ms/iter",
+            "extra": "iterations: 283\ncpu: 2.4745279646642815 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/string",
+            "value": 1.825760341145788,
+            "unit": "ms/iter",
+            "extra": "iterations: 384\ncpu: 1.8256937161458264 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/binary",
+            "value": 2.5774033823529576,
+            "unit": "ms/iter",
+            "extra": "iterations: 272\ncpu: 2.577284838235272 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/binary",
+            "value": 1.8285523733681346,
+            "unit": "ms/iter",
+            "extra": "iterations: 383\ncpu: 1.8284725326370719 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3_to24/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.7704279368687288,
+            "unit": "ms/iter",
+            "extra": "iterations: 396\ncpu: 1.7703825505050603 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3_to24/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.3497158092483963,
+            "unit": "ms/iter",
+            "extra": "iterations: 519\ncpu: 1.349689140655116 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:65536/shuffled/string/shrinking",
+            "value": 0.44626871464969015,
+            "unit": "ms/iter",
+            "extra": "iterations: 1570\ncpu: 0.446254582802548 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:65536/shuffled/string/shrinking",
+            "value": 0.22560796978464645,
+            "unit": "ms/iter",
+            "extra": "iterations: 3111\ncpu: 0.22559728029572532 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:1/len:3/input_groups:8/batch:65536/shuffled/string/mixed_1_256_65536_16_257_256",
+            "value": 0.45286390174532093,
+            "unit": "ms/iter",
+            "extra": "iterations: 1547\ncpu: 0.4528358862314108 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:1/len:3/input_groups:8/batch:65536/shuffled/string/mixed_1_256_65536_16_257_256",
+            "value": 0.2305005087372317,
+            "unit": "ms/iter",
+            "extra": "iterations: 3033\ncpu: 0.2304906379821999 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:1/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.7235988201060803,
+            "unit": "ms/iter",
+            "extra": "iterations: 189\ncpu: 3.7235399100528452 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:1/input_groups:8/batch:65536/shuffled/string",
+            "value": 0.354275738227846,
+            "unit": "ms/iter",
+            "extra": "iterations: 1975\ncpu: 0.3542545048101233 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:1/input_groups:4096/batch:65536/shuffled/string",
+            "value": 4.632187033333442,
+            "unit": "ms/iter",
+            "extra": "iterations: 150\ncpu: 4.632020966666535 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:1/input_groups:4096/batch:65536/shuffled/string",
+            "value": 1.911689813698714,
+            "unit": "ms/iter",
+            "extra": "iterations: 365\ncpu: 1.9116184301369747 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.593382268040982,
+            "unit": "ms/iter",
+            "extra": "iterations: 194\ncpu: 3.593208994845364 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:65536/shuffled/string",
+            "value": 1.6050167201835264,
+            "unit": "ms/iter",
+            "extra": "iterations: 436\ncpu: 1.6049609747705924 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.5874451698106276,
+            "unit": "ms/iter",
+            "extra": "iterations: 106\ncpu: 6.5871287641509175 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:32768/batch:65536/shuffled/string",
+            "value": 3.513966587939562,
+            "unit": "ms/iter",
+            "extra": "iterations: 199\ncpu: 3.5138624723617164 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.58944541025593,
+            "unit": "ms/iter",
+            "extra": "iterations: 195\ncpu: 3.5893395641025085 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:8/batch:65536/shuffled/string",
+            "value": 2.37777358503432,
+            "unit": "ms/iter",
+            "extra": "iterations: 294\ncpu: 2.377720282312942 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.465663620370303,
+            "unit": "ms/iter",
+            "extra": "iterations: 108\ncpu: 6.465258944444414 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:32768/batch:65536/shuffled/string",
+            "value": 4.365919100000326,
+            "unit": "ms/iter",
+            "extra": "iterations: 160\ncpu: 4.365703718750069 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:8/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.5741539540817846,
+            "unit": "ms/iter",
+            "extra": "iterations: 196\ncpu: 3.5740108724489663 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:8/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.5806808051277654,
+            "unit": "ms/iter",
+            "extra": "iterations: 195\ncpu: 3.5804578923076837 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:8/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.5637762314810075,
+            "unit": "ms/iter",
+            "extra": "iterations: 108\ncpu: 6.563606111111266 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:8/input_groups:32768/batch:65536/shuffled/string",
+            "value": 6.772086557692074,
+            "unit": "ms/iter",
+            "extra": "iterations: 104\ncpu: 6.771490336538532 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:24/input_groups:8/batch:65536/shuffled/string",
+            "value": 4.062004197674358,
+            "unit": "ms/iter",
+            "extra": "iterations: 172\ncpu: 4.061855622093083 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:24/input_groups:8/batch:65536/shuffled/string",
+            "value": 4.06247686127155,
+            "unit": "ms/iter",
+            "extra": "iterations: 173\ncpu: 4.062328543352545 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:24/input_groups:32768/batch:65536/shuffled/string",
+            "value": 9.026235179487976,
+            "unit": "ms/iter",
+            "extra": "iterations: 78\ncpu: 9.025787371794827 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:24/input_groups:32768/batch:65536/shuffled/string",
+            "value": 9.065014272726495,
+            "unit": "ms/iter",
+            "extra": "iterations: 77\ncpu: 9.064608623376657 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:1/input_groups:8/batch:65536/clustered/string",
+            "value": 3.732156335106683,
+            "unit": "ms/iter",
+            "extra": "iterations: 188\ncpu: 3.7320111489361927 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:1/input_groups:8/batch:65536/clustered/string",
+            "value": 0.35386323007060816,
+            "unit": "ms/iter",
+            "extra": "iterations: 1982\ncpu: 0.35385697780020187 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:65536/clustered/string",
+            "value": 3.9767997028574036,
+            "unit": "ms/iter",
+            "extra": "iterations: 175\ncpu: 3.976617359999994 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:65536/clustered/string",
+            "value": 1.6306496028039632,
+            "unit": "ms/iter",
+            "extra": "iterations: 428\ncpu: 1.6306005350467039 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:8/batch:65536/clustered/string",
+            "value": 3.6210209020614177,
+            "unit": "ms/iter",
+            "extra": "iterations: 194\ncpu: 3.620877324742293 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:8/batch:65536/clustered/string",
+            "value": 2.636480332075563,
+            "unit": "ms/iter",
+            "extra": "iterations: 265\ncpu: 2.6363851999999155 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:32768/batch:65536/clustered/string",
+            "value": 7.400310627659525,
+            "unit": "ms/iter",
+            "extra": "iterations: 94\ncpu: 7.400111946808502 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:32768/batch:65536/clustered/string",
+            "value": 5.871731991597133,
+            "unit": "ms/iter",
+            "extra": "iterations: 119\ncpu: 5.871518907563056 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:1/shuffled/string",
+            "value": 0.03850915946462779,
+            "unit": "ms/iter",
+            "extra": "iterations: 18305\ncpu: 0.03850781617044478 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:1/shuffled/string",
+            "value": 0.04933318308755692,
+            "unit": "ms/iter",
+            "extra": "iterations: 14037\ncpu: 0.049331497399730605 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:16/shuffled/string",
+            "value": 0.06963427116955744,
+            "unit": "ms/iter",
+            "extra": "iterations: 10038\ncpu: 0.06963313638174959 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:16/shuffled/string",
+            "value": 0.05638314904078186,
+            "unit": "ms/iter",
+            "extra": "iterations: 12406\ncpu: 0.05638200088666754 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:255/shuffled/string",
+            "value": 0.2921766734693773,
+            "unit": "ms/iter",
+            "extra": "iterations: 2401\ncpu: 0.2921685739275317 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:255/shuffled/string",
+            "value": 0.1706128998541693,
+            "unit": "ms/iter",
+            "extra": "iterations: 4114\ncpu: 0.1706107369956226 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:256/shuffled/string",
+            "value": 0.28695420640133584,
+            "unit": "ms/iter",
+            "extra": "iterations: 2437\ncpu: 0.28694265572424976 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:256/shuffled/string",
+            "value": 0.16249849849503098,
+            "unit": "ms/iter",
+            "extra": "iterations: 4319\ncpu: 0.16249223107200372 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:257/shuffled/string",
+            "value": 0.27166362538701055,
+            "unit": "ms/iter",
+            "extra": "iterations: 2584\ncpu: 0.27164939938079646 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:257/shuffled/string",
+            "value": 0.16695948179873354,
+            "unit": "ms/iter",
+            "extra": "iterations: 4203\ncpu: 0.1669569676421575 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/string",
+            "value": 5.148345514706254,
+            "unit": "ms/iter",
+            "extra": "iterations: 136\ncpu: 5.147988742647037 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/string",
+            "value": 3.3393563333333987,
+            "unit": "ms/iter",
+            "extra": "iterations: 210\ncpu: 3.339219271428614 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/binary",
+            "value": 5.151674095588653,
+            "unit": "ms/iter",
+            "extra": "iterations: 136\ncpu: 5.151501404411739 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:7/input_groups:64/batch:65536/shuffled/null_empty/sliced/binary",
+            "value": 3.3715563461538087,
+            "unit": "ms/iter",
+            "extra": "iterations: 208\ncpu: 3.371503033653958 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3_to24/input_groups:8/batch:65536/shuffled/string",
+            "value": 3.610090556701403,
+            "unit": "ms/iter",
+            "extra": "iterations: 194\ncpu: 3.609919577319694 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3_to24/input_groups:8/batch:65536/shuffled/string",
+            "value": 2.844633215446964,
+            "unit": "ms/iter",
+            "extra": "iterations: 246\ncpu: 2.844545000000006 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:65536/shuffled/string/shrinking",
+            "value": 0.8942311187740187,
+            "unit": "ms/iter",
+            "extra": "iterations: 783\ncpu: 0.8941818467432653 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:65536/shuffled/string/shrinking",
+            "value": 0.4129683028874446,
+            "unit": "ms/iter",
+            "extra": "iterations: 1697\ncpu: 0.41296279964643007 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTableGrouper/keys:2/len:3/input_groups:8/batch:65536/shuffled/string/mixed_1_256_65536_16_257_256",
+            "value": 0.9082985207253905,
+            "unit": "ms/iter",
+            "extra": "iterations: 772\ncpu: 0.9082509935233294 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_KeyTablePacked/keys:2/len:3/input_groups:8/batch:65536/shuffled/string/mixed_1_256_65536_16_257_256",
+            "value": 0.4221881049457188,
+            "unit": "ms/iter",
+            "extra": "iterations: 1658\ncpu: 0.4221735512665788 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/1000",
+            "value": 25.767721222223372,
+            "unit": "ms/iter",
+            "extra": "iterations: 27\ncpu: 25.76623859259173 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/16384",
+            "value": 54.700847333331616,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 54.70035049999922 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/32768",
+            "value": 82.03160575000368,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 82.02609912499881 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/65536",
+            "value": 134.44439979998606,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 134.4384103999971 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/262144",
+            "value": 304.2097070000409,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 304.1925060000068 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/1048576",
+            "value": 437.86410500001693,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 437.8525339999868 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Grouper/4194304",
+            "value": 525.2260370000386,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 525.1816470000108 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/1000",
+            "value": 26.71819653846359,
+            "unit": "ms/iter",
+            "extra": "iterations: 26\ncpu: 26.717046461538548 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/16384",
+            "value": 55.97488590909837,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 55.96753581818348 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/32768",
+            "value": 81.05252012499875,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 81.03732800000074 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/65536",
+            "value": 127.90801539999848,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 127.90471499999967 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/262144",
+            "value": 277.6306819999945,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 277.609130666671 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/1048576",
+            "value": 419.07174849995954,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 419.04976250000914 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Fixed/4194304",
+            "value": 456.0699134999595,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 456.0557525000064 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/1000",
+            "value": 28.07839692000016,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 28.07706564 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/16384",
+            "value": 56.78024516667316,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 56.778276499999926 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/32768",
+            "value": 93.3267788571389,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 93.32138628571686 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/65536",
+            "value": 148.61076140000478,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 148.60511439999868 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/262144",
+            "value": 296.2897990000215,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 296.26789600000336 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/1048576",
+            "value": 447.0948505000365,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 447.05307149999385 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Batch/4194304",
+            "value": 528.4449850000783,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 528.3712389999948 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/1000",
+            "value": 27.99927099999877,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 27.996907320000446 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/16384",
+            "value": 55.812794000003535,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 55.80682854545671 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/32768",
+            "value": 97.3684418571403,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 97.35999085714298 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/65536",
+            "value": 151.71818419999,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 151.703694400004 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/262144",
+            "value": 296.7339260000017,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 296.71642600000325 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/1048576",
+            "value": 439.17033849999143,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 439.1209595000021 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Single/4194304",
+            "value": 497.04842199997756,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 497.01269000000536 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/1000",
+            "value": 55.91337833333417,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 55.9108062499997 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/16384",
+            "value": 79.15183977777613,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 79.14557066666816 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/32768",
+            "value": 115.452906166657,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 115.4400271666655 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/65536",
+            "value": 170.31658625001,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 170.29954224999955 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/262144",
+            "value": 253.73751266666508,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 253.71234233332984 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/1048576",
+            "value": 349.8149469999703,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 349.78684300000396 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Partitioned/4194304",
+            "value": 397.351953999987,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 397.32852500000604 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/1000",
+            "value": 27.96214867999879,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 27.955020759999343 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/16384",
+            "value": 56.314019333332986,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 56.31027383333276 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/32768",
+            "value": 123.10600999999224,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 123.09478399999989 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/65536",
+            "value": 186.55196174998423,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 186.5311817499986 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/262144",
+            "value": 284.4498094999608,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 284.41443300002334 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/1048576",
+            "value": 379.54664399995863,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 379.499031999984 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid16K/4194304",
+            "value": 427.69960500004345,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 427.644875999988 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/1000",
+            "value": 27.955543399998533,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 27.952998240000397 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/16384",
+            "value": 56.047885499992844,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 56.04645550000006 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/32768",
+            "value": 91.69880599998643,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 91.69398714285697 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/65536",
+            "value": 185.86466624998366,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 185.84787475001008 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/262144",
+            "value": 278.38149466667045,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 278.36192333332593 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/1048576",
+            "value": 374.43074100002605,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 374.3978335000122 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid/4194304",
+            "value": 431.1339999999859,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 431.1025089999987 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/1000",
+            "value": 27.95979483999872,
+            "unit": "ms/iter",
+            "extra": "iterations: 25\ncpu: 27.956841919999533 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/16384",
+            "value": 55.44138266666702,
+            "unit": "ms/iter",
+            "extra": "iterations: 12\ncpu: 55.43639333333298 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/32768",
+            "value": 90.95974785714134,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 90.95114871428223 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/65536",
+            "value": 144.8052996000115,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 144.7902812000052 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/262144",
+            "value": 308.8367269999708,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 308.81038349997425 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/1048576",
+            "value": 424.8066374999553,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 424.77428899999836 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64/Hybrid64K/4194304",
+            "value": 478.28208449999465,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 478.2351654999957 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/1000",
+            "value": 29.575911956518883,
+            "unit": "ms/iter",
+            "extra": "iterations: 23\ncpu: 29.56745521739233 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/16384",
+            "value": 62.473029000000224,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 62.46975359999851 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/32768",
+            "value": 92.25983271429479,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 92.2518020000049 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/65536",
+            "value": 153.35873725001647,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 153.3395872500023 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/262144",
+            "value": 329.1805239999803,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 329.14883200001555 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/1048576",
+            "value": 486.13519050002196,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 486.08992650000005 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Grouper/4194304",
+            "value": 583.2914810000602,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 583.279498999957 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/1000",
+            "value": 30.615800863637848,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 30.614670272727423 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/16384",
+            "value": 61.38768060000075,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 61.38576459999854 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/32768",
+            "value": 89.38472014287007,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 89.37380642856851 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/65536",
+            "value": 151.81329250000886,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 151.7986445000048 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/262144",
+            "value": 322.0628264999732,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 322.0260230000065 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/1048576",
+            "value": 465.41903050001565,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 465.3792489999944 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Fixed/4194304",
+            "value": 517.6347339998983,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 517.5467029999936 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/1000",
+            "value": 31.61270722727171,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 31.610288727273943 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/16384",
+            "value": 60.382254099999955,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 60.37559110000075 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/32768",
+            "value": 109.91823283332754,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 109.90784083332983 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/65536",
+            "value": 168.56922499999882,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 168.55402150000032 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/262144",
+            "value": 345.09315949998154,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 345.05514200000675 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/1048576",
+            "value": 534.512368000037,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 534.1419309999651 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Batch/4194304",
+            "value": 586.0587529999748,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 585.9322609999822 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/1000",
+            "value": 31.740335318183746,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 31.73776886363426 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/16384",
+            "value": 60.88393936364479,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 60.87686390909332 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/32768",
+            "value": 110.13641816667057,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 110.12583000000593 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/65536",
+            "value": 161.36084799998685,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 161.33928474999948 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/262144",
+            "value": 337.2767359999784,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 337.2453295000071 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/1048576",
+            "value": 521.7956280000635,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 521.7683829999942 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Single/4194304",
+            "value": 579.5065029999478,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 579.4311230000062 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/1000",
+            "value": 64.49659030000703,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 64.4904788999952 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/16384",
+            "value": 100.12594528572143,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 100.11593442857247 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/32768",
+            "value": 140.5563986000061,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 140.54167320000488 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/65536",
+            "value": 189.04905175000408,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 189.0307457500029 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/262144",
+            "value": 280.2263094999944,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 280.19455550000316 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/1048576",
+            "value": 386.07363749997603,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 386.03736400000344 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Partitioned/4194304",
+            "value": 449.62774000003947,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 449.593531000005 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/1000",
+            "value": 32.63687047619138,
+            "unit": "ms/iter",
+            "extra": "iterations: 21\ncpu: 32.631217809523605 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/16384",
+            "value": 61.51813779999884,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 61.516749599996956 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/32768",
+            "value": 150.59527880000587,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 150.58575540000447 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/65536",
+            "value": 217.68061833332317,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 217.67619166666918 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/262144",
+            "value": 318.1468209999707,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 318.1219439999836 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/1048576",
+            "value": 431.1811415000193,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 431.1438685000155 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid16K/4194304",
+            "value": 489.94759250001607,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 489.91428450000285 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/1000",
+            "value": 31.56089268181652,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 31.558606318180242 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/16384",
+            "value": 60.31475050000381,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 60.31273389999683 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/32768",
+            "value": 111.41913083332611,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 111.40625566666056 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/65536",
+            "value": 212.39033399998183,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 212.36651566666373 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/262144",
+            "value": 316.97227699999075,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 316.9330489999993 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/1048576",
+            "value": 432.7502775000198,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 432.7158520000012 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid/4194304",
+            "value": 494.3446909999807,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 494.299459500013 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/1000",
+            "value": 31.647694590906834,
+            "unit": "ms/iter",
+            "extra": "iterations: 22\ncpu: 31.6442580454541 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/16384",
+            "value": 61.402912999994896,
+            "unit": "ms/iter",
+            "extra": "iterations: 10\ncpu: 61.3962024999978 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/32768",
+            "value": 108.39101316666226,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 108.38115533332864 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/65536",
+            "value": 170.94745574999592,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 170.93126825000127 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/262144",
+            "value": 348.1309984999825,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 348.0832049999947 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/1048576",
+            "value": 477.8328209999927,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 477.7909544999943 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32/Hybrid64K/4194304",
+            "value": 532.6035660000343,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 532.5333769999929 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/1000",
+            "value": 48.55940084615458,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 48.555514153843674 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/16384",
+            "value": 88.35520342855878,
+            "unit": "ms/iter",
+            "extra": "iterations: 7\ncpu: 88.34611500000327 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/32768",
+            "value": 128.2299299999977,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 128.21683839999878 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/65536",
+            "value": 204.97455433333775,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 204.95353333334756 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/262144",
+            "value": 418.00376949998963,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 417.96646550000105 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/1048576",
+            "value": 609.1794499999423,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 609.1135010000244 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Grouper/4194304",
+            "value": 733.1150349999689,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 733.0423580000343 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/1000",
+            "value": 130.66702299997814,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 130.65441960000044 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/16384",
+            "value": 171.283048499987,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 171.2652237500123 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/32768",
+            "value": 213.41947900001892,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 213.41567100000702 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/65536",
+            "value": 301.2442030000102,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 301.23539400000254 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/262144",
+            "value": 564.2364720000614,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 564.226390999977 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/1048576",
+            "value": 735.7507460000079,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 735.7179580000093 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Fixed/4194304",
+            "value": 827.9319450000457,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 827.9012280000302 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/1000",
+            "value": 126.95570420000877,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 126.94857820000607 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/16384",
+            "value": 172.2037757499777,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 172.18998949999786 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/32768",
+            "value": 239.6352119999771,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 239.62422433332145 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/65536",
+            "value": 348.7817145000349,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 348.74840450001443 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/262144",
+            "value": 616.2365249999766,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 616.1842829999955 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/1048576",
+            "value": 877.6304530000516,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 877.551216000029 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Batch/4194304",
+            "value": 1065.41801700007,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1065.1677820000032 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/1000",
+            "value": 127.30574450000631,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 127.29686666666377 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/16384",
+            "value": 173.7306302500201,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 173.71396350000623 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/32768",
+            "value": 245.9188223333134,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 245.8963896666546 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/65536",
+            "value": 349.4314839999788,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 349.4022339999958 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/262144",
+            "value": 616.2225289999697,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 616.1588200000097 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/1048576",
+            "value": 898.1275959999948,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 898.0423290000203 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Single/4194304",
+            "value": 1068.1693380000752,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1068.0751470000018 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/1000",
+            "value": 186.614282249991,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 186.60078725000062 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/16384",
+            "value": 226.6615546666723,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 226.63457166665543 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/32768",
+            "value": 292.23949749996336,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 292.22963000000846 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/65536",
+            "value": 383.07363450002185,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 383.0454369999927 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/262144",
+            "value": 521.5337629999794,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 521.5164869999853 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/1048576",
+            "value": 681.1794900000905,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 681.0979890000226 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Partitioned/4194304",
+            "value": 746.3382349999392,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 746.2640730000203 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/1000",
+            "value": 126.70290283333922,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 126.69392316666972 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/16384",
+            "value": 171.39242849998482,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 171.37805299999798 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/32768",
+            "value": 309.44661449996147,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 309.4035754999993 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/65536",
+            "value": 414.13274999996474,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 414.11684599998466 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/262144",
+            "value": 595.3006830000049,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 595.2375589999974 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/1048576",
+            "value": 741.370495999945,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 741.3107329999775 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid16K/4194304",
+            "value": 811.2997640000685,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 811.2266929999805 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/1000",
+            "value": 127.31908600001134,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 127.30732920000492 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/16384",
+            "value": 170.58634874999257,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 170.56998749998797 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/32768",
+            "value": 244.45817066665163,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 244.4382406666629 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/65536",
+            "value": 412.91730249997727,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 412.8926829999955 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/262144",
+            "value": 589.9845999999798,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 589.9269509999954 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/1048576",
+            "value": 734.0527249999695,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 733.974140999976 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid/4194304",
+            "value": 810.5030289999604,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 810.4180710000151 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/1000",
+            "value": 127.32374859999709,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 127.31062000000293 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/16384",
+            "value": 171.58114974998284,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 171.5665817499996 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/32768",
+            "value": 243.3197200000071,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 243.29660099999728 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/65536",
+            "value": 361.45460950001507,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 361.42710100000386 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/262144",
+            "value": 672.2305470000265,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 672.1457820000296 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/1048576",
+            "value": 829.5806769999672,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 829.4922939999765 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/Hybrid64K/4194304",
+            "value": 915.5085370000506,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 915.4365240000288 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/1000",
+            "value": 127.94356760000483,
+            "unit": "ms/iter",
+            "extra": "iterations: 5\ncpu: 127.9346787999998 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/16384",
+            "value": 171.88708449998558,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 171.8667160000109 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/32768",
+            "value": 242.93816500001716,
+            "unit": "ms/iter",
+            "extra": "iterations: 3\ncpu: 242.91606999999735 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/65536",
+            "value": 352.4768450000124,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 352.4555815000099 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/262144",
+            "value": 608.8919259999557,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 608.8382280000246 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/1048576",
+            "value": 783.540634000019,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 783.4606239999857 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32Bool/DensePrefetch/4194304",
+            "value": 875.6775560000278,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 875.5835869999942 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Single/262144",
+            "value": 402.7274295000325,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 402.68192050001517 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Partitioned/262144",
+            "value": 355.480772500016,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 355.4625375000171 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Hybrid16K/262144",
+            "value": 395.32545000002983,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 395.2778505000083 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Hybrid/262144",
+            "value": 394.97222150004063,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 394.9253419999934 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSelected/Hybrid64K/262144",
+            "value": 439.75708349995557,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 439.7152285000061 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Single/4194304",
+            "value": 48.53429471428886,
+            "unit": "ms/iter",
+            "extra": "iterations: 14\ncpu: 48.52951692857183 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Partitioned/4194304",
+            "value": 62.21677081818846,
+            "unit": "ms/iter",
+            "extra": "iterations: 11\ncpu: 62.18293727272339 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Hybrid16K/4194304",
+            "value": 47.67362626666909,
+            "unit": "ms/iter",
+            "extra": "iterations: 15\ncpu: 47.66887733333457 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Hybrid/4194304",
+            "value": 47.119441733328436,
+            "unit": "ms/iter",
+            "extra": "iterations: 15\ncpu: 47.115494800001066 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolSparse/Hybrid64K/4194304",
+            "value": 46.77102859999801,
+            "unit": "ms/iter",
+            "extra": "iterations: 15\ncpu: 46.76607380000254 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Grouper/4194304",
+            "value": 393.97166100002323,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 393.922984999989 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Fixed/4194304",
+            "value": 477.47984349996386,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 477.43101599999704 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Batch/4194304",
+            "value": 546.3281219999772,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 546.285523999984 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Single/4194304",
+            "value": 541.8680220000169,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 541.7877419999968 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Partitioned/4194304",
+            "value": 462.48591399995576,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 462.4401179999893 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Hybrid16K/4194304",
+            "value": 469.9477510000065,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 469.92004800000586 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Hybrid/4194304",
+            "value": 466.5739819999999,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 466.5145830000199 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/Hybrid64K/4194304",
+            "value": 519.6641310000132,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 519.6393530000023 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolAlternating/DensePrefetch/4194304",
+            "value": 473.6227144999816,
+            "unit": "ms/iter",
+            "extra": "iterations: 2\ncpu: 473.56918549999705 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Grouper/4194304",
+            "value": 2257.756222000012,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2257.535292 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Fixed/4194304",
+            "value": 1855.5118829999628,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1855.313974000012 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Batch/4194304",
+            "value": 1884.7928059999504,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1884.6098760000132 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Single/4194304",
+            "value": 2030.95809499996,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2024.136365000004 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Partitioned/4194304",
+            "value": 1566.5924859999905,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1566.5306760000135 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Hybrid16K/4194304",
+            "value": 1579.5088980000855,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1579.4254740000042 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Hybrid/4194304",
+            "value": 1612.468497000009,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1612.3507919999724 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64LongParts/Hybrid64K/4194304",
+            "value": 1636.4577440000403,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 1636.0605530000498 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Grouper/4194304",
+            "value": 2934.5495600000504,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 2934.1045979999762 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Fixed/4194304",
+            "value": 3913.450065999996,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 3913.1170829999746 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Batch/4194304",
+            "value": 4880.037420999997,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 4879.772124999989 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Single/4194304",
+            "value": 4836.076082999966,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 4835.673848999988 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Partitioned/4194304",
+            "value": 3597.0434539999587,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 3596.8908319999855 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Hybrid16K/4194304",
+            "value": 3608.3110900000293,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 3607.9889330000015 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Hybrid/4194304",
+            "value": 3644.358579000027,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 3634.9522330000354 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/Hybrid64K/4194304",
+            "value": 3710.8914420000474,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 3710.5516679999937 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolLongParts/DensePrefetch/4194304",
+            "value": 3894.0553500000306,
+            "unit": "ms/iter",
+            "extra": "iterations: 1\ncpu: 3892.9651420000937 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Grouper/262144",
+            "value": 83.70571587499853,
+            "unit": "ms/iter",
+            "extra": "iterations: 8\ncpu: 83.70071287500025 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Fixed/262144",
+            "value": 52.24525838461712,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 52.24108599999839 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Batch/262144",
+            "value": 52.90835392307039,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 52.90392346153812 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Single/262144",
+            "value": 52.52081384615464,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 52.50388546154192 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Partitioned/262144",
+            "value": 76.9692640000004,
+            "unit": "ms/iter",
+            "extra": "iterations: 9\ncpu: 76.96185944444602 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Hybrid16K/262144",
+            "value": 52.942656153845746,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 52.93670130769302 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Hybrid/262144",
+            "value": 51.99458946154104,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 51.982385307689164 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Clustered/Hybrid64K/262144",
+            "value": 52.380970461539476,
+            "unit": "ms/iter",
+            "extra": "iterations: 13\ncpu: 52.377019153849545 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Grouper/262144",
+            "value": 128.47717549999516,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 128.4675156666708 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Fixed/262144",
+            "value": 125.87372699999833,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 125.86229650001239 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Batch/262144",
+            "value": 121.53872533334227,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 121.5272736666672 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Single/262144",
+            "value": 121.67435466667105,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 121.66368566666581 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Partitioned/262144",
+            "value": 163.54127899998616,
+            "unit": "ms/iter",
+            "extra": "iterations: 4\ncpu: 163.5215582499825 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Hybrid16K/262144",
+            "value": 121.03409800001448,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 121.02460716666504 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Hybrid/262144",
+            "value": 119.0499338333287,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 119.04349433334953 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/Hybrid64K/262144",
+            "value": 120.84924816667808,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 120.84728316665405 ms\nthreads: 1"
+          },
+          {
+            "name": "BM_GroupProgram/Int64Int32BoolClustered/DensePrefetch/262144",
+            "value": 118.4195948333316,
+            "unit": "ms/iter",
+            "extra": "iterations: 6\ncpu: 118.41237483332634 ms\nthreads: 1"
           }
         ]
       }
