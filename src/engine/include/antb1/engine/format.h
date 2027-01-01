@@ -34,18 +34,18 @@ Json ProfileJson(const QueryProfile& profile);
 std::string FormatPlan(const Json& document, ProfileFormat format = ProfileFormat::kText);
 
 // Renders a query profile (`antb1 explain --analyze`, docs/adr/0015-query-profiles.md). kText: the
-// "Output:" line, a "Total:" line (time, rows, peak memory, threads), then one line per physical
-// operator, root first, linked as EXPLAIN links a logical plan (`├─` / `└─`, with `│ ` under an
-// earlier input). Each line is the operator's name, its logical node's EXPLAIN text, and in
-// brackets its rows, time (and self time when its inputs ran on the same thread), runs (per part)
-// and metrics. A HashBuild is drawn under its HashJoin, before the probe when the join builds on
-// the left and after it when the join builds on the right. A shared producer is drawn in full
-// under the first consumer in that order; later consumers keep their own metrics and no subtree.
+// "Output:" line, a "Total:" line (wall time, CPU time, rows, peak memory, threads), then one
+// line per physical operator, root first, linked as EXPLAIN links a logical plan (`├─` / `└─`,
+// with `│ ` under an earlier input). Each line gives the name, the logical node's EXPLAIN text
+// and, in brackets, rows, wall time, CPU time, runs (per part) and metrics. A HashBuild appears
+// under its HashJoin, before the probe when the join builds on the left and after it when the
+// join builds on the right. Only the first consumer in that order displays a shared producer.
 // When sharing is dropped at runtime, the original plan replaces that shared plan wherever it sits,
 // with the attempt's `shared` and `shared_fallbacks` metrics on the replacement. kJson: the same
-// operators in the same order as one object, times in nanoseconds, memory in bytes. Timing uses
-// the actual execution inputs even when a pipeline prepares a HashBuild elsewhere. A dropped
-// attempt is the original plan object, in place of the shared plan.
+// operators in the same order as one object, times in nanoseconds, memory in bytes. Wall self
+// time excludes inputs timed on the same thread. CPU time adds the operator's own CPU across
+// threads to the CPU of its displayed inputs. Total CPU is the root's inclusive CPU. Missing
+// CPU measurements appear as null in JSON and n/a in text.
 std::string FormatProfile(const QueryProfile& profile, ProfileFormat format);
 
 // Renders a physical plan nobody ran (`antb1 explain --physical`, Session::ExplainPhysical): the

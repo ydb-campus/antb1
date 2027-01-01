@@ -15,7 +15,7 @@ namespace antb1::exec {
 // An operator as profiled (docs/adr/0015-query-profiles.md): the wall time of the wrapped
 // operator's Open, Next and Close (its inputs' included when they run on the same thread), its
 // runs (Open calls: one per part in a part pipeline) and the rows and batches it returns, added
-// to its ProfileNode.
+// to its ProfileNode. ANALYZE also charges the thread's CPU to the innermost active operator.
 class ProfiledOperator final : public Operator {
  public:
   ProfiledOperator(std::unique_ptr<Operator> input, ProfileNode* node)

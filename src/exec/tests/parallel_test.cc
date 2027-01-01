@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -355,14 +356,28 @@ TEST(PartSchedulerTest, OnlyOpenedUnprunedScansEnterTheTaskJournal) {
 
 TEST(PartSchedulerTest, ResultsComeInPartOrder) {
   const auto pool = Pool();
+  // Simulate a part consumer doing one unit of work on either side of a nested scan.
+  static thread_local int64_t ticks = 0;
   for (arrow::internal::Executor* executor :
        {static_cast<arrow::internal::Executor*>(nullptr),
         static_cast<arrow::internal::Executor*>(pool.get())}) {
+    ProfileNode consumer;
+    consumer.set_cpu_clock([] noexcept -> std::optional<int64_t> { return ticks; });
+    auto* scan = consumer.Child(0);
     PartScheduler<int64_t> scheduler(
         20,
-        [](int64_t part, const std::atomic<bool>&) -> arrow::Result<int64_t> { return part * 10; },
+        [scan](int64_t part, const std::atomic<bool>&) -> arrow::Result<int64_t> {
+          ++ticks;
+          {
+            const CpuScope reading(scan);
+            ticks += 5;
+          }
+          ++ticks;
+          return part * 10;
+        },
         executor, 3);
     for (int64_t part = 0; part < 20; ++part) {
+      const CpuScope cpu(&consumer);
       ASSERT_FALSE(scheduler.done());
       auto result = scheduler.Next();
       ASSERT_TRUE(result.ok()) << result.status().ToString();
@@ -370,6 +385,8 @@ TEST(PartSchedulerTest, ResultsComeInPartOrder) {
     }
     EXPECT_TRUE(scheduler.done());
     EXPECT_TRUE(scheduler.Next().status().IsInvalid());
+    EXPECT_EQ(consumer.self_cpu_time(), std::chrono::nanoseconds(40));
+    EXPECT_EQ(scan->self_cpu_time(), std::chrono::nanoseconds(100));
   }
 }
 
@@ -521,19 +538,30 @@ TEST(PartSchedulerTest, OutOfMemoryInParallelFallsBackToOnePartAtATime) {
   on_caller->clear();
   int retries = 0;
   MemoryBudget budget(std::nullopt);
-  PartScheduler<int64_t> hooked(10, task, pool.get(), 4, &budget);
   ProfileNode observed(true);
+  static thread_local int64_t attempts = 0;
+  observed.set_cpu_clock([] noexcept -> std::optional<int64_t> { return attempts; });
+  PartScheduler<int64_t> hooked(
+      10,
+      [&task](int64_t part, const std::atomic<bool>& stop, PartReads& reads) {
+        ++attempts;
+        return task(part, stop, reads);
+      },
+      pool.get(), 4, &budget);
   hooked.set_profile(&observed);
   hooked.set_before_retry([&] {
     EXPECT_TRUE(on_caller->empty()) << "before the part runs again";
     ++retries;
   });
   for (int64_t part = 0; part < 10; ++part) {
+    const CpuScope cpu(&observed);
     ASSERT_TRUE(hooked.Next(part < 4 ? 2 : 4).ok());
     if (part == 4) {
       EXPECT_EQ(hooked.window(), 3);  // widening the cap after retry still honors backoff
     }
   }
+  // The ten accepted parts, the failed worker attempt and one discarded lookahead part.
+  EXPECT_EQ(observed.self_cpu_time(), std::chrono::nanoseconds(12));
   EXPECT_EQ(retries, 1);
   EXPECT_EQ(budget.part_retries(), 1U);
   const auto& records = observed.choices()->decisions;

@@ -365,19 +365,61 @@ TEST(FormatProfileTest, RendersAnOwnedDocumentAfterTheProfileIsReleased) {
   QueryProfile profile{.output = "Output: x:BIGINT", .root = std::make_shared<exec::ProfileNode>()};
   profile.root->set_name("Scan");
   profile.root->set_detail("Scan table=t");
+  profile.root->AddSelfCpuTime(std::chrono::milliseconds(1250));
   profile.root->Max("peak", exec::MetricUnit::kBytes, 64);
   profile.root->Max("estimated_rows", exec::MetricUnit::kCount, 200);
   const auto document = ProfileJson(profile);
   profile = {};
   EXPECT_EQ(FormatPlan(document, ProfileFormat::kJson), document.Dump() + '\n');
   EXPECT_EQ(document.at("plan").at("metrics").at("estimated_rows").integer(), 200);
+  EXPECT_EQ(document.at("cpu_time_ns").integer(), 1'250'000'000);
+  EXPECT_EQ(document.at("plan").at("cpu_time_ns").integer(), 1'250'000'000);
+  EXPECT_EQ(document.at("plan").at("self_cpu_time_ns").integer(), 1'250'000'000);
   EXPECT_EQ(FormatPlan(document),
             "Output: x:BIGINT\n"
-            "Total: time=0.000ms rows=0 peak_memory=0 bytes threads=1\n"
-            "Scan table=t  [rows=0 batches=0 time=0.000ms peak=64 bytes]\n");
+            "Total: time=0.000ms cpu=1.250s rows=0 peak_memory=0 bytes threads=1\n"
+            "Scan table=t  [rows=0 batches=0 time=0.000ms cpu=1.250s peak=64 bytes]\n");
   EXPECT_TRUE(ProfileJson(profile).at("plan").is_null());
   EXPECT_EQ(FormatProfile(profile, ProfileFormat::kText),
-            "\nTotal: time=0.000ms rows=0 peak_memory=0 bytes threads=1\n");
+            "\nTotal: time=0.000ms cpu=0.000ms rows=0 peak_memory=0 bytes threads=1\n");
+}
+
+TEST(FormatProfileTest, MissingCpuInvalidatesOnlyDependentTotals) {
+  auto root = std::make_shared<exec::ProfileNode>();
+  root->set_name("UnionAll");
+  root->AddSelfCpuTime(std::chrono::milliseconds(2));
+  auto* filter = root->Child(0);
+  filter->set_name("Filter");
+  filter->InvalidateCpuTime();
+  auto* scan = filter->Child(0);
+  scan->set_name("Scan");
+  scan->AddSelfCpuTime(std::chrono::milliseconds(4));
+  root->Child(1)->set_name("Scan");
+  const auto document = ProfileJson(QueryProfile{.root = root});
+  const auto& plan = document.at("plan");
+  const auto& inputs = plan.at("inputs").array();
+  ASSERT_EQ(inputs.size(), 2U);
+  EXPECT_TRUE(document.at("cpu_time_ns").is_null());
+  EXPECT_TRUE(plan.at("cpu_time_ns").is_null());
+  EXPECT_EQ(plan.at("self_cpu_time_ns").integer(), 2'000'000);
+  EXPECT_TRUE(inputs.front().at("cpu_time_ns").is_null());
+  EXPECT_TRUE(inputs.front().at("self_cpu_time_ns").is_null());
+  EXPECT_EQ(inputs.back().at("cpu_time_ns").integer(), 0);
+  const auto text = FormatPlan(document);
+  EXPECT_TRUE(text.contains("Total: time=0.000ms cpu=n/a rows="));
+  EXPECT_TRUE(text.contains(" cpu=n/a self_cpu=2.000ms]"));
+  EXPECT_TRUE(text.contains(" cpu=n/a self_cpu=n/a]"));
+  EXPECT_TRUE(text.contains(" cpu=4.000ms]"));
+}
+
+TEST(FormatProfileTest, OverflowingSubtreeCpuIsUnavailable) {
+  auto root = std::make_shared<exec::ProfileNode>();
+  root->AddSelfCpuTime(std::chrono::nanoseconds(1));
+  root->Child(0)->AddSelfCpuTime(std::chrono::nanoseconds::max());
+  const auto document = ProfileJson(QueryProfile{.root = root});
+  EXPECT_TRUE(document.at("cpu_time_ns").is_null());
+  EXPECT_TRUE(document.at("plan").at("cpu_time_ns").is_null());
+  EXPECT_EQ(document.at("plan").at("self_cpu_time_ns").integer(), 1);
 }
 
 TEST(FormatProfileTest, UnitSuffixesOnCountsKeepTheirNamesAndDistinctKeys) {
@@ -441,15 +483,16 @@ TEST(FormatProfileTest, JoinMetricsShowInAFixedOrder) {
                              .threads = 4};
   EXPECT_EQ(FormatProfile(profile, ProfileFormat::kText),
             "Output: c:BIGINT\n"
-            "Total: time=0.000ms rows=1 peak_memory=0 bytes threads=4\n"
-            "PartAggregate Aggregate COUNT(*)  [rows=1 batches=1 time=0.000ms self=0.000ms parts=6 "
+            "Total: time=0.000ms cpu=0.000ms rows=1 peak_memory=0 bytes threads=4\n"
+            "PartAggregate Aggregate COUNT(*)  [rows=1 batches=1 time=0.000ms self=0.000ms "
+            "cpu=0.000ms self_cpu=0.000ms parts=6 "
             "skipped=0 part_time=1.000ms wait=1.000ms merge=1.000ms]\n"
             "└─HashJoin Join INNER build=right keys=[a = b]  [rows=0 batches=0 parts=0 "
-            "time=0.000ms (summed over parts) find=1.000ms gather=1.000ms residual=1.000ms "
-            "window_rows=8 alpha=1 zeta=1]\n"
+            "time=0.000ms (summed over parts) cpu=0.000ms self_cpu=0.000ms find=1.000ms "
+            "gather=1.000ms residual=1.000ms window_rows=8 alpha=1 zeta=1]\n"
             "  └─HashBuild Join INNER build=right keys=[a = b]  [rows=0 batches=0 time=0.000ms "
-            "parts=3 skipped=1 part_time=1.000ms wait=1.000ms lanes_tail=1.000ms finish=1.000ms "
-            "null_keys=2 unique=1 direct=0]\n");
+            "cpu=0.000ms parts=3 skipped=1 part_time=1.000ms wait=1.000ms lanes_tail=1.000ms "
+            "finish=1.000ms null_keys=2 unique=1 direct=0]\n");
   const std::string json = FormatProfile(profile, ProfileFormat::kJson);
   EXPECT_NE(json.find(R"("metrics":{"find_ns":1000000,"gather_ns":1000000,"residual_ns":1000000,)"
                       R"("window_rows":8,"alpha":1,"zeta":1})"),
@@ -629,6 +672,12 @@ TEST(FormatPhysicalPlanTest, DrawsStackedPipelineBuildsUnderTheirJoins) {
   root->AddTime(std::chrono::nanoseconds(100));
   outer_build.AddTime(std::chrono::nanoseconds(20));
   inner_build.AddTime(std::chrono::nanoseconds(30));
+  root->AddSelfCpuTime(std::chrono::nanoseconds(1));
+  outer.AddSelfCpuTime(std::chrono::nanoseconds(2));
+  outer_build.AddSelfCpuTime(std::chrono::nanoseconds(4));
+  inner.AddSelfCpuTime(std::chrono::nanoseconds(8));
+  inner_build.AddSelfCpuTime(std::chrono::nanoseconds(16));
+  probe.AddSelfCpuTime(std::chrono::nanoseconds(32));
   const auto dry = PhysicalPlanJson("Output: c:BIGINT", *root);
   const auto analyzed = ProfileJson(QueryProfile{.output = "Output: c:BIGINT", .root = root});
   for (const auto* document : {&dry, &analyzed}) {
@@ -649,6 +698,16 @@ TEST(FormatPhysicalPlanTest, DrawsStackedPipelineBuildsUnderTheirJoins) {
   // Both builds ran inside the aggregate, even though its only displayed child is per-part.
   EXPECT_TRUE(analyzed.at("plan").at("has_timed_inputs").boolean());
   EXPECT_EQ(analyzed.at("plan").at("self_time_ns").integer(), 50);
+  // Each join's inclusive CPU includes its displayed build and the per-part probe.
+  const auto& outer_json = analyzed.at("plan").at("inputs").array().front();
+  const auto& inner_json = outer_json.at("inputs").array().back();
+  EXPECT_EQ(analyzed.at("cpu_time_ns").integer(), 63);
+  EXPECT_EQ(analyzed.at("plan").at("cpu_time_ns").integer(), 63);
+  EXPECT_EQ(analyzed.at("plan").at("self_cpu_time_ns").integer(), 1);
+  EXPECT_EQ(outer_json.at("cpu_time_ns").integer(), 62);
+  EXPECT_EQ(outer_json.at("self_cpu_time_ns").integer(), 2);
+  EXPECT_EQ(inner_json.at("cpu_time_ns").integer(), 56);
+  EXPECT_EQ(inner_json.at("self_cpu_time_ns").integer(), 8);
   EXPECT_FALSE(dry.Dump().contains("time_ns"));
   EXPECT_EQ(FormatPhysicalPlan("Output: c:BIGINT", *root),
             "Output: c:BIGINT\n"
@@ -800,25 +859,29 @@ TEST(FormatProfileTest, PrintsTheProducerUnderTheFirstSharedScan) {
   input.set_detail("Scan table=t source=memory columns=[k]");
   input.set_per_part(true);
   input.AddRows(60);
+  input.AddSelfCpuTime(std::chrono::milliseconds(2));
+  producer.AddSelfCpuTime(std::chrono::milliseconds(3));
+  probe.AddSelfCpuTime(std::chrono::milliseconds(1));
   probe.set_shared_producer(&producer);
   left.set_shared_producer(&producer);
   const QueryProfile profile{.output = "Output: c:BIGINT", .root = root, .threads = 1};
   EXPECT_EQ(FormatProfile(profile, ProfileFormat::kText),
             "Output: c:BIGINT\n"
-            "Total: time=0.000ms rows=0 peak_memory=0 bytes threads=1\n"
-            "PartAggregate Aggregate COUNT(*)  [rows=0 batches=0 time=0.000ms self=0.000ms]\n"
+            "Total: time=0.000ms cpu=6.000ms rows=0 peak_memory=0 bytes threads=1\n"
+            "PartAggregate Aggregate COUNT(*)  [rows=0 batches=0 time=0.000ms self=0.000ms "
+            "cpu=6.000ms self_cpu=0.000ms]\n"
             "└─HashJoin Join INNER build=left keys=[u.k = t.k]  [rows=0 batches=0 parts=0 "
-            "time=0.000ms (summed over parts) self=0.000ms]\n"
+            "time=0.000ms (summed over parts) self=0.000ms cpu=6.000ms self_cpu=0.000ms]\n"
             "  ├─HashBuild Join INNER build=left keys=[u.k = t.k]  [rows=0 batches=0 "
-            "time=0.000ms self=0.000ms]\n"
+            "time=0.000ms self=0.000ms cpu=5.000ms self_cpu=0.000ms]\n"
             "  │ └─Scan table=shared source=shared#1 columns=[key0, agg0]  [rows=100 batches=1 "
-            "time=0.000ms]\n"
+            "time=0.000ms cpu=5.000ms self_cpu=0.000ms]\n"
             "  │   └─PartGroupAggregate GroupAggregate keys=[k] COUNT(*)  [rows=100 batches=1 "
-            "time=0.000ms]\n"
+            "time=0.000ms cpu=5.000ms self_cpu=3.000ms]\n"
             "  │     └─Scan table=t source=memory columns=[k]  [rows=60 batches=1 parts=0 "
-            "time=0.000ms (summed over parts)]\n"
+            "time=0.000ms (summed over parts) cpu=2.000ms]\n"
             "  └─Scan table=shared source=shared#1 columns=[key0, agg0]  [rows=100 batches=1 "
-            "parts=0 time=0.000ms (summed over parts)]\n");
+            "parts=0 time=0.000ms (summed over parts) cpu=1.000ms]\n");
 }
 
 TEST(FormatProfileTest, ANestedDroppedSharePrintsTheOriginalPlan) {
@@ -835,26 +898,30 @@ TEST(FormatProfileTest, ANestedDroppedSharePrintsTheOriginalPlan) {
   abandoned.set_name("Scan");
   abandoned.set_detail("Scan table=shared source=shared#1 columns=[k]");
   abandoned.AddRows(100);
+  abandoned.AddSelfCpuTime(std::chrono::milliseconds(20));
   exec::ProfileNode& fallback = *shared.Child(1);
   fallback.set_name("ScalarAggregate");
   fallback.set_detail("Aggregate COUNT(*)");
   fallback.AddRows(1);
   fallback.AddTime(std::chrono::nanoseconds(kMs));
+  fallback.AddSelfCpuTime(std::chrono::milliseconds(1));
   exec::ProfileNode& scan = *fallback.Child(0);
   scan.set_name("Scan");
   scan.set_detail("Scan table=t source=memory columns=[k]");
   scan.AddRows(60);
   scan.AddTime(std::chrono::nanoseconds(2 * kMs));
+  scan.AddSelfCpuTime(std::chrono::milliseconds(2));
   shared.set_fallback_plan(&fallback);
   const QueryProfile profile{.output = "Output: c:BIGINT", .root = root, .threads = 1};
   EXPECT_EQ(FormatProfile(profile, ProfileFormat::kText),
             "Output: c:BIGINT\n"
-            "Total: time=0.000ms rows=0 peak_memory=0 bytes threads=1\n"
+            "Total: time=0.000ms cpu=3.000ms rows=0 peak_memory=0 bytes threads=1\n"
             "DeferredDimensionJoin verify unique, non-NULL surrogate and business keys  "
-            "[rows=0 batches=0 time=0.000ms self=0.000ms]\n"
+            "[rows=0 batches=0 time=0.000ms self=0.000ms cpu=3.000ms self_cpu=0.000ms]\n"
             "└─ScalarAggregate Aggregate COUNT(*)  [rows=1 batches=1 time=1.000ms self=0.000ms "
-            "shared=5.000ms shared_fallbacks=1]\n"
-            "  └─Scan table=t source=memory columns=[k]  [rows=60 batches=1 time=2.000ms]\n");
+            "cpu=3.000ms self_cpu=1.000ms shared=5.000ms shared_fallbacks=1]\n"
+            "  └─Scan table=t source=memory columns=[k]  [rows=60 batches=1 time=2.000ms "
+            "cpu=2.000ms]\n");
   const std::string json = FormatProfile(profile, ProfileFormat::kJson);
   EXPECT_EQ(json.find("source=shared"), std::string::npos) << json;
   EXPECT_NE(json.find(R"("name":"ScalarAggregate")"), std::string::npos) << json;
@@ -891,10 +958,11 @@ TEST(FormatProfileTest, ADroppedSharePrintsTheOriginalPlan) {
                              .threads = 1};
   EXPECT_EQ(FormatProfile(profile, ProfileFormat::kText),
             "Output: c:BIGINT\n"
-            "Total: time=1.000ms rows=1 peak_memory=0 bytes threads=1\n"
+            "Total: time=1.000ms cpu=0.000ms rows=1 peak_memory=0 bytes threads=1\n"
             "ScalarAggregate Aggregate COUNT(*)  [rows=1 batches=1 time=1.000ms self=0.000ms "
-            "shared=5.000ms shared_fallbacks=1]\n"
-            "└─Scan table=t source=memory columns=[k]  [rows=60 batches=1 time=2.000ms]\n");
+            "cpu=0.000ms self_cpu=0.000ms shared=5.000ms shared_fallbacks=1]\n"
+            "└─Scan table=t source=memory columns=[k]  [rows=60 batches=1 time=2.000ms "
+            "cpu=0.000ms]\n");
   const std::string json = FormatProfile(profile, ProfileFormat::kJson);
   EXPECT_EQ(json.find("source=shared"), std::string::npos) << json;
   EXPECT_NE(json.find(R"("name":"ScalarAggregate")"), std::string::npos) << json;

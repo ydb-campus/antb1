@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,6 +27,8 @@ std::string Duration(int64_t ns) {
   }
   return std::format("{:.3f}ms", static_cast<double>(ns) / 1e6);
 }
+
+std::string CpuDuration(const Json& ns) { return ns.is_null() ? "n/a" : Duration(ns.integer()); }
 
 // Keep metric keys reversible. In particular, a count called "wait_ns" can coexist
 // with the timer called "wait" without producing duplicate JSON keys.
@@ -319,8 +322,30 @@ void AttachShared(Drawn& drawn, std::vector<const exec::ProfileNode*>& seen) {
   }
 }
 
+// Self CPU is exclusive across threads. Add the displayed inputs after moving
+// builds and attaching each shared producer once. A missing reading anywhere
+// in this subtree makes its inclusive CPU unknown.
+Json InclusiveCpu(std::optional<std::chrono::nanoseconds> self, const Json::Array& inputs) {
+  if (!self) {
+    return {};
+  }
+  int64_t total = self->count();
+  for (const Json& input : inputs) {
+    const Json& cpu = input.at("cpu_time_ns");
+    if (cpu.is_null() || __builtin_add_overflow(total, cpu.integer(), &total)) {
+      return {};
+    }
+  }
+  return total;
+}
+
 Json OperatorJson(const Drawn& drawn, bool counters) {
   const auto& node = *drawn.node;
+  Json::Array inputs;
+  inputs.reserve(drawn.children.size());
+  for (const auto& child : drawn.children) {
+    inputs.push_back(OperatorJson(child, counters));
+  }
   Json::Object fields{
       {"name", node.name()}, {"detail", node.detail()}, {"per_part", node.per_part()}};
   if (counters) {
@@ -329,17 +354,15 @@ Json OperatorJson(const Drawn& drawn, bool counters) {
     fields.emplace_back("batches", node.batches());
     fields.emplace_back("time_ns", node.time().count());
     fields.emplace_back("self_time_ns", SelfTime(node));
+    const auto self_cpu = node.self_cpu_time();
+    fields.emplace_back("cpu_time_ns", InclusiveCpu(self_cpu, inputs));
+    fields.emplace_back("self_cpu_time_ns", self_cpu ? Json(self_cpu->count()) : Json{});
     fields.emplace_back("has_timed_inputs", HasInputInside(node));
     Json::Object metrics;
     for (const auto& metric : DisplayMetrics(node, drawn.abandoned)) {
       metrics.emplace_back(MetricKey(metric), metric.value);
     }
     fields.emplace_back("metrics", std::move(metrics));
-  }
-  Json::Array inputs;
-  inputs.reserve(drawn.children.size());
-  for (const auto& child : drawn.children) {
-    inputs.push_back(OperatorJson(child, counters));
   }
   fields.emplace_back("inputs", std::move(inputs));
   return fields;
@@ -364,6 +387,10 @@ void WriteCounters(const Json& node, std::string& out) {
   }
   if (node.at("has_timed_inputs").boolean()) {
     out += std::format(" self={}", Duration(node.at("self_time_ns").integer()));
+  }
+  out += std::format(" cpu={}", CpuDuration(node.at("cpu_time_ns")));
+  if (!node.at("inputs").array().empty()) {
+    out += std::format(" self_cpu={}", CpuDuration(node.at("self_cpu_time_ns")));
   }
   for (const auto& [key, value] : node.at("metrics").items()) {
     if (key != "estimated_rows") {
@@ -408,13 +435,14 @@ Json PhysicalPlanJson(std::string_view output, const exec::ProfileNode& root) {
 }
 
 Json ProfileJson(const QueryProfile& profile) {
+  auto root = profile.root ? PhysicalTree(*profile.root, /*counters=*/true) : Json{};
   Json::Object fields{{"output", profile.output},
                       {"time_ns", profile.time.count()},
+                      {"cpu_time_ns", root.is_null() ? Json(0) : root.at("cpu_time_ns")},
                       {"rows", profile.rows},
                       {"peak_memory_bytes", profile.peak_memory},
                       {"threads", profile.threads}};
-  fields.emplace_back("plan",
-                      profile.root ? PhysicalTree(*profile.root, /*counters=*/true) : Json{});
+  fields.emplace_back("plan", std::move(root));
   return fields;
 }
 
@@ -428,8 +456,9 @@ std::string FormatPlan(const Json& document, ProfileFormat format) {
   }
   std::string out = document.at("output").text() + '\n';
   if (const auto* time = document.find("time_ns")) {
-    out += std::format("Total: time={} rows={} peak_memory={} threads={}\n",
-                       Duration(time->integer()), document.at("rows").integer(),
+    out += std::format("Total: time={} cpu={} rows={} peak_memory={} threads={}\n",
+                       Duration(time->integer()), CpuDuration(document.at("cpu_time_ns")),
+                       document.at("rows").integer(),
                        exec::FormatBytes(document.at("peak_memory_bytes").integer()),
                        document.at("threads").integer());
   }

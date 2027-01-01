@@ -498,6 +498,11 @@ Callers can render both from one document without running the statement twice. T
 The [physical and analyzed documents](sql-subset.md#explain-formats) put each `HashBuild` under its join
 in left-to-right input order. A pipeline consumer can prepare that build elsewhere. The engine computes
 `time_ns`, `self_time_ns` and `has_timed_inputs` from the execution profile before rendering the tree.
+For Analyze, `exec::CpuScope` charges thread CPU time to the innermost active operator. A submitted task
+captures its operator's profile node and enters a new scope on the worker, so each clock interval starts
+and ends on the same thread. Inline execution and retries use the same nesting rules. Each node accumulates
+`self_cpu_time_ns` atomically. Once the engine has placed builds and attached each shared producer once,
+it sums these counters up the displayed tree to obtain `cpu_time_ns` for each subtree and the query.
 Any error travels up as an `arrow::Status`, and `cli` maps it to an exit code
 (see [the SQL subset](sql-subset.md#exit-codes)).
 

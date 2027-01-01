@@ -410,6 +410,7 @@ arrow::Status JoinBuild::Prepare(ExecContext& ctx) {
     }
     return arrow::Status::OK();
   }
+  const CpuScope cpu(profile_);
   const auto start = std::chrono::steady_clock::now();
   arrow::Status status;
   try {
@@ -792,6 +793,7 @@ bool JoinBuild::PrepareComponentFilter(const ExecContext& ctx) {
                 {{"rows", table_->num_rows()}, {"limit", candidate.max_rows}});
     return false;
   }
+  const CpuScope cpu(profile_);
   const auto start = std::chrono::steady_clock::now();
   for (std::size_t i = 0; i < candidate.columns.size(); ++i) {
     if (candidate.columns[i] < 0) {

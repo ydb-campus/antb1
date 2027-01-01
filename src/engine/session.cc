@@ -669,6 +669,7 @@ arrow::Result<QueryProfile> Session::ExplainAnalyze(std::string_view sql,
                    MemoryRetryFlags flags) -> arrow::Result<int64_t> {
       profile.root = std::make_shared<exec::ProfileNode>(
           ProfileDecisions(trace), trace ? trace->selected_rule() : std::string_view{});
+      profile.root->set_cpu_clock(&exec::ThreadCpuTime);
       const auto ctx = StatementContext(options_, memory_.get(), pool_.get(), flags);
       ARROW_ASSIGN_OR_RAISE(auto table, RunWithKnobs(chosen, knobs_, knobs.attempt, knob_report_,
                                                      trace, [&](const plan::LogicalPlan& bound) {

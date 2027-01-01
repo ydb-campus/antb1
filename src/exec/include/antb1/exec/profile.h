@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,11 +22,16 @@
 // and add up into the same nodes. Counts do not depend on the number of threads when every part is
 // read once, which holds but for two cases: a LIMIT stops the parts it no longer needs, some of
 // them already started, and a part that ran out of memory next to others runs again alone. Times
-// are wall time on each thread, summed over the parts.
+// are wall time on each thread, summed over the parts. ANALYZE also records exclusive thread
+// CPU time, including worker tasks. The renderer sums it over each displayed subtree.
 
 namespace antb1::exec {
 
 class ProfileNode;
+
+// Nanoseconds of user and system CPU consumed by the calling thread, if available.
+using CpuClock = std::optional<int64_t> (*)() noexcept;
+std::optional<int64_t> ThreadCpuTime() noexcept;
 
 enum class MetricUnit { kCount, kNanos, kBytes };
 
@@ -88,6 +94,9 @@ class ProfileNode {
   void set_name(std::string name) { name_ = std::move(name); }
   void set_detail(std::string detail) { detail_ = std::move(detail); }
   void set_per_part(bool per_part) { per_part_ = per_part; }
+  // Enable on the root before building the plan. Trace-only profiles leave this disabled.
+  void set_cpu_clock(CpuClock clock) { cpu_clock_ = clock; }
+  [[nodiscard]] CpuClock cpu_clock() const { return cpu_clock_; }
   // Input `index` (created when missing; the nodes of a part pipeline are created by its first
   // build and found again by the builds of the other parts). Thread-safe.
   ProfileNode* Child(std::size_t index);
@@ -118,6 +127,10 @@ class ProfileNode {
   void AddTime(std::chrono::nanoseconds time) {
     time_ns_.fetch_add(time.count(), std::memory_order_relaxed);
   }
+  void AddSelfCpuTime(std::chrono::nanoseconds time) noexcept {
+    self_cpu_ns_.fetch_add(time.count(), std::memory_order_relaxed);
+  }
+  void InvalidateCpuTime() noexcept { cpu_failed_.store(true, std::memory_order_relaxed); }
   void AddInstance() { instances_.fetch_add(1, std::memory_order_relaxed); }
   // Adds `value` to metric `name` (created with this unit at its first use).
   void Add(std::string_view name, MetricUnit unit, int64_t value);
@@ -139,6 +152,12 @@ class ProfileNode {
   [[nodiscard]] std::chrono::nanoseconds time() const {
     return std::chrono::nanoseconds(time_ns_.load(std::memory_order_relaxed));
   }
+  [[nodiscard]] std::optional<std::chrono::nanoseconds> self_cpu_time() const {
+    if (cpu_failed_.load(std::memory_order_relaxed)) {
+      return std::nullopt;
+    }
+    return std::chrono::nanoseconds(self_cpu_ns_.load(std::memory_order_relaxed));
+  }
   [[nodiscard]] int64_t instances() const { return instances_.load(std::memory_order_relaxed); }
   // In the order of their first use.
   [[nodiscard]] std::vector<ProfileMetric> metrics() const;
@@ -154,6 +173,9 @@ class ProfileNode {
   std::atomic<int64_t> rows_{0};
   std::atomic<int64_t> batches_{0};
   std::atomic<int64_t> time_ns_{0};
+  CpuClock cpu_clock_ = nullptr;
+  std::atomic<int64_t> self_cpu_ns_{0};
+  std::atomic<bool> cpu_failed_{false};
   std::atomic<int64_t> instances_{0};
   std::atomic<int64_t> lost_{0};
   mutable std::mutex mutex_;
@@ -162,6 +184,27 @@ class ProfileNode {
   std::vector<std::unique_ptr<ProfileNode>> parked_;
   const ProfileNode* shared_producer_ = nullptr;
   const ProfileNode* fallback_plan_ = nullptr;
+};
+
+// Only the innermost scope owns the current thread's CPU. Pass Current() to a submitted
+// task and enter a fresh scope there. Never transfer a clock reading between threads.
+class CpuScope {
+ public:
+  explicit CpuScope(ProfileNode* node) noexcept;
+  CpuScope(const CpuScope&) = delete;
+  CpuScope& operator=(const CpuScope&) = delete;
+  CpuScope(CpuScope&&) = delete;
+  CpuScope& operator=(CpuScope&&) = delete;
+  ~CpuScope();
+
+  [[nodiscard]] static ProfileNode* Current() noexcept;
+
+ private:
+  void Charge(std::optional<int64_t> end) const noexcept;
+
+  ProfileNode* node_ = nullptr;
+  CpuScope* previous_ = nullptr;
+  std::optional<int64_t> start_;
 };
 
 // Only opted-in profiles allocate decision storage. The normal profile and its

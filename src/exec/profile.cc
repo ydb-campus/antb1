@@ -1,15 +1,69 @@
 #include "antb1/exec/profile.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace antb1::exec {
+namespace {
+
+constinit thread_local CpuScope* active_cpu = nullptr;
+
+}  // namespace
+
+std::optional<int64_t> ThreadCpuTime() noexcept {
+  timespec ts{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+    return std::nullopt;
+  }
+  return (std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec)).count();
+}
+
+ProfileNode* CpuScope::Current() noexcept {
+  return active_cpu == nullptr ? nullptr : active_cpu->node_;
+}
+
+CpuScope::CpuScope(ProfileNode* node) noexcept {
+  if (node == nullptr || node->cpu_clock() == nullptr || node == Current()) {
+    return;
+  }
+  node_ = node;
+  previous_ = active_cpu;
+  start_ = node_->cpu_clock()();
+  // Use one sample on each transition, even when a part runs inline on its consumer.
+  if (previous_ != nullptr) {
+    previous_->Charge(start_);
+  }
+  active_cpu = this;
+}
+
+void CpuScope::Charge(std::optional<int64_t> end) const noexcept {
+  if (start_ && end && *end >= *start_) {
+    node_->AddSelfCpuTime(std::chrono::nanoseconds(*end - *start_));
+  } else {
+    node_->InvalidateCpuTime();
+  }
+}
+
+CpuScope::~CpuScope() {
+  if (node_ == nullptr) {
+    return;
+  }
+  const auto end = node_->cpu_clock()();
+  Charge(end);
+  active_cpu = previous_;
+  if (previous_ != nullptr) {
+    previous_->start_ = end;
+  }
+}
 
 void ProfileNode::RecordChoice(std::string_view phase, std::string_view rule,
                                plan::TraceOutcome outcome, std::string_view reason,
@@ -20,10 +74,10 @@ void ProfileNode::RecordChoice(std::string_view phase, std::string_view rule,
 }
 
 std::unique_ptr<ProfileNode> ProfileNode::NewProfile() const {
-  if (choices_) {
-    return std::make_unique<ProfileNode>(true, choices_->selected_rule);
-  }
-  return std::make_unique<ProfileNode>();
+  auto node = std::make_unique<ProfileNode>(
+      choices_ != nullptr, choices_ ? choices_->selected_rule : std::string_view{});
+  node->set_cpu_clock(cpu_clock_);
+  return node;
 }
 
 ProfileNode* ProfileNode::Child(std::size_t index) {

@@ -1,6 +1,7 @@
 #include "../partition_lanes.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -39,17 +40,21 @@ std::vector<arrow::internal::Executor*> Executors(arrow::internal::ThreadPool* p
 // Every lane merges every part, in the order the parts were added, on one thread and on a pool.
 TEST(PartitionLanesTest, EveryLaneMergesThePartsInOrder) {
   const auto pool = Pool();
+  static thread_local int64_t ticks = 0;
   for (arrow::internal::Executor* executor : Executors(pool.get())) {
     constexpr std::size_t kLanes = 8;
     std::vector<std::vector<int64_t>> seen(kLanes);  // each lane writes only its own
+    ProfileNode profile(true);
+    profile.set_cpu_clock([] noexcept -> std::optional<int64_t> { return ticks; });
     {
-      ProfileNode profile(true);
+      const CpuScope cpu(&profile);
       PartitionLanes lanes(kLanes, executor, 3);
       lanes.set_profile(&profile);
       for (int64_t part = 0; part < 50; ++part) {
         ASSERT_TRUE(lanes
                         .Add(part,
                              [&seen, part](std::size_t lane) {
+                               ++ticks;
                                seen[lane].push_back(part);
                                return arrow::Status::OK();
                              })
@@ -65,6 +70,7 @@ TEST(PartitionLanesTest, EveryLaneMergesThePartsInOrder) {
         EXPECT_EQ(records.front().occurrences, 50U);
       }
     }
+    EXPECT_EQ(profile.self_cpu_time(), std::chrono::nanoseconds(kLanes * 50));
     for (std::size_t lane = 0; lane < kLanes; ++lane) {
       ASSERT_EQ(seen[lane].size(), 50U) << lane;
       for (int64_t part = 0; part < 50; ++part) {
@@ -312,10 +318,14 @@ TEST(PartitionLanesTest, ASubmitThatThrowsFailsTheLane) {
 // OutOfMemory, and a task that cannot be submitted fails ForEach.
 TEST(PartitionLanesTest, ForEachReportsTheFirstFailureInIndexOrder) {
   const auto pool = Pool();
+  ProfileNode profile;
+  profile.set_cpu_clock([] noexcept -> std::optional<int64_t> { return 0; });
+  const CpuScope cpu(&profile);
   for (arrow::internal::Executor* executor : Executors(pool.get())) {
     for (int run = 0; run < 10; ++run) {
       std::vector<int> ran(20, 0);  // each task writes only its own
-      const arrow::Status status = ForEach(executor, ran.size(), [&ran](std::size_t i) {
+      const arrow::Status status = ForEach(executor, ran.size(), [&ran, &profile](std::size_t i) {
+        EXPECT_EQ(CpuScope::Current(), &profile);
         ran[i] = 1;
         if (i == 13) {
           return arrow::Status::IOError("task 13");

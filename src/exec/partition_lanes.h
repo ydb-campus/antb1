@@ -99,7 +99,7 @@ class PartitionLanes {
   // failure the lane is as it was: the part is not queued and no task was started.
   arrow::Status Queue(std::size_t lane, const std::shared_ptr<Part>& part);
   // Runs lane `lane`'s queue until it is empty or the lane fails.
-  void Drain(std::size_t lane);
+  void Drain(std::size_t lane, ProfileNode* node);
   // Under mu_: a lane is done with `part` (merged, failed or dropped).
   void Done(Part& part);
   // Under mu_: records a failure of `part` in `lane`, keeping the smallest (part, lane).

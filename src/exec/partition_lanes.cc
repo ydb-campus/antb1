@@ -54,7 +54,11 @@ arrow::Status ForEach(arrow::internal::Executor* executor, std::size_t n,
   arrow::Status submitted;
   for (std::size_t i = 0; i < n && submitted.ok(); ++i) {
     try {
-      arrow::Result<arrow::Future<>> task = executor->Submit([&guarded, i] { return guarded(i); });
+      arrow::Result<arrow::Future<>> task =
+          executor->Submit([&guarded, i, node = CpuScope::Current()] {
+            const CpuScope cpu(node);
+            return guarded(i);
+          });
       if (task.ok()) {
         tasks.push_back(*std::move(task));  // reserved: nothing allocated, nothing thrown
       } else {
@@ -196,7 +200,9 @@ arrow::Status PartitionLanes::Queue(std::size_t lane, const std::shared_ptr<Part
   // that fails. The task waits for mu_, held here, so the lane is marked running before it runs.
   arrow::Status submitted;
   try {
-    submitted = SubmitStatus(executor_->Submit([this, lane] { Drain(lane); }).status());
+    submitted = SubmitStatus(
+        executor_->Submit([this, lane, node = CpuScope::Current()] { Drain(lane, node); })
+            .status());
   } catch (const std::bad_alloc&) {
     submitted = arrow::Status::OutOfMemory("out of memory while starting a partition lane");
   }
@@ -209,8 +215,10 @@ arrow::Status PartitionLanes::Queue(std::size_t lane, const std::shared_ptr<Part
   return arrow::Status::OK();
 }
 
-void PartitionLanes::Drain(std::size_t lane) {
+void PartitionLanes::Drain(std::size_t lane, ProfileNode* node) {
   std::unique_lock lock(mu_);
+  // Publish CPU before releasing the lock. A waiter can destroy the profile once it sees no lanes.
+  const CpuScope cpu(node);
   Lane& state = lanes_[lane];
   while (!state.queue.empty()) {
     const std::shared_ptr<Part> part = state.queue.front();

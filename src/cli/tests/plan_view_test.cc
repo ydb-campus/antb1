@@ -623,14 +623,25 @@ TEST_F(PlanViewTest, AnalyzeKeepsAllTotalsWhenResizedAndRestoresFullPrecision) {
   };
   const auto wide = draw(160);
   EXPECT_TRUE(wide.contains("Analyze  Total: time="));
+  EXPECT_TRUE(wide.contains(" cpu="));
   EXPECT_TRUE(wide.contains(" rows=4 peak_memory="));
   EXPECT_TRUE(wide.contains(" threads="));
+  const auto compact = draw(100);
+  EXPECT_TRUE(compact.contains("Analyze  Total:"));
+  EXPECT_TRUE(compact.contains("  CPU "));
+  EXPECT_TRUE(compact.contains("Rows discarded. F5 runs for results"));
   const auto medium = draw(80);
   EXPECT_TRUE(medium.contains("Analyze  Total:"));
+  EXPECT_TRUE(medium.contains("Rows discarded. F5  CPU "));
   EXPECT_TRUE(medium.contains("  4 rows  peak "));
   EXPECT_TRUE(medium.contains(" thread"));
+  const auto narrow = draw(45);
+  EXPECT_TRUE(narrow.contains("Analyze  Total:"));
+  EXPECT_TRUE(narrow.contains("Rows discarded. F5  CPU "));
+  EXPECT_TRUE(narrow.contains(" 4r "));
   const auto small = draw(36);
   EXPECT_TRUE(small.contains("Analyze  Total:"));
+  EXPECT_TRUE(small.contains("Rows discarded. F5  CPU "));
   EXPECT_TRUE(small.contains(" 4r "));
   EXPECT_TRUE(std::regex_search(small, std::regex(R"(B [0-9]+t)")));
   EXPECT_EQ(wide, draw(160));
@@ -638,6 +649,7 @@ TEST_F(PlanViewTest, AnalyzeKeepsAllTotalsWhenResizedAndRestoresFullPrecision) {
   EXPECT_TRUE(draw(160).contains("Analyze [stale]  Total: time="));
   const auto stale = draw(36);
   EXPECT_TRUE(stale.contains("Analyze* Σ "));
+  EXPECT_TRUE(stale.contains("Rows discarded. F5  CPU "));
   EXPECT_TRUE(stale.contains(" 4r "));
   EXPECT_TRUE(stale.contains("B 1t"));
 }

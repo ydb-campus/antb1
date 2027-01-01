@@ -1,6 +1,7 @@
 #include "../parallel_compute.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -129,7 +130,17 @@ TEST_F(ParallelComputeTest, ReturnsComputeOperatorsBatchesInOrder) {
        {static_cast<arrow::internal::Executor*>(nullptr),
         static_cast<arrow::internal::Executor*>(pool->get())}) {
     ParallelComputeOperator op(std::make_unique<ScriptedSource>(Schema(), Batches(50)), PlusOne());
-    const Output run = Drain(op, executor);
+    // One tick per scope, on the caller and once per batch submitted to a worker.
+    ProfileNode profile;
+    profile.set_cpu_clock([] noexcept -> std::optional<int64_t> {
+      static thread_local int64_t tick = 0;
+      return ++tick;
+    });
+    const Output run = [&] {
+      const CpuScope cpu(&profile);
+      return Drain(op, executor);
+    }();
+    EXPECT_EQ(profile.self_cpu_time(), std::chrono::nanoseconds(executor == nullptr ? 1 : 51));
     ASSERT_TRUE(run.status.ok()) << run.status.ToString();
     ExpectSame(run, Serial(Batches(50)));
     EXPECT_EQ(run.batches.size(), 50U);
