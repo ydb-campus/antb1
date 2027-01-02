@@ -1418,6 +1418,31 @@ std::shared_ptr<const KeyFilter> JoinTable::TryMakeDirectBitmap(MemoryBudget* bu
                                         budget);
 }
 
+std::shared_ptr<const KeyFilter> JoinTable::TryMakeDirectRange() const {
+  const int64_t span = key_span();
+  if (span == 0 || spec_->any_null_equal()) {
+    return nullptr;
+  }
+  try {
+    auto filter = std::shared_ptr<KeyFilter>(new KeyFilter());
+    // Both endpoints are actual keys. Subtract first so even INT64_MAX fits.
+    const int64_t high = min_key_ + (span - 1);
+    filter->keys_ = num_rows();
+    filter->PublishKeys({}, min_key_, high);
+    if (span <= kMaxDenseFilterSpan) {
+      // Repeated offsets mean a missing key, not duplicate build rows.
+      // Exclude the scratch slot following the last prefix sum.
+      const auto offsets = offsets_.first(Narrow<std::size_t>(span + 1));
+      if (std::ranges::adjacent_find(offsets) == offsets.end()) {
+        filter->dense_range_ = std::pair{min_key_, high};
+      }
+    }
+    return filter;
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+
 std::optional<JoinTable::KeyRanges> JoinTable::CompositeRanges() const {
   KeyRanges ranges;
   if (spec_->keys().size() != ranges.size() || spec_->any_null_equal() ||

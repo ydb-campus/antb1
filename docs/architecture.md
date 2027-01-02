@@ -626,6 +626,15 @@ can apply its usual per-row key filter (D1) alongside an exact membership filter
 different column. The higher join must publish at most four distinct integer keys, and the part's key range must span
 at least eight times that many values. The same safety checks apply to early row filtering.
 
+An inner join that probes a `UNION ALL` directly on one ordinary INTEGER or BIGINT equality
+can share its direct index bounds with the branch scans. Each branch maps the union key through
+its own projections. Only a scan with projections, fixed-width literals and safe integer widenings
+can use the bounds. A computed key, a potentially failing expression or a limit stops the offer.
+The ordinary build reads the bounds from its index without collecting a key list or a Bloom filter.
+Disjoint and all-NULL parts can be skipped. For up to 1,024 consecutive keys covering at most
+a quarter of a part's key span, a filtered reader can also discard rows during decoding.
+The join checks the surviving rows and preserves duplicates and branch order.
+
 A LEFT join that builds its preserved side and probes a scan directly can also skip parts on two
 ordinary INTEGER or BIGINT equalities with no residual. For up to 1,048,576 indexed rows, the build
 computes each key's inclusive range once, excluding the NULL-key rows kept for unmatched output.

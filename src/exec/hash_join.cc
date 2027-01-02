@@ -632,6 +632,7 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
   }
   ARROW_RETURN_NOT_OK(status);
   std::shared_ptr<KeyFilter> key_filter;
+  std::shared_ptr<const KeyFilter> direct_range;
   {
     const ProfileTimer finish(profile_, "finish");
     const bool publishable = CanPublishKeyFilter(spec_);
@@ -640,14 +641,13 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     // The freed Bloom bytes may admit optional state that leaves too little room for
     // this table or a later build. A bounded run must be able to retry with the Bloom.
     const bool bounded = ctx.budget != nullptr && ctx.budget->limit().has_value();
-    if (publishable && ordinary && !key_filter_needed_ &&
-        (!bounded || ctx.unused_key_filter_used != nullptr)) {
+    const bool omit_bloom = publishable && ordinary && filter_use_ != FilterUse::kFull &&
+                            (!bounded || ctx.unused_key_filter_used != nullptr);
+    if (omit_bloom) {
       // Restoring an empty or unaffordable filter would repeat the same execution.
       if (bounded && builder->WouldAllocateBloom()) {
         ctx.unused_key_filter_used->store(true, std::memory_order_relaxed);
       }
-      TraceChoice(profile_, "runtime", "key_filter_build", plan::TraceOutcome::kSkipped,
-                  "no_consumer");
     } else if (publishable) {
       // Finish frees the parts containing the per-row hashes (ADR 0029's D1).
       const ProfileTimer filter(profile_, "key_filter_build");
@@ -684,6 +684,15 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     {
       const ProfileTimer table(profile_, "table_build");
       ARROW_ASSIGN_OR_RAISE(table_, builder->Finish(ctx.composite_filter_used, profile_));
+    }
+    if (omit_bloom) {
+      // Only the finished index can supply bounds. A hashed build has no
+      // range, and both layouts preserve the usual unused-Bloom retry.
+      if (filter_use_ == FilterUse::kDirectRange) {
+        direct_range = table_->TryMakeDirectRange();
+      }
+      TraceChoice(profile_, "runtime", "key_filter_build", plan::TraceOutcome::kSkipped,
+                  direct_range ? "direct_range" : "no_consumer");
     }
     if (profile_ != nullptr && build_row_limit_) {
       TraceChoice(profile_, "runtime", "build_guard", plan::TraceOutcome::kApplied, "within_limit",
@@ -739,7 +748,7 @@ arrow::Status JoinBuild::BuildTable(ExecContext& ctx) {
     const ProfileTimer filter(profile_, "key_filter_build");
     key_filter->TryBuildExactBitmap();
   }
-  key_filter_ = std::move(key_filter);
+  key_filter_ = direct_range ? std::move(direct_range) : std::move(key_filter);
   if (composite_pruning_) {
     composite_pruning_->ranges = table_->CompositeRanges();
   }

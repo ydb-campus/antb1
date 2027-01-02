@@ -8212,8 +8212,113 @@ TEST_F(HashJoinPlanTest, AJoinOfTwoSinksDrainsTheBuildThenProbes) {
   }
 }
 
+plan::BoundColumn UnionProbeColumn(int index, std::uint32_t id) {
+  return {.index = index, .id = plan::ColumnId{id}, .name = "c"};
+}
+
+TEST_F(HashJoinPlanTest, UnionProbeRemapsDenseFiltersAndPrunesParts) {
+  // The key moves from slot 0 to slot 1 in the union. The second branch
+  // renames it and widens a literal for its payload. The first branch's
+  // matching rows have IDs outside the build interval, so position alone
+  // would discard them. Duplicate build keys must still emit in build order.
+  for (const auto kind : {plan::JoinKind::kInner, plan::JoinKind::kLeft}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    const auto first = KeyTable("a", 3, 64, [](int64_t i) -> std::optional<int64_t> {
+      if (i < 64 || i == 70) {
+        return std::nullopt;
+      }
+      return i - 64;
+    });
+    const auto second = KeyTable("b", 2, 64, [](int64_t i) { return i; });
+    const auto build = KeyTable("d", 1, 3, [](int64_t i) { return i == 2 ? 8 : 7; });
+    const auto project = Node(plan::ProjectNode{
+        .input = ScanOf(second, "b", 3),
+        .columns = {Column(-1, "n", LogicalType::kInteger), UnionProbeColumn(0, 3)},
+        .constants = {plan::Constant{.type = LogicalType::kInteger, .value = Int128{43}},
+                      std::nullopt},
+        .ids = {plan::ColumnId{5}, plan::ColumnId{6}}});
+    const auto literal = std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::ColumnExpr{.index = 0, .id = plan::ColumnId{5}},
+                   .type = LogicalType::kInteger});
+    const auto widened = std::make_shared<const plan::Expr>(
+        plan::Expr{.node = plan::CastExpr{.operand = literal}, .type = LogicalType::kBigInt});
+    const auto computed =
+        Node(plan::ComputeNode{.input = project, .exprs = {widened}, .ids = {plan::ColumnId{7}}});
+    const auto probe =
+        Node(plan::UnionAllNode{.inputs = {ScanOf(first, "a", 1), computed},
+                                .columns = {{UnionProbeColumn(1, 2), UnionProbeColumn(0, 1)},
+                                            {UnionProbeColumn(2, 7), UnionProbeColumn(1, 6)}},
+                                .ids = {plan::ColumnId{8}, plan::ColumnId{9}}});
+    const auto join = JoinOf(kind, probe, ScanOf(build, "d", 10), {UnionProbeColumn(1, 9)},
+                             {UnionProbeColumn(0, 10)});
+    ProfileNode profile;
+    const auto result = RunPlan(PlanOf(join, 4), ContextOf(nullptr, 64), &profile);
+    ASSERT_TRUE(result.ok()) << result.status();
+    const bool inner = kind == plan::JoinKind::kInner;
+    EXPECT_EQ(KeyFiltersIn(profile), inner ? 2 : 0);
+    EXPECT_EQ(SumMetric(profile, "key_pruned"), inner ? 3 : 0);
+    EXPECT_EQ(SumMetric(profile, "key_filter_build"), 0);
+    EXPECT_EQ(first->filtered_scans(), inner ? 1 : 0);
+    EXPECT_EQ(second->filtered_scans(), inner ? 1 : 0);
+    if (inner) {
+      EXPECT_EQ(first->scanned_parts(), (std::vector<int64_t>{1}));
+      EXPECT_EQ(second->scanned_parts(), (std::vector<int64_t>{0}));
+    }
+    Rows expected_probe;
+    for (const auto& row : RowsOf(*first)) {
+      expected_probe.push_back({row[1], row[0]});
+    }
+    for (const auto& row : RowsOf(*second)) {
+      expected_probe.push_back({"43", row[0]});
+    }
+    EXPECT_EQ(RowsOf(**result), ReferenceOf(kind, expected_probe, RowsOf(*build), {1}, {0}, 2));
+  }
+}
+
+TEST_F(HashJoinPlanTest, UnionProbeKeepsLimitsAndComputedKeysLocalToTheirBranches) {
+  const auto facts = KeyTable("f", 2, 64, [](int64_t i) { return i; });
+  const auto build = KeyTable("d", 1, 1, [](int64_t) { return 7; });
+  // Filtering below the limit would replace key 0 with key 7. Filtering
+  // the constant branch on its source key would lose all but one row.
+  const auto limited = Node(plan::LimitNode{.input = ScanOf(facts, "f", 1), .limit = 1});
+  const auto fixed = Node(plan::ComputeNode{
+      .input = ScanOf(facts, "f", 3), .exprs = {ConstantOf(7)}, .ids = {plan::ColumnId{5}}});
+  const auto probe =
+      Node(plan::UnionAllNode{.inputs = {limited, fixed},
+                              .columns = {{UnionProbeColumn(0, 1)}, {UnionProbeColumn(2, 5)}},
+                              .ids = {plan::ColumnId{6}}});
+  const auto join =
+      JoinOf(probe, ScanOf(build, "d", 7), {UnionProbeColumn(0, 6)}, {UnionProbeColumn(0, 7)});
+  ProfileNode profile;
+  const auto result = RunPlan(PlanOf(join, 3), ContextOf(nullptr, 64), &profile);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(KeyFiltersIn(profile), 0);
+  EXPECT_EQ(SumMetric(profile, "key_pruned"), 0);
+  EXPECT_EQ(RowsOf(**result), Rows(128, {"7", "7", "0"}));
+}
+
+TEST_F(HashJoinPlanTest, UnionProbeDoesNotHideOverflowOnUnmatchedRows) {
+  const auto facts = KeyTable("f", 2, 64, [](int64_t i) { return i; });
+  const auto build = KeyTable("d", 1, 2, [](int64_t i) { return i; });
+  // Only the two matching keys can be multiplied without overflow.
+  const auto product =
+      Times(ColumnAt(0, LogicalType::kBigInt), ConstantOf(std::numeric_limits<int64_t>::max()));
+  const auto unsafe = Node(plan::ComputeNode{
+      .input = ScanOf(facts, "f", 1), .exprs = {product}, .ids = {plan::ColumnId{3}}});
+  const auto probe =
+      Node(plan::UnionAllNode{.inputs = {unsafe, ScanOf(facts, "g", 4)},
+                              .columns = {{UnionProbeColumn(0, 1), UnionProbeColumn(2, 3)},
+                                          {UnionProbeColumn(0, 4), UnionProbeColumn(1, 5)}},
+                              .ids = {plan::ColumnId{6}, plan::ColumnId{7}}});
+  const auto join =
+      JoinOf(probe, ScanOf(build, "d", 8), {UnionProbeColumn(0, 6)}, {UnionProbeColumn(0, 8)});
+  const auto result = RunPlan(PlanOf(join, 4), ContextOf(nullptr, 64));
+  ASSERT_TRUE(result.status().IsExecutionError()) << result.status();
+  EXPECT_TRUE(result.status().message().contains("Overflow in multiplication"));
+}
+
 // The upper join's filter stops at the lower join. The lower join's offer travels through
-// Project and Filter, but only a grouped scan can use it, never the branches of a union.
+// Project and Filter to a grouped scan. The union is not a direct probe here.
 TEST_F(HashJoinPlanTest, SerialJoinsBuildKeyFiltersOnlyForConsumers) {
   const auto key = [](std::uint32_t id) {
     auto column = Column(0, "k", LogicalType::kBigInt);

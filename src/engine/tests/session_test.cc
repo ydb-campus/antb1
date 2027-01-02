@@ -668,6 +668,27 @@ TEST_F(ProbeRowFilterTest, SerialProbeReportsAnUnusedFilterSeparatelyFromRangePr
   EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kJson).contains("key_filter_build_ns"));
 }
 
+TEST_F(ProbeRowFilterTest, SerialUnionReadsTheDirectIndexAndKeepsTheUnusedBloomRetry) {
+  const auto session = OpenWithOptions({.threads = 1, .memory_limit = 16 * 1024 * 1024});
+  SessionTrace sink;
+  plan::PlannerTrace trace(sink);
+  // Restrict the dimension to one key so the join builds a direct index.
+  const auto profile = session->ExplainAnalyze(
+      "SELECT p.k FROM (SELECT k FROM probe UNION ALL SELECT k FROM probe) p "
+      "JOIN (SELECT k FROM dim WHERE k < 10) d ON p.k = d.k",
+      &trace);
+  ASSERT_TRUE(profile.ok()) << profile.status();
+  EXPECT_EQ(profile->rows, 2);
+  EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "direct_range"));
+  EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
+    return event.rule == "speculation" && TraceValue(event, "unused_key_filter") == 1 &&
+           TraceValue(event, "range_only_filter") == 0;
+  }));
+  EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kJson).contains("key_filter_build_ns"));
+  EXPECT_EQ(Metric(*profile->root, "key_filter"), 2);
+  EXPECT_EQ(Metric(*profile->root, "key_pruned"), 2);
+}
+
 TEST_F(ProbeRowFilterTest, EmptySerialBuildDoesNotArmAFilterRetry) {
   const auto session = OpenWithOptions({.threads = 1, .memory_limit = 16 * 1024 * 1024});
   SessionTrace sink;
