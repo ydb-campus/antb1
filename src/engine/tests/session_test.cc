@@ -140,6 +140,29 @@ TEST(MemoryFallbackTest, TraceSeparatesSpeculationAndLogicalRetries) {
   EXPECT_EQ(TraceValue(sink.events.back(), "attempts"), 2);
 }
 
+TEST(MemoryFallbackTest, UnionRangeRetryKeepsOtherChoicesAndResetsTheirFlags) {
+  const plan::LogicalPlan logical;
+  int runs = 0;
+  const auto run = [&](const plan::LogicalPlan&, MemoryRetryFlags flags) -> arrow::Result<int> {
+    ++runs;
+    EXPECT_EQ(flags.union_range_filter != nullptr, runs == 1);
+    for (auto* flag : {flags.unused_key_filter, flags.hashed_bitmap, flags.speculative}) {
+      EXPECT_NE(flag, nullptr);
+      if (flag != nullptr) {
+        EXPECT_FALSE(flag->load());
+        flag->store(runs == 1);
+      }
+    }
+    if (flags.union_range_filter != nullptr) {
+      flags.union_range_filter->store(true);
+    }
+    return arrow::Status::OutOfMemory("probe allocation");
+  };
+  const auto result = RunWithMemoryFallback(logical, {}, run);
+  EXPECT_TRUE(result.status().IsOutOfMemory());
+  EXPECT_EQ(runs, 2);
+}
+
 TEST(MemoryFallbackTest, RestoresUnusedFiltersBeforeDisablingBitmapOrRangePruning) {
   SessionTrace sink;
   plan::PlannerTrace trace(sink);
@@ -661,8 +684,10 @@ TEST_F(ProbeRowFilterTest, SerialProbeReportsAnUnusedFilterSeparatelyFromRangePr
   ASSERT_TRUE(profile.ok()) << profile.status();
   EXPECT_EQ(profile->rows, 2);
   EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "no_consumer"));
+  EXPECT_TRUE(sink.Has("runtime", "key_scan", "unpublished"));
   EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
     return event.rule == "speculation" && TraceValue(event, "unused_key_filter") == 1 &&
+           TraceValue(event, "union_range_filter") == 0 &&
            TraceValue(event, "range_only_filter") == 0;
   }));
   EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kJson).contains("key_filter_build_ns"));
@@ -680,8 +705,23 @@ TEST_F(ProbeRowFilterTest, SerialUnionReadsTheDirectIndexAndKeepsTheUnusedBloomR
   ASSERT_TRUE(profile.ok()) << profile.status();
   EXPECT_EQ(profile->rows, 2);
   EXPECT_TRUE(sink.Has("runtime", "key_filter_build", "direct_range"));
+  for (const auto* reason : {"dense_range", "skip_part"}) {
+    EXPECT_EQ(std::ranges::count_if(sink.events,
+                                    [&](const auto& event) {
+                                      return event.phase == "runtime" && event.rule == "key_scan" &&
+                                             event.reason == reason &&
+                                             event.outcome == plan::TraceOutcome::kApplied &&
+                                             TraceValue(event, "union_probe") == 1 &&
+                                             TraceValue(event, "column") == 0 &&
+                                             TraceValue(event, "occurrences") == 1;
+                                    }),
+              2)
+        << reason;
+  }
+  EXPECT_FALSE(sink.Has("runtime", "key_scan", "unpublished"));
   EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& event) {
     return event.rule == "speculation" && TraceValue(event, "unused_key_filter") == 1 &&
+           TraceValue(event, "union_range_filter") == 1 &&
            TraceValue(event, "range_only_filter") == 0;
   }));
   EXPECT_FALSE(FormatProfile(*profile, ProfileFormat::kJson).contains("key_filter_build_ns"));

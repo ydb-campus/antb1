@@ -395,6 +395,10 @@ JoinBuild::~JoinBuild() = default;
 
 arrow::Status JoinBuild::Prepare(ExecContext& ctx) {
   Release();
+  if (filter_use_ == FilterUse::kDirectRange) {
+    union_range_filter_used_ = ctx.union_range_filter_used;
+    allow_union_range_filter_ = ctx.budget == nullptr || union_range_filter_used_ != nullptr;
+  }
   if (membership_source_ != nullptr) {
     // The enclosing join prepares its build before opening this probe. Keep the SEMI's
     // ordinary exact lookup, including NULL handling and one output per matching probe.
@@ -427,6 +431,13 @@ arrow::Status JoinBuild::Prepare(ExecContext& ctx) {
     profile_->AddInstance();
   }
   return status;
+}
+
+bool JoinBuild::TryUseUnionRangeFilter() const {
+  if (union_range_filter_used_ != nullptr) {
+    union_range_filter_used_->store(true, std::memory_order_relaxed);
+  }
+  return allow_union_range_filter_;
 }
 
 arrow::Status JoinBuild::PrepareLookup(ExecContext& ctx) {
@@ -492,6 +503,8 @@ void JoinBuild::Release() {
   rejected_.reset();
   active_marks_.reset();
   key_filter_.reset();
+  union_range_filter_used_ = nullptr;
+  allow_union_range_filter_ = false;
   if (composite_pruning_) {
     composite_pruning_->ranges.reset();
   }

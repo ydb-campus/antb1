@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -190,6 +191,8 @@ class JoinBuild {
   // A serial probe requests only what its scan pipelines can consume.
   enum class FilterUse : std::uint8_t { kNone, kDirectRange, kFull };
   void SetFilterUse(FilterUse use) { filter_use_ = use; }
+  // Called by a probe part only after ruling out part pruning and checking selectivity.
+  [[nodiscard]] bool TryUseUnionRangeFilter() const;
   // Only for a build used by a single scan pipeline. Larger builds cannot supply
   // a Bloom row filter to that scan but may still prune whole parts.
   void SetMaxBloomRows(int64_t rows) { max_bloom_rows_ = rows; }
@@ -247,6 +250,9 @@ class JoinBuild {
   std::unique_ptr<JoinMarks> active_marks_;
   std::shared_ptr<const KeyFilter> key_filter_;
   FilterUse filter_use_ = FilterUse::kFull;
+  // Borrowed from the current drain between Prepare and Release.
+  std::atomic<bool>* union_range_filter_used_ = nullptr;
+  bool allow_union_range_filter_ = false;
   std::optional<int64_t> max_bloom_rows_;
   bool allow_bitmap_ = false;
   std::shared_ptr<const PeriodRoutes> period_routes_;

@@ -2520,8 +2520,11 @@ with none of them beside it is a filter the run declined.
     For a direct `UNION ALL` probe, eligible branch scans can instead read the bounds
     of the finished integer index. The trace then records `direct_range` and the
     Bloom filter timer is still absent. A hashed build has no such bounds.
-    If skipping a Bloom filter freed budget and the query later runs out of memory, the
-    session first restores these filters (`restore_unused_key_filter`) while keeping other
+    The `key_scan` trace marks these branch decisions with `union_probe=1` and reports the
+    remapped scan column. If a branch used dense range filtering and the query runs out of
+    memory, the session first retries with plain decoding (`disable_union_range_filter`).
+    The scan can still skip disjoint parts. If the query still needs memory and skipping
+    a Bloom filter freed budget, the session restores it (`restore_unused_key_filter`) while keeping other
     optimizations available. Empty builds and filters that would not fit do not trigger this retry.
     `table_build` measures construction of the join table from its parts.
     The JSON durations have the suffix `_ns`.

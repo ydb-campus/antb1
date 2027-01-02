@@ -3653,12 +3653,24 @@ struct Builder {
         const auto& build = above->build;
         const int column = Narrow<int>(at - node.ids.begin());
         const ProbeKey key{.build = build.get(), .column = column};
+        const auto record = [&](plan::TraceOutcome outcome, std::string_view reason) {
+          TraceChoice(slot, "runtime", "key_scan", outcome, reason,
+                      {{"column", column}, {"union_probe", 1}});
+        };
         if (build->table() == nullptr) {
           build->SetFilterUse(JoinBuild::FilterUse::kDirectRange);
-        } else if (build->key_filter() && PartHasNoKey(node, key, *part)) {
+        } else if (!build->key_filter()) {
+          record(plan::TraceOutcome::kSkipped, "unpublished");
+        } else if (PartHasNoKey(node, key, *part)) {
+          record(plan::TraceOutcome::kApplied, "skip_part");
           key_scan = TableScanOperator::KeyScan{
               .filter = nullptr, .column = column, .part_has_no_key = true};
-        } else if (CanFilterDenseRange(node, key, *part)) {
+        } else if (!CanFilterDenseRange(node, key, *part)) {
+          record(plan::TraceOutcome::kSkipped, "no_row_filter");
+        } else if (!build->TryUseUnionRangeFilter()) {
+          record(plan::TraceOutcome::kRejected, "memory_retry");
+        } else {
+          record(plan::TraceOutcome::kApplied, "dense_range");
           key_scan = TableScanOperator::KeyScan{
               .filter = build->key_filter(), .column = column, .use_dense_range = true};
         }

@@ -158,6 +158,51 @@ TEST(Session, DenseRollupFitsBudgetWithClusteredPrefixes) {
   EXPECT_EQ(rollup->fallback_plan(), nullptr);
 }
 
+TEST(Session, UnionProbeRetriesWithoutTheFilteredDecoder) {
+  // A few outliers widen each trip part's range enough for the dense filter, yet most
+  // rows survive. Holding both decoded and compacted columns costs more than a plain scan.
+  const auto run = [](std::optional<int64_t> limit,
+                      plan::PlannerTrace* trace) -> arrow::Result<engine::QueryResult> {
+    ARROW_ASSIGN_OR_RAISE(
+        auto session,
+        engine::Session::Make({.batch_size = 1024, .threads = 1, .memory_limit = limit}));
+    ARROW_RETURN_NOT_OK(session->RegisterParquet("trips", {Fixture("star/trips.parquet")}));
+    ARROW_RETURN_NOT_OK(session->RegisterParquet("riders", {Fixture("star/riders.parquet")}));
+    return session->Execute(
+        "SELECT COUNT(*), MIN(tr_row), MIN(tr_distance), MIN(tr_driver) FROM ("
+        "SELECT tr_rider, tr_row, tr_distance, tr_driver FROM trips UNION ALL "
+        "SELECT tr_rider, tr_row, tr_distance, tr_driver FROM trips) p "
+        "JOIN (SELECT rd_row FROM riders WHERE rd_row <= 223) d ON p.tr_rider = d.rd_row",
+        nullptr, nullptr, trace);
+  };
+  // Measure the filtered peak on this platform. One thread and a fresh session make
+  // that peak reproducible without charging the reference result to the next query.
+  const auto expected = run(std::nullopt, nullptr);
+  ASSERT_TRUE(expected.ok()) << expected.status();
+  ASSERT_GT(expected->peak_memory, 1);
+  struct RetryTrace final : plan::PlannerTraceSink {
+    bool disabled = false;
+    bool restored = false;
+    bool plain_scan = false;
+    void OnEvent(const plan::TraceEvent& event) override {
+      if (event.rule == "retry") {
+        disabled |= event.reason == "disable_union_range_filter";
+        restored |= event.reason == "restore_unused_key_filter";
+      } else if (event.rule == "key_scan" && disabled) {
+        plain_scan |= event.reason == "memory_retry";
+      }
+    }
+  } sink;
+  plan::PlannerTrace trace(sink);
+  const auto result = run(expected->peak_memory - 1, &trace);
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_TRUE(sink.disabled);
+  EXPECT_TRUE(sink.plain_scan);
+  EXPECT_FALSE(sink.restored);
+  EXPECT_FALSE(result->retried);
+  EXPECT_TRUE(result->table->Equals(*expected->table));
+}
+
 TEST(Session, ReusesFilteredOuterBuildForGroupedMembershipFromSql) {
   auto session = NewSession();
   ASSERT_NE(session, nullptr);

@@ -634,6 +634,9 @@ The ordinary build reads the bounds from its index without collecting a key list
 Disjoint and all-NULL parts can be skipped. For up to 1,024 consecutive keys covering at most
 a quarter of a part's key span, a filtered reader can also discard rows during decoding.
 The join checks the surviving rows and preserves duplicates and branch order.
+When most rows survive, holding both the decoded and compacted columns can increase peak
+memory. After an allocation failure, the session retries with plain readers for those branches.
+That retry keeps part pruning and leaves the build's Bloom allocation policy unchanged.
 
 A LEFT join that builds its preserved side and probes a scan directly can also skip parts on two
 ordinary INTEGER or BIGINT equalities with no residual. For up to 1,048,576 indexed rows, the build
