@@ -109,15 +109,15 @@ struct PipelineBuilds {
   }
 };
 
-// A key filter published by a join *above* this node, carried down to a grouped aggregate so that
-// the aggregate's own input can drop the rows whose key that join cannot match.
+// A key filter published by a join *above* this node. A grouped probe can drop
+// entire groups and a direct UNION ALL probe can drop rows from eligible branches.
 //
 // This restores what ADR 0023's unnesting discards. Its Path 2 replaces the domain D with a map
 // (the formalization's Lemma 4.2), which keeps the answer and drops the restriction D carried,
 // because a map restricts nothing -- so a grouped aggregate under a join ends up grouping a whole
 // table by a key when the join above it will read a fraction of those groups. The join's build has
 // the keys that matter and already publishes them (ADR 0029's D1); this is the one place more that
-// the published filter has to reach.
+// the published filter has to reach for grouped probes.
 //
 // The key travels as a **ColumnId and not an index**, because every node between the join and the
 // aggregate moves positions while an id survives one (logical_plan.h). It is remapped, not merely
@@ -134,6 +134,8 @@ struct AggregateFilter {
   bool reuse_membership = false;
   // Group input positions mapped to the enclosing build's retained columns.
   std::shared_ptr<const std::vector<int>> grouped_columns;
+  // Only for a UNION ALL directly probed by the join, never an intervening operator.
+  bool union_probe = false;
 };
 
 // Only projections and filters carry these consumers. A limit, window or other
@@ -148,7 +150,7 @@ struct GroupingConsumer {
 // are `builds`. With a profile node (`slot`), the operator is profiled into it (profile.h) and its
 // inputs into its children. With `top_n` (a top-N right above `node`), a partitioned grouped
 // aggregation keeps only each partition's first rows in its order (PartitionTopN). With `above`, a
-// join over this node published a filter its grouped aggregate may apply (AggregateFilter).
+// join over this node offers a filter to a grouped or UNION ALL probe (AggregateFilter).
 OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> part = std::nullopt,
                      ProfileNode* slot = nullptr, const LateScan* late = nullptr,
                      const PartitionTopN* top_n = nullptr, const PipelineBuilds* builds = nullptr,
@@ -1375,6 +1377,7 @@ std::unique_ptr<Operator> WithBuilds(std::unique_ptr<PartSink> sink,
 // repeated keys for a membership-only set operation.
 OperatorResult BuildPartUnion(const plan::LogicalNodePtr& node, const plan::ScanNode& scan,
                               std::optional<int64_t> row_cap, ProfileNode* slot,
+                              const AggregateFilter* above = nullptr,
                               std::vector<int> distinct_keys = {},
                               std::span<const DictionaryGroupKey> dictionary_keys = {},
                               bool collect_tuple_ids = false,
@@ -1391,7 +1394,7 @@ OperatorResult BuildPartUnion(const plan::LogicalNodePtr& node, const plan::Scan
     }
   }
   ARROW_ASSIGN_OR_RAISE(Parts parts,
-                        PartsOf(node, scan, slot, nullptr, nullptr, std::nullopt, dictionary_keys));
+                        PartsOf(node, scan, slot, nullptr, above, std::nullopt, dictionary_keys));
   ARROW_ASSIGN_OR_RAISE(auto sample, parts.pipeline(0));  // for the output schema; never opened
   if (collect_tuple_ids) {
     const int column = distinct_keys.front();
@@ -2537,14 +2540,13 @@ bool CanFilterRows(const plan::ScanNode& scan, const ProbeKey& key,
 // to cover at most a quarter of the part's key span before choosing the filtered decoder.
 bool CanFilterDenseRange(const plan::ScanNode& scan, const ProbeKey& key, int64_t part) {
   constexpr int64_t kRangeShare = 4;
-  constexpr int64_t kMaxRange = 1024;
   const auto& filter = key.build->key_filter();
   if (key.crosses_probe_error_check || !filter || !filter->dense_range()) {
     return false;
   }
   const auto& table = key.build->table();
   if (table == nullptr || table->layout() != JoinTable::Layout::kDirect || table->key_span() <= 0 ||
-      table->key_span() > kMaxRange) {
+      table->key_span() > JoinTable::kMaxDenseFilterSpan) {
     return false;
   }
   const int field = scan.fields[Narrow<std::size_t>(key.column)];
@@ -2861,7 +2863,7 @@ arrow::Result<std::optional<TableScanOperator::KeyScan>> KeyScanOf(
 }
 
 // One overload per logical node type: a node type without one fails to compile.
-// The filter `node` may offer a grouped aggregate under its probe, or none.
+// The filter `node` may offer a grouped aggregate or direct UNION ALL probe, or none.
 //
 // One key, because the aggregate applies it to one column; the probe side's key by id, since that
 // is what survives the nodes in between. The join must not emit an unmatched probe row -- dropping
@@ -2883,10 +2885,67 @@ AggregateFilter ProbeAggregateFilter(const plan::JoinNode& node, const JoinShape
   }
   AggregateFilter filter{
       .build = build, .key = key.id, .reuse_membership = plan::CanReuseMembershipBuild(node)};
+  if (std::holds_alternative<plan::UnionAllNode>(*shape.probe) &&
+      node.kind == plan::JoinKind::kInner && !build->spec()->any_null_equal() &&
+      (key.type == plan::LogicalType::kInteger || key.type == plan::LogicalType::kBigInt)) {
+    filter.union_probe = true;
+  }
   if (auto columns = plan::GroupedBuildColumns(node, scalar)) {
     filter.grouped_columns = std::make_shared<const std::vector<int>>(*std::move(columns));
   }
   return filter;
+}
+
+// UNION ALL casts are computed below the union. An integer widening cannot
+// fail on a rejected row. A narrowing cast, arithmetic or even a DECIMAL
+// widening (malformed input may exceed its declared width) needs evaluation.
+bool CanSkipUnionExpression(const plan::ExprPtr& expr) {
+  if (!expr || expr->type == plan::LogicalType::kVarchar) {
+    return false;
+  }
+  const auto* cast = std::get_if<plan::CastExpr>(&expr->node);
+  if (cast != nullptr) {
+    return cast->operand && plan::IsInteger(cast->operand->type) &&
+           plan::IsExactWidening(cast->operand->type, expr->type) &&
+           CanSkipUnionExpression(cast->operand);
+  }
+  return std::holds_alternative<plan::ColumnExpr>(expr->node) ||
+         std::holds_alternative<plan::ConstantExpr>(expr->node);
+}
+
+// Remap the union output to this branch's own column ID. Project and Compute
+// continue the mapping inside the part pipeline. Refuse any branch where
+// removing a row could change another row or hide an expression error.
+std::optional<AggregateFilter> UnionBranchFilter(const plan::UnionAllNode& node, std::size_t branch,
+                                                 const AggregateFilter* above) {
+  if (above == nullptr || !above->union_probe || branch >= node.columns.size()) {
+    return std::nullopt;
+  }
+  const auto at = std::ranges::find(node.ids, above->key);
+  const auto index = Narrow<std::size_t>(at - node.ids.begin());
+  if (at == node.ids.end() || index >= node.columns[branch].size()) {
+    return std::nullopt;
+  }
+  const auto& key = node.columns[branch][index];
+  if (key.id == plan::kNoColumnId || key.type != above->build->spec()->keys().front().type) {
+    return std::nullopt;
+  }
+  for (const auto* n = node.inputs[branch].get(); n != nullptr; n = PipelineInput(*n)) {
+    if (std::holds_alternative<plan::ScanNode>(*n)) {
+      return AggregateFilter{.build = above->build, .key = key.id, .union_probe = true};
+    }
+    if (const auto* project = std::get_if<plan::ProjectNode>(n)) {
+      if (std::ranges::any_of(project->constants, [](const auto& value) {
+            return value && value->type == plan::LogicalType::kVarchar;
+          })) {
+        return std::nullopt;
+      }
+    } else if (const auto* compute = std::get_if<plan::ComputeNode>(n);
+               compute == nullptr || !std::ranges::all_of(compute->exprs, CanSkipUnionExpression)) {
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
 }
 
 // A build may prune a column that only the independent grouped scan reads. Never
@@ -3505,9 +3564,8 @@ struct Builder {
   const LateScan* late = nullptr;  // the narrow scan of the part pipeline (late materialization)
   const PartitionTopN* top_n = nullptr;    // a top-N right above this node
   const PipelineBuilds* builds = nullptr;  // with `part`: the builds of the pipeline's joins
-  // A filter a join above published, on its way to a grouped aggregate (AggregateFilter). Only the
-  // nodes that keep every row carry it on: a Filter as it is, a Project and a Compute with the key
-  // remapped, and every other node drops it.
+  // A grouped probe can remap an offered filter through filters and projections.
+  // A direct UNION ALL probe checks each branch separately in UnionBranchFilter.
   const AggregateFilter* above = nullptr;
   bool keep_dense_probe = false;  // this chain feeds live-column compaction
   GroupingConsumer consumer;
@@ -3536,9 +3594,9 @@ struct Builder {
 
   // The fields of `node` a key filter could be applied to, from either source a run would take one
   // from: a join of this pipeline (ADR 0029's D1 and D2, KeyFilterCandidates) or a join above the
-  // grouped aggregate this scan feeds. Only the conditions a plan decides, so the answer is a
-  // candidate and never a fact; none outside a part pipeline, which is the only place either is
-  // attached.
+  // grouped aggregate or union this scan feeds. Only the conditions a plan decides, so the answer
+  // is a candidate and never a fact; none outside a part pipeline, which is the only place either
+  // is attached.
   //
   // More than one where the pipeline has joins above the innermost whose keys also reach the scan:
   // which of them a run reads depends on which builds publish a filter and on what each would
@@ -3562,7 +3620,7 @@ struct Builder {
     // such a key -- the very implication a report cannot lean on.
     if (above == nullptr || above->build == nullptr || late_scan.has_value() ||
         !CanPublishKeyFilter(above->build->spec()) ||
-        !node.table->supports_scan_filter(ReadFields(node, nullptr))) {
+        (!above->union_probe && !node.table->supports_scan_filter(ReadFields(node, nullptr)))) {
       return {};
     }
     const auto at = std::ranges::find(node.ids, above->key);
@@ -3586,12 +3644,44 @@ struct Builder {
     if (part.has_value()) {
       ARROW_ASSIGN_OR_RAISE(key_scan, KeyScanOf(node, builds, late_scan, *part, slot));
     }
+    // A branch of a serial UNION ALL probe. The join prepares the build before
+    // opening the first branch. Only the schema sample requests publication.
+    // The full join still checks every survivor, including duplicate keys.
+    if (above != nullptr && above->union_probe && part.has_value()) {
+      const auto at = std::ranges::find(node.ids, above->key);
+      if (at != node.ids.end()) {
+        const auto& build = above->build;
+        const int column = Narrow<int>(at - node.ids.begin());
+        const ProbeKey key{.build = build.get(), .column = column};
+        const auto record = [&](plan::TraceOutcome outcome, std::string_view reason) {
+          TraceChoice(slot, "runtime", "key_scan", outcome, reason,
+                      {{"column", column}, {"union_probe", 1}});
+        };
+        if (build->table() == nullptr) {
+          build->SetFilterUse(JoinBuild::FilterUse::kDirectRange);
+        } else if (!build->key_filter()) {
+          record(plan::TraceOutcome::kSkipped, "unpublished");
+        } else if (PartHasNoKey(node, key, *part)) {
+          record(plan::TraceOutcome::kApplied, "skip_part");
+          key_scan = TableScanOperator::KeyScan{
+              .filter = nullptr, .column = column, .part_has_no_key = true};
+        } else if (!CanFilterDenseRange(node, key, *part)) {
+          record(plan::TraceOutcome::kSkipped, "no_row_filter");
+        } else if (!build->TryUseUnionRangeFilter()) {
+          record(plan::TraceOutcome::kRejected, "memory_retry");
+        } else {
+          record(plan::TraceOutcome::kApplied, "dense_range");
+          key_scan = TableScanOperator::KeyScan{
+              .filter = build->key_filter(), .column = column, .use_dense_range = true};
+        }
+      }
+    }
     // A filter from a join above the grouped aggregate this scan feeds, where the scan still has
     // the column it groups by. Finding the key among `node.ids` is also the check that nothing
     // between here and the aggregate moved it: only a Filter keeps an id in place, which is the
     // same chain D1 requires. It yields to a filter of this scan's own, since a scan takes one.
-    if (!key_scan.has_value() && above != nullptr && part.has_value() && !late_scan.has_value() &&
-        above->build != nullptr &&
+    if (!key_scan.has_value() && above != nullptr && !above->union_probe && part.has_value() &&
+        !late_scan.has_value() && above->build != nullptr &&
         (above->build->table() == nullptr || above->build->key_filter() != nullptr) &&
         node.table->supports_scan_filter(node.fields)) {
       const auto at = std::ranges::find(node.ids, above->key);
@@ -3601,7 +3691,7 @@ struct Builder {
       // Only the schema sample sees an unprepared build. The serial join prepares
       // the table before opening the probe, so workers never change this decision.
       if (eligible && table == nullptr) {
-        above->build->SetKeyFilterNeeded(true);
+        above->build->SetFilterUse(JoinBuild::FilterUse::kFull);
       }
       // The same share the per-row filter is gated on, and for the same reason: a build holding
       // too many of the keys asked about rejects nothing and the scan pays the hash for it.
@@ -3857,7 +3947,8 @@ struct Builder {
         if (node.ids[i] == above->key && node.columns[i].id != plan::kNoColumnId) {
           remapped = AggregateFilter{.build = above->build,
                                      .key = node.columns[i].id,
-                                     .grouped_columns = above->grouped_columns};
+                                     .grouped_columns = above->grouped_columns,
+                                     .union_probe = above->union_probe};
           carried = &remapped;
           break;
         }
@@ -4163,7 +4254,7 @@ struct Builder {
       if (above != nullptr && above->reuse_membership && below != nullptr && split == nullptr &&
           !check_widened_build) {
         // The membership join borrows the filter even though it stops the scan offer.
-        above->build->SetKeyFilterNeeded(true);
+        above->build->SetFilterUse(JoinBuild::FilterUse::kFull);
         membership = std::make_shared<JoinBuild>(above->build, slot);
       }
       // Grouped per part, the parts' groups merged in part order.
@@ -4581,9 +4672,9 @@ struct Builder {
       // first Next, profiled under it after its input.
       ARROW_ASSIGN_OR_RAISE(build,
                             MakeJoinBuild(node, shape, slot == nullptr ? nullptr : slot->Child(1)));
-      // Only a grouped probe can use this serial build's optional filter. Let the
+      // Only a grouped or UNION ALL probe can use this serial build's optional filter. Let the
       // receiving scan or a membership join borrowing the build request publication.
-      build->SetKeyFilterNeeded(false);
+      build->SetFilterUse(JoinBuild::FilterUse::kNone);
       const AggregateFilter offered = ProbeAggregateFilter(node, shape, build, consumer.scalar);
       ARROW_ASSIGN_OR_RAISE(probe,
                             Build(shape.probe, std::nullopt, Input(), nullptr, nullptr, nullptr,
@@ -4622,9 +4713,7 @@ struct Builder {
   OperatorResult operator()(const plan::UnionAllNode& node) const {
     // No part pipeline goes through a union (PipelineInput), so each input is planned on its own --
     // its part pipelines and builds its own -- and run one after another on the consumer's thread
-    // (ADR 0036). Nothing above travels into a branch: a filter a join offered (`above`) is
-    // dropped, as every node that does not keep its one input's rows drops it, and so are the
-    // pipeline-only hints.
+    // (ADR 0036). A direct probe can pass a key filter to independent scan branches.
     if (part.has_value()) {
       return arrow::Status::Invalid("a UNION ALL inside a part pipeline");
     }
@@ -4634,7 +4723,9 @@ struct Builder {
     inputs.reserve(node.inputs.size());
     columns.reserve(node.columns.size());
     for (std::size_t k = 0; k < node.inputs.size(); ++k) {
-      ARROW_ASSIGN_OR_RAISE(auto input, Build(node.inputs[k], std::nullopt, Input(k)));
+      const auto filter = UnionBranchFilter(node, k, above);
+      ARROW_ASSIGN_OR_RAISE(auto input, Build(node.inputs[k], std::nullopt, Input(k), nullptr,
+                                              nullptr, nullptr, filter ? &*filter : nullptr));
       inputs.push_back(std::move(input));
     }
     for (const std::vector<plan::BoundColumn>& input : node.columns) {
@@ -4773,8 +4864,8 @@ struct Builder {
       ARROW_ASSIGN_OR_RAISE(
           auto op, scan == nullptr
                        ? Build(input, std::nullopt, input_profile)
-                       : Profiled(BuildPartUnion(input, *scan, std::nullopt, input_profile, picked,
-                                                 dictionaries, bitmap, &source_schema),
+                       : Profiled(BuildPartUnion(input, *scan, std::nullopt, input_profile, nullptr,
+                                                 picked, dictionaries, bitmap, &source_schema),
                                   input, input_profile));
       // The decoder needs original field names even when the part sink projects only the keys.
       const auto& input_schema = source_schema != nullptr ? source_schema : op->output_schema();
@@ -5166,7 +5257,8 @@ OperatorResult Build(const plan::LogicalNodePtr& node, std::optional<int64_t> pa
   }
   if (!part.has_value()) {
     if (const plan::ScanNode* scan = PipelineScan(node, false, slot)) {
-      return Profiled(BuildPartUnion(node, *scan, std::nullopt, slot), node, slot);
+      const auto* filter = above != nullptr && above->union_probe ? above : nullptr;
+      return Profiled(BuildPartUnion(node, *scan, std::nullopt, slot, filter), node, slot);
     }
   }
   return Profiled(std::visit(Builder{.part = part,

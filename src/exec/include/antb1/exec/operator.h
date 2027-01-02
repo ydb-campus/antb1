@@ -106,6 +106,9 @@ struct ExecContext {
   std::atomic<bool>* range_only_filter_used = nullptr;
   // Omitting an unused serial join filter can likewise change later allocation choices.
   std::atomic<bool>* unused_key_filter_used = nullptr;
+  // A filtered UNION ALL scan can hold decoded and compacted buffers together.
+  // With a budget, a null flag keeps the plain reader and still allows part pruning.
+  std::atomic<bool>* union_range_filter_used = nullptr;
   // Set once a shared window result is retained. A null pointer requests the
   // existing aggregate-only sharing path.
   std::atomic<bool>* shared_window_used = nullptr;

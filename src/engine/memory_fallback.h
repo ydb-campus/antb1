@@ -18,6 +18,7 @@ struct MemoryRetryFlags {
   std::atomic<bool>* speculative = nullptr;
   std::atomic<bool>* hashed_bitmap = nullptr;
   std::atomic<bool>* unused_key_filter = nullptr;
+  std::atomic<bool>* union_range_filter = nullptr;
 };
 
 // Drain finishes or discards the whole result before it is exposed. If the new plan runs out of
@@ -59,8 +60,24 @@ auto RunWithMemoryFallback(const plan::LogicalPlan& logical, const plan::Logical
     std::atomic<bool> used = false;
     std::atomic<bool> bitmap = false;
     std::atomic<bool> omitted = false;
-    auto result = execute(
-        chosen, {.speculative = &used, .hashed_bitmap = &bitmap, .unused_key_filter = &omitted});
+    std::atomic<bool> union_range = false;
+    auto result = execute(chosen, {.speculative = &used,
+                                   .hashed_bitmap = &bitmap,
+                                   .unused_key_filter = &omitted,
+                                   .union_range_filter = &union_range});
+    // A dense UNION probe can cost more memory than plain decoding when most rows
+    // survive. Retry with the same build footprint and keep skipping disjoint parts.
+    if (!result.ok() && result.status().IsOutOfMemory() &&
+        union_range.load(std::memory_order_relaxed)) {
+      if (trace != nullptr) {
+        trace->Summary("execution", "retry", TraceOutcome::kApplied, "disable_union_range_filter");
+      }
+      used.store(false, std::memory_order_relaxed);
+      bitmap.store(false, std::memory_order_relaxed);
+      omitted.store(false, std::memory_order_relaxed);
+      result = execute(
+          chosen, {.speculative = &used, .hashed_bitmap = &bitmap, .unused_key_filter = &omitted});
+    }
     // Saving a serial filter can let a later build retain optional exact keys. Restore
     // just that filter first: the previous plan may depend on range-only pruning elsewhere.
     if (!result.ok() && result.status().IsOutOfMemory() &&

@@ -369,6 +369,11 @@ class JoinTable {
   // key. Independent of the keys published for part pruning. Returns null for other builds,
   // a span needing more than 512 KiB, or insufficient budget.
   [[nodiscard]] std::shared_ptr<const KeyFilter> TryMakeDirectBitmap(MemoryBudget* budget) const;
+  // A serial join over UNION ALL can use the direct index bounds without
+  // retaining a Bloom filter or collecting and sorting the individual keys.
+  // Only short intervals need a check for gaps for row filtering.
+  static constexpr int64_t kMaxDenseFilterSpan = 1024;
+  [[nodiscard]] std::shared_ptr<const KeyFilter> TryMakeDirectRange() const;
   [[nodiscard]] Layout layout() const { return layout_; }
   // The key values the direct layout covers, from its smallest key to its largest: the count of
   // slots, so every key outside it is one this build does not hold. Zero for the hashed layout,

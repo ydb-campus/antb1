@@ -244,6 +244,7 @@ exec::ExecContext StatementContext(const SessionOptions& options, exec::MemoryBu
           .hashed_bitmap_used = flags.hashed_bitmap,
           .range_only_filter_used = flags.speculative,
           .unused_key_filter_used = flags.unused_key_filter,
+          .union_range_filter_used = flags.union_range_filter,
           .shared_window_used = flags.speculative,
           .partitioned_set_used = flags.speculative,
           .encoded_lookup_used = flags.speculative,
@@ -268,7 +269,7 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
   const auto retries = ctx.budget->part_retries();
   const auto start = Clock::now();
   // Split the shared retry flag while tracing, then restore its disjunction.
-  // Hashed bitmaps and unused filters have separate retry flags even on ordinary runs.
+  // Hashed bitmaps, unused filters and UNION range filters have independent retries.
   std::atomic<bool> probe{};
   std::atomic<bool> composite{};
   std::atomic<bool> range_only{};
@@ -308,19 +309,23 @@ arrow::Result<std::shared_ptr<arrow::Table>> ExecutePhysical(const plan::Logical
                         ctx.hashed_bitmap_used->load(std::memory_order_relaxed);
     const bool omitted = ctx.unused_key_filter_used != nullptr &&
                          ctx.unused_key_filter_used->load(std::memory_order_relaxed);
-    trace->Decision("execution", "speculation",
-                    (any || bitmap || omitted) ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
-                    result.status().IsOutOfMemory() ? "out_of_memory" : "observed",
-                    {{"ready_probe", probe.load()},
-                     {"composite_filter", composite.load()},
-                     {"hashed_bitmap", bitmap},
-                     {"range_only_filter", range_only.load()},
-                     {"unused_key_filter", omitted},
-                     {"shared_window", window.load()},
-                     {"partitioned_set", sets.load()},
-                     {"encoded_lookup", lookup.load()},
-                     {"multi_part_grouping", groups.load()},
-                     {"shared_candidates", candidates.load()}});
+    const bool union_range = ctx.union_range_filter_used != nullptr &&
+                             ctx.union_range_filter_used->load(std::memory_order_relaxed);
+    trace->Decision(
+        "execution", "speculation",
+        (any || bitmap || omitted || union_range) ? TraceOutcome::kApplied : TraceOutcome::kSkipped,
+        result.status().IsOutOfMemory() ? "out_of_memory" : "observed",
+        {{"ready_probe", probe.load()},
+         {"composite_filter", composite.load()},
+         {"hashed_bitmap", bitmap},
+         {"range_only_filter", range_only.load()},
+         {"unused_key_filter", omitted},
+         {"union_range_filter", union_range},
+         {"shared_window", window.load()},
+         {"partitioned_set", sets.load()},
+         {"encoded_lookup", lookup.load()},
+         {"multi_part_grouping", groups.load()},
+         {"shared_candidates", candidates.load()}});
   }
   const auto repeated = ctx.budget->part_retries() - retries;
   if (repeated != 0) {

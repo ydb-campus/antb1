@@ -2515,10 +2515,16 @@ with none of them beside it is a filter the run declined.
     any one-row join values. `key_filter_build` sums time spent preparing the probe scan's key
     filter, including attempts to build an exact bitmap for a single key or a component of a
     composite key. An ordinary serial join skips this work when its probe cannot use the
-    filter. For example, a join, a union or predicates pushed into a grouped scan can
-    block the filter. In that case the timer is absent and the trace records `no_consumer`.
-    If skipping a Bloom filter freed budget and the query later runs out of memory, the
-    session first restores these filters (`restore_unused_key_filter`) while keeping other
+    filter. For example, a join or predicates pushed into a grouped scan can block the
+    filter. In that case the timer is absent and the trace records `no_consumer`.
+    For a direct `UNION ALL` probe, eligible branch scans can instead read the bounds
+    of the finished integer index. The trace then records `direct_range` and the
+    Bloom filter timer is still absent. A hashed build has no such bounds.
+    The `key_scan` trace marks these branch decisions with `union_probe=1` and reports the
+    remapped scan column. If a branch used dense range filtering and the query runs out of
+    memory, the session first retries with plain decoding (`disable_union_range_filter`).
+    The scan can still skip disjoint parts. If the query still needs memory and skipping
+    a Bloom filter freed budget, the session restores it (`restore_unused_key_filter`) while keeping other
     optimizations available. Empty builds and filters that would not fit do not trigger this retry.
     `table_build` measures construction of the join table from its parts.
     The JSON durations have the suffix `_ns`.

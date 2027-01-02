@@ -559,6 +559,40 @@ TEST_F(JoinTableTest, KeySpanCountsTheDirectIndexSlotsAndIsZeroWithoutOne) {
   EXPECT_EQ(span({std::nullopt, std::nullopt}), std::pair(JoinTable::Layout::kHashed, int64_t{0}));
 }
 
+TEST_F(JoinTableTest, DirectRangeUsesTheIndexWithoutRetainingKeys) {
+  const auto range = [](const std::vector<std::optional<int64_t>>& values,
+                        bool null_equal = false) {
+    BuildData data({LogicalType::kBigInt});
+    data.Add(0, {Int64s(values)});
+    const auto spec =
+        JoinBuildSpec::Make(data.schema(), data.keys(), false, {}, {null_equal}).ValueOrDie();
+    return Assemble(spec, MakeParts(data, spec).ValueOrDie(), nullptr)
+        .ValueOrDie()
+        ->TryMakeDirectRange();
+  };
+  constexpr auto kMin = std::numeric_limits<int64_t>::min();
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  for (const int64_t low : {kMin, kMax - 2}) {
+    const auto dense = range({low + 1, low, low, std::nullopt, low + 2});
+    ASSERT_NE(dense, nullptr);
+    EXPECT_EQ(dense->bytes(), 0);
+    EXPECT_TRUE(dense->published_keys().empty());
+    EXPECT_EQ(dense->dense_range(), std::pair(low, low + 2));
+    EXPECT_TRUE(dense->MayHoldAKeyIn(low, low));
+    EXPECT_TRUE(dense->MayHoldAKeyIn(low + 2, low + 2));
+    EXPECT_FALSE(dense->MayHoldAKeyIn(0, 1));
+    // The duplicate keeps the row count equal to the span despite a gap.
+    const auto sparse = range({low, low, low + 2});
+    ASSERT_NE(sparse, nullptr);
+    EXPECT_FALSE(sparse->dense_range());
+    EXPECT_TRUE(sparse->MayHoldAKeyIn(low + 1, low + 1));
+    EXPECT_FALSE(sparse->MayHoldAKeyIn(0, 1));
+  }
+  EXPECT_EQ(range({kMin, kMax}), nullptr);
+  EXPECT_EQ(range({std::nullopt}), nullptr);
+  EXPECT_EQ(range({1, 2}, true), nullptr);
+}
+
 TEST_F(JoinTableTest, DirectBitmapCoversOnlyIndexedRowsAndReleasesItsReservation) {
   BuildData data({LogicalType::kInteger});
   data.Add(0, {Int32s({-64, -1, 0, 7})}, Bools({true, true, true, false}))
